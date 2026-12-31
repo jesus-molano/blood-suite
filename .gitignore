@@ -1,0 +1,10 @@
+.blood/
+target/
+
+# Binarios que `blood build` deja junto al paquete de cada programa.
+/apps/*/*
+!/apps/*/*.*
+!/apps/*/*/
+
+# Capturas de `--screenshot`.
+*.png

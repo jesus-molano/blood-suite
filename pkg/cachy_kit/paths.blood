@@ -1,0 +1,59 @@
+/// XDG folders and where the suite's programs and helper scripts are installed.
+namespace cachy_kit
+
+/// The XDG spec requires ignoring a relative value, so it falls back like an unset one.
+priv fn xdg_dir(name: str, under_home: str) -> Option<str> needs { std.sys.Env } {
+    let set = std.sys.Env.var(name) ?? ""
+    if set.starts_with("/") { return .Some(set) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { .Some(std.path.join(home, under_home)) } else { .None }
+}
+
+/// `$XDG_STATE_HOME` or `~/.local/state`; `.None` without a usable home.
+pub fn state_dir() -> Option<str> needs { std.sys.Env } { xdg_dir("XDG_STATE_HOME", ".local/state") }
+
+/// `$XDG_CONFIG_HOME` or `~/.config`; `.None` without a usable home.
+pub fn config_dir() -> Option<str> needs { std.sys.Env } { xdg_dir("XDG_CONFIG_HOME", ".config") }
+
+/// `$XDG_RUNTIME_DIR`. There is no fallback: a shared folder such as `/tmp` would let another user
+/// plant the files that `acquire` trusts.
+pub fn runtime_dir() -> Option<str> needs { std.sys.Env } {
+    let set = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if set.starts_with("/") { .Some(set) } else { .None }
+}
+
+/// The file Noctalia rewrites on every theme change.
+pub fn active_palette_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = config_dir() else { return .None }
+    .Some(std.path.join(base, "noctalia/generated/active-palette.json"))
+}
+
+/// Where `noctalia-studio` leaves exported palettes for `dotf-hub` to pick up.
+pub fn pending_palettes_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = state_dir() else { return .None }
+    .Some(std.path.join(base, "noctalia-studio/pending-palettes"))
+}
+
+/// Whether `path` is a file that can be run. A bare name is not looked up in `PATH`.
+pub fn is_executable(path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    path.contains("/") && std.sys.which(path, .BinaryOnly).is_some()
+}
+
+/// Finds suite program `name`: installed in `~/.local/bin`, then built in the folder next to the
+/// one holding `exe` (this program's own path), then in `PATH`. A compositor may start programs
+/// without `~/.local/bin` in `PATH`.
+pub fn find_app(name: str, home: str, exe: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let installed = "$home/.local/bin/$name"
+    if is_executable(installed) { return .Some(installed) }
+    let exe_dir = std.path.parent(exe) ?? "."
+    let sibling = std.path.normalize("$exe_dir/../$name/$name")
+    if is_executable(sibling) { return .Some(sibling) }
+    std.sys.which(name, .BinaryOnly)
+}
+
+/// Finds helper script `name` in `~/.local/bin`, then in `PATH`.
+pub fn resolve_helper(name: str, home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let installed = "$home/.local/bin/$name"
+    if is_executable(installed) { return .Some(installed) }
+    std.sys.which(name, .BinaryOnly)
+}

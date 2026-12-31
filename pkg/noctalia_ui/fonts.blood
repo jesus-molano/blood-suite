@@ -1,0 +1,100 @@
+/// Font slots shared by every window, and the suite's Nerd Font icons.
+namespace noctalia_ui
+
+pub const FACE_BODY: u8 = 16
+pub const FACE_STRONG: u8 = 17
+pub const FACE_TITLE: u8 = 18
+pub const FACE_DIGITS: u8 = 19
+pub const FACE_ICON: u8 = 20
+
+// Glyphs of JetBrainsMono Nerd Font 3, drawn with `FACE_ICON`. Each constant is named after its
+// glyph: `cod-*` (Codicons) unless its comment says otherwise.
+pub const ICON_MIC: str = "\u{ec12}"
+pub const ICON_DEBUG_STOP: str = "\u{ead7}"
+pub const ICON_SEND: str = "\u{ec0f}"
+pub const ICON_COPY: str = "\u{ebcc}"
+pub const ICON_CLIPPY: str = "\u{eac0}"
+pub const ICON_TRASH: str = "\u{ea81}"
+pub const ICON_DISCARD: str = "\u{eae2}"
+pub const ICON_REFRESH: str = "\u{eb37}"
+pub const ICON_SEARCH: str = "\u{ea6d}"
+pub const ICON_DASHBOARD: str = "\u{eacd}"
+pub const ICON_RECORD_KEYS: str = "\u{ea65}"
+/// `fa-keyboard_o`.
+pub const ICON_KEYBOARD: str = "\u{f11c}"
+pub const ICON_LAYERS: str = "\u{ebd2}"
+pub const ICON_WORKTREE: str = "\u{ec7e}"
+pub const ICON_GIT_BRANCH: str = "\u{ec6f}"
+pub const ICON_DIFF: str = "\u{eae1}"
+pub const ICON_GITHUB: str = "\u{ea84}"
+pub const ICON_FOLDER: str = "\u{ea83}"
+pub const ICON_VM: str = "\u{ea7a}"
+pub const ICON_SYNC: str = "\u{ea77}"
+pub const ICON_CLOUD_DOWNLOAD: str = "\u{eac2}"
+pub const ICON_CLOUD_UPLOAD: str = "\u{eac3}"
+pub const ICON_SYMBOL_COLOR: str = "\u{eb5c}"
+pub const ICON_LAYOUT: str = "\u{ebeb}"
+pub const ICON_EXPORT: str = "\u{ebac}"
+pub const ICON_CHECK: str = "\u{eab2}"
+pub const ICON_DEVICE_CAMERA: str = "\u{eada}"
+pub const ICON_FILE_MEDIA: str = "\u{eaea}"
+pub const ICON_FILE_CODE: str = "\u{eae9}"
+pub const ICON_EDIT: str = "\u{ea73}"
+pub const ICON_TERMINAL: str = "\u{ea85}"
+pub const ICON_WINDOW: str = "\u{eb7f}"
+pub const ICON_PACKAGE: str = "\u{eb29}"
+pub const ICON_UNMUTE: str = "\u{eb75}"
+pub const ICON_PLUG: str = "\u{eb2d}"
+pub const ICON_LINK_EXTERNAL: str = "\u{eb14}"
+pub const ICON_TARGET: str = "\u{ebf8}"
+pub const ICON_EYE: str = "\u{ea70}"
+pub const ICON_ARROW_SWAP: str = "\u{ebcb}"
+pub const ICON_PULSE: str = "\u{eb31}"
+pub const ICON_BEAKER: str = "\u{ea79}"
+/// `fa-sun_o`.
+pub const ICON_SUN: str = "\u{f185}"
+/// `fa-moon_o`.
+pub const ICON_MOON: str = "\u{f186}"
+pub const ICON_GLOBE: str = "\u{eb01}"
+pub const ICON_SPARKLE: str = "\u{ec10}"
+pub const ICON_CHIP: str = "\u{ec19}"
+pub const ICON_DEBUG_RESTART: str = "\u{ead2}"
+pub const ICON_SKIP: str = "\u{ec6a}"
+pub const ICON_FLAME: str = "\u{eaf2}"
+pub const ICON_HISTORY: str = "\u{ea82}"
+pub const ICON_WARNING: str = "\u{ea6c}"
+pub const ICON_ERROR: str = "\u{ea87}"
+pub const ICON_CLOSE: str = "\u{ea76}"
+pub const ICON_CHEVRON_RIGHT: str = "\u{eab6}"
+pub const ICON_CHEVRON_DOWN: str = "\u{eab4}"
+pub const ICON_ARROW_LEFT: str = "\u{ea9b}"
+pub const ICON_ARROW_RIGHT: str = "\u{ea9c}"
+pub const ICON_ARROW_DOWN: str = "\u{ea9a}"
+pub const ICON_ARROW_UP: str = "\u{eaa1}"
+
+priv fn first_family(mut sh: ui.Window, face: u8, families: [str], weight: u8) -> bool needs { ui.WindowHost } {
+    for family in families {
+        if sh.font(face, family, weight) { return true }
+    }
+    false
+}
+
+/// Registers the text faces and answers whether all of them were found. A face that was not falls
+/// back to the system font.
+pub fn load_fonts(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let digits = first_family(mut sh, FACE_DIGITS, ["JetBrainsMono Nerd Font", "monospace"], ui.FACE_MEDIUM)
+    for family in ["Inter", "Noto Sans", "DejaVu Sans"] {
+        if sh.font(FACE_BODY, family, ui.FACE_REGULAR) {
+            let strong = sh.font(FACE_STRONG, family, ui.FACE_MEDIUM)
+            let title = sh.font(FACE_TITLE, family, ui.FACE_SEMIBOLD)
+            return strong && title && digits
+        }
+    }
+    false
+}
+
+/// Registers the icon font and answers whether icons can be drawn. The proportional variant comes
+/// first because it keeps each icon's own width.
+pub fn load_icons(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    first_family(mut sh, FACE_ICON, ["JetBrainsMono Nerd Font Propo", "JetBrainsMono Nerd Font"], ui.FACE_REGULAR)
+}

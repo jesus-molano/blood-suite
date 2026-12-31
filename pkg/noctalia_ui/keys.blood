@@ -1,0 +1,28 @@
+/// Window-wide shortcuts that work the same on every keyboard the suite supports.
+///
+/// Never bind `Alt+*` or `Ctrl+G`: Hyprland and Zellij own them.
+namespace noctalia_ui
+
+/// Linux reports the physical Ctrl as `cmd` (`ui.engine.mac_mods`); other hosts report `ctrl`.
+const CTRL: [ui.Mods; 2] = [ui.Mods { cmd: true }, ui.Mods { ctrl: true }]
+
+/// Sends `msg` on `Ctrl+ch`; a letter must be lowercase.
+pub fn bind_ctrl<Msg: std.Clone>(mut v: ui.View<Msg>, ch: u32, msg: Msg) {
+    for mods in CTRL { v.key(.Char { ch }, mods, msg.clone()) }
+}
+
+/// Sends `msg` on `Ctrl+Shift+ch`; a letter must be lowercase.
+pub fn bind_ctrl_shift<Msg: std.Clone>(mut v: ui.View<Msg>, ch: u32, msg: Msg) {
+    for ctrl in CTRL {
+        let mods = ui.Mods { cmd: ctrl.cmd, ctrl: ctrl.ctrl, shift: true }
+        v.key(.Char { ch }, mods, msg.clone())
+        // Depending on the keymap, Shift is already applied to the letter and still reported.
+        if ch >= 'a' && ch <= 'z' { v.key(.Char { ch: ch - 32 }, mods, msg.clone()) }
+    }
+}
+
+/// Sends `msg` on `/`, which a Spanish keyboard types with Shift+7.
+pub fn bind_slash<Msg: std.Clone>(mut v: ui.View<Msg>, msg: Msg) {
+    v.key(.Char { ch: '/' }, ui.Mods {}, msg.clone())
+    v.key(.Char { ch: '/' }, ui.Mods { shift: true }, msg.clone())
+}
