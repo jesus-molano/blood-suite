@@ -19,6 +19,7 @@ apps=(
 )
 
 cd -- "$repo_root"
+blood pkg fetch
 for entry in "${apps[@]}"; do
 	pkg="${entry%%:*}"
 	bin="${entry##*:}"
