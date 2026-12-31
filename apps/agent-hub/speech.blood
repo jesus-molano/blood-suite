@@ -1,0 +1,106 @@
+/// Pure speech helpers: whisper output cleanup, silence detection and the two chimes.
+namespace agent_hub
+
+/// Vocabulary hint for whisper. On silence whisper tends to recite it back.
+const WHISPER_HINT: str = "T3 Code, Hyprland, Noctalia, Blood, Opus, Neon, Claude, Antigravity, worktree, thread, agente, dotfiles, CachyOS, commit, branch, pull request."
+
+/// Subtitle credits and sign-offs whisper invents from silence, in Spanish or with `-l auto`.
+const PHANTOMS: [str; 15] = [
+    "gracias", "muchas gracias", "gracias por ver", "gracias por ver el video", "gracias por ver el vídeo",
+    "suscribete", "suscríbete", "suscríbete al canal", "adiós", "hasta la próxima", "música", "silencio",
+    "you", "thank you", "thanks for watching",
+]
+
+const CHIME_RATE: u32 = 48000
+
+/// Lowercases `text` and keeps only its words, separated by single spaces.
+fn plain_words(text: str) -> str {
+    let out = std.text.lower(text)
+    for mark in [".", ",", ";", ":", "¿", "?", "¡", "!", "«", "»", "\"", "…", "♪", "(", ")", "[", "]", "*", "\n", "\t"] {
+        out = out.replace(mark, " ")
+    }
+    std.text.join(std.text.split_whitespace(out), " ")
+}
+
+/// Whether `words` (from `plain_words`) is a run of three or more words of the hint. The first
+/// word is ignored when it is not in the hint: whisper often clips it ("2 Code, Hyprland, ...").
+priv fn echoes_hint(words: str) -> bool {
+    let list = std.text.split_whitespace(words)
+    if list.len() < 3 { return false }
+    let hint = " ${plain_words(WHISPER_HINT)} "
+    if hint.contains(" $words ") { return true }
+    let tail = std.text.join(list.slice(1, list.len()), " ")
+    hint.contains(" $tail ")
+}
+
+/// Whether whisper produced this text from silence instead of speech.
+pub fn is_phantom(text: str) -> bool {
+    let words = plain_words(text)
+    if words.is_empty() { return true }
+    for p in PHANTOMS {
+        if words == p { return true }
+    }
+    words.contains("subtítulos realizados por") || words.contains("subtítulos por la comunidad")
+        || words.contains("amara org") || echoes_hint(words)
+}
+
+/// Removes a leading `[00:00:00.000 --> 00:00:02.000]` stamp.
+priv fn drop_stamp(line: str) -> str {
+    let row = line.trim()
+    if row.starts_with("[") && row.contains("-->") {
+        let at = row.find("]") catch { NotFound => return row }
+        let rest: view str = row[at + 1..row.len()]
+        return rest.trim()
+    }
+    row
+}
+
+/// Joins `whisper-cli` output into one sentence. `.None` when nobody spoke.
+pub fn clean_transcript(raw: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for line in raw.lines() {
+        let row = drop_stamp(line)
+        // Sound tags such as `[MÚSICA]`, `(risas)` or `*aplausos*` are not speech.
+        let tag = (row.starts_with("[") && row.ends_with("]")) || (row.starts_with("(") && row.ends_with(")"))
+            || (row.starts_with("*") && row.ends_with("*"))
+        if row.is_empty() || tag { continue }
+        parts.push(row)
+    }
+    let text = std.text.join(std.text.split_whitespace(std.text.join(parts, " ")), " ")
+    if is_phantom(text) { .None } else { .Some(text) }
+}
+
+/// Loudness (RMS) under which a recording holds no voice: about -56 dBFS, a muted microphone.
+const SILENCE_RMS: f32 = 0.0016
+const LEVEL_WINDOW: u64 = 1600
+
+/// Whether some 100 ms of a WAV recording is louder than a muted microphone. An unreadable file
+/// counts as sound so whisper has the last word.
+pub fn has_sound(wav: [u8]) -> bool {
+    let clip = audio.decode_wav_mono(wav) catch { audio.Error { .. } => return true }
+    let at: u64 = 0
+    while at < clip.samples.len() {
+        let end = std.num.min(at + LEVEL_WINDOW, clip.samples.len())
+        let sum: f32 = 0.0
+        for i in at..end { sum += clip.samples[i] * clip.samples[i] }
+        if std.f32.sqrt(sum / (end - at).to_f32()) > SILENCE_RMS { return true }
+        at = end
+    }
+    false
+}
+
+/// A short two-note chime as a WAV file: rising when listening starts, falling when it ends.
+pub fn chime(rising: bool) -> Vec<u8> fails { audio.Error } {
+    let notes: [f32; 2] = if rising { [659.25, 987.77] } else { [880.0, 587.33] }
+    let each: u64 = 3360
+    let samples: Vec<f32> = []
+    for n in 0..notes.len() {
+        for i in 0..each {
+            let t = i.to_f32() / CHIME_RATE.to_f32()
+            let x = i.to_f32() / each.to_f32()
+            // A sine arch starts and ends each note at zero, so there is no click.
+            samples.push(0.16 * std.f32.sin(std.f32.PI * x) * std.f32.sin(std.f32.TAU * notes[n] * t))
+        }
+    }
+    audio.encode_wav_mono_i16(samples, CHIME_RATE)?
+}

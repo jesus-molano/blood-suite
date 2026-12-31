@@ -1,0 +1,376 @@
+/// Pure appearance rules: catalog, theme palettes, accent edits, contrast and bar geometry. No file or
+/// process access happens here.
+namespace dotf_studio
+
+/// One row of Noctalia's appearance catalog.
+pub struct Appearance {
+    pub id: str
+    pub label: str
+    pub palette_name: str
+    pub mode: str
+    pub bar_style: str
+}
+
+/// Terminal colors as `0xRRGGBB`; `normal` follows ANSI order, black to white.
+pub struct Terminal {
+    pub background: u32
+    pub foreground: u32
+    pub cursor: u32
+    pub normal: Vec<u32>
+}
+
+/// One mode of a palette file: the suite's roles plus the terminal colors the preview paints.
+pub struct Theme {
+    pub roles: cachy_kit.Palette
+    pub terminal: Option<Terminal>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Grade { Aaa, Aa, Low }
+
+@derive(Copy, Eq, Show)
+pub enum Channel { Red, Green, Blue }
+
+const ANSI: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+
+/// Parses the tab-separated catalog, skipping comments and rows with missing columns.
+pub fn parse_catalog(text: str) -> Vec<Appearance> {
+    let out: Vec<Appearance> = []
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let cols = line.split("\t")
+        if cols.len() < 7 { continue }
+        let id = cols[0].trim()
+        let bar_style = cols[6].trim()
+        // All three become file names, so anything path-like is dropped.
+        if !is_safe_name(id) || !is_safe_name(cols[3]) || !is_safe_name(bar_style) { continue }
+        out.push(Appearance { id, label: cols[1].clone(), palette_name: cols[3].clone(), mode: cols[5].trim(), bar_style })
+    }
+    out
+}
+
+priv fn read_terminal(c: std.json.Cursor) -> Terminal fails { std.json.Bad, cachy_kit.BadColor } {
+    let source = c.field("normal")?
+    let normal: Vec<u32> = []
+    for name in ANSI { normal.push(read_color(source, name)?) }
+    Terminal {
+        background: read_color(c, "background")?
+        foreground: read_color(c, "foreground")?
+        cursor: read_color(c, "cursor")?
+        normal
+    }
+}
+
+priv fn read_color(c: std.json.Cursor, key: str) -> u32 fails { std.json.Bad, cachy_kit.BadColor } {
+    let text = c.field(key)?.as_str()?
+    if !text.starts_with("#") { fail cachy_kit.BadColor { key: key.clone() } }
+    let .Some(rgb) = parse_accent(text) else { fail cachy_kit.BadColor { key: key.clone() } }
+    rgb
+}
+
+/// Decodes the `dark` or `light` half of a palette file. A missing `terminal` is valid.
+pub fn parse_theme(text: str, mode: str) -> Theme fails { std.json.Bad, cachy_kit.BadColor } {
+    let c = std.json.Cursor.new(std.bytes.of_str(text)).field(mode)?
+    // `decode_palette` prefers `dark` when a file holds both modes, so it gets only the wanted one.
+    let half = "{\"dark\":"
+    half.push(std.text.from_utf8_slice(c.raw()?) ?? "")
+    half.push("}")
+    let roles = cachy_kit.decode_palette(half)?
+    let terminal: Option<Terminal> = .None
+    if c.opt_field("terminal")? is .Some(t) { terminal = .Some(read_terminal(t)?) }
+    Theme { roles, terminal }
+}
+
+/// The theme's own terminal, or one derived from its roles when the file has none.
+pub fn Theme.terminal_or_fallback(t: Theme) -> Terminal {
+    if t.terminal is .Some(own) { return own.clone() }
+    let p = t.roles
+    Terminal {
+        background: p.surface
+        foreground: p.on_surface
+        cursor: p.primary
+        normal: [p.surface_variant, p.error, p.secondary, p.tertiary, p.primary, p.error, p.secondary, p.on_surface]
+    }
+}
+
+// ---- Accent ----
+
+pub fn hex(rgb: u32) -> str {
+    let s = "#"
+    std.text.push_hex_u64(mut s, (rgb & 0xffffff).to_u64(), 6)
+    s
+}
+
+/// Reads a typed `#rrggbb` accent; the leading `#` is optional and surrounding space is ignored.
+pub fn parse_accent(text: str) -> Option<u32> {
+    let raw = text.trim()
+    let full = if raw.starts_with("#") { raw.clone() } else { "#$raw" }
+    // `parse_hex` also takes short and alpha forms; an accent is always six digits.
+    if full.len() != 7 { return .None }
+    let .Some(rgba) = color.parse_hex(std.bytes.of_str(full)) else { return .None }
+    .Some(rgba >> 8)
+}
+
+priv fn Channel.shift(ch: Channel) -> u32 {
+    match ch {
+        .Red => 16
+        .Green => 8
+        .Blue => 0
+    }
+}
+
+pub fn channel_of(rgb: u32, ch: Channel) -> u32 { (rgb >> ch.shift()) & 255 }
+
+pub fn with_channel(rgb: u32, ch: Channel, value: u32) -> u32 {
+    let kept = rgb - (channel_of(rgb, ch) << ch.shift())
+    kept | (std.num.min(value, 255) << ch.shift())
+}
+
+/// Black or white, whichever reads better on `bg`; the better of the two is never below 4.5:1.
+pub fn ink_for(bg: u32) -> u32 { if cachy_kit.is_light_surface(bg) { 0x000000 } else { 0xffffff } }
+
+/// The theme as adopting accent `rgb` would leave it. The stored accent keeps its own ink.
+pub fn Theme.with_accent(t: Theme, rgb: u32) -> Theme {
+    let out = t.clone()
+    if rgb == t.roles.primary { return out }
+    out.roles.primary = rgb
+    out.roles.on_primary = ink_for(rgb)
+    if t.terminal is .Some(own) {
+        let term = own.clone()
+        term.cursor = rgb
+        out.terminal = .Some(term)
+    }
+    out
+}
+
+@derive(Copy)
+struct Splice {
+    start: u64
+    end: u64
+    rgb: u32
+}
+
+priv fn splice_at(slot: std.json.Cursor, rgb: u32) -> Splice fails { std.json.Bad } {
+    let start = slot.offset()
+    Splice { start, end: start + slot.raw()?.len(), rgb }
+}
+
+/// Returns the palette document with the accent of `mode` replaced, byte for byte otherwise.
+/// `mOnPrimary`, `terminal.cursor` and `terminal.cursorText` follow the accent so the theme stays
+/// readable; passing the stored accent returns the document untouched.
+pub fn with_primary(text: str, mode: str, rgb: u32) -> str fails { std.json.Bad, cachy_kit.BadColor } {
+    if parse_theme(text, mode)?.roles.primary == rgb { return text.clone() }
+    let root = std.json.Cursor.new(std.bytes.of_str(text)).field(mode)?
+    let on = ink_for(rgb)
+    let edits: Vec<Splice> = []
+    edits.push(splice_at(root.field("mPrimary")?, rgb)?)
+    edits.push(splice_at(root.field("mOnPrimary")?, on)?)
+    if root.opt_field("terminal")? is .Some(t) {
+        edits.push(splice_at(t.field("cursor")?, rgb)?)
+        if t.opt_field("cursorText")? is .Some(c) { edits.push(splice_at(c, on)?) }
+    }
+    std.sort.sort_by_key(mut edits) { e => e.start }
+    let out = ""
+    let at: u64 = 0
+    for e in edits {
+        out.push(text[at..e.start])
+        out.push("\"${hex(e.rgb)}\"")
+        at = e.end
+    }
+    out.push(text[at..text.len()])
+    if parse_theme(out, mode)?.roles.primary != rgb { fail cachy_kit.BadColor { key: "mPrimary" } }
+    out
+}
+
+/// The document adopting `rgb` writes over `repo`, the file's current text in the checkout ("" when
+/// new). Other edits waiting there are kept; without any, the deployed `source` is the base, so
+/// going back to its accent also restores its own ink.
+pub fn adopted_document(source: str, repo: str, mode: str, rgb: u32) -> str fails { std.json.Bad, cachy_kit.BadColor } {
+    if repo.is_empty() { return with_primary(source, mode, rgb)? }
+    let only_accent = with_primary(source, mode, parse_theme(repo, mode)?.roles.primary)? == repo
+    with_primary(if only_accent { source } else { repo }, mode, rgb)?
+}
+
+// ---- Contrast ----
+
+priv fn linear(rgb: u32) -> color.Rgb {
+    color.Rgb.from_srgb_u8(channel_of(rgb, .Red).to_u8(), channel_of(rgb, .Green).to_u8(), channel_of(rgb, .Blue).to_u8())
+}
+
+pub fn contrast(fg: u32, bg: u32) -> f64 { color.contrast_ratio(linear(fg), linear(bg)) }
+
+/// WCAG 2 thresholds for normal-size text.
+pub fn grade(ratio: f64) -> Grade {
+    if ratio >= 7.0 { .Aaa } else if ratio >= 4.5 { .Aa } else { .Low }
+}
+
+pub fn Grade.label(g: Grade) -> str {
+    match g {
+        .Aaa => "AAA"
+        .Aa => "AA"
+        .Low => "Bajo"
+    }
+}
+
+/// Truncates instead of rounding, so a failing 4.46 never reads as a passing `4.5:1`.
+pub fn ratio_text(ratio: f64) -> str {
+    let tenths = (ratio * 10.0 + 0.000001).to_u64()
+    "${tenths / 10}.${tenths % 10}:1"
+}
+
+/// The reason to show for a failed `appearance-switch`: its last non-empty stderr line without the
+/// program prefix, or `fallback` when it printed nothing.
+pub fn failure_reason(stderr: str, fallback: str) -> str {
+    let last = ""
+    for line in stderr.lines() {
+        if !line.trim().is_empty() { last = line.trim() }
+    }
+    let reason = last.replace("appearance-switch: ", "")
+    if reason.is_empty() { fallback.clone() } else { clip(reason, 140) }
+}
+
+// ---- Bars ----
+
+@derive(Copy, Eq, Show)
+pub enum BarKind {
+    /// One continuous bar.
+    Solid
+    /// Bar whose screen corners curve into the desktop.
+    Concave
+    /// No backdrop: floating pills away from the edge.
+    Islands
+    /// No backdrop: side pills and a center block hanging from the screen edge.
+    Notch
+}
+
+/// A Noctalia bar style in its own points, plus the Hyprland values it sets.
+pub struct BarLook {
+    pub kind: BarKind = .Solid
+    pub bottom: bool = false
+    pub edge: f32 = 0.0
+    pub ends: f32 = 0.0
+    pub thickness: f32 = 34.0
+    pub radius: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub outlined: bool = false
+    /// Workspaces drawn inside capsules; otherwise bare labels.
+    pub capsule: bool = false
+    pub capsule_radius: f32 = 0.0
+    /// Height of a capsule as a share of the bar.
+    pub capsule_share: f32 = 0.72
+    pub mono: bool = false
+    pub mono_labels: bool = false
+    /// Widgets of the middle block, in order: `media`, `clock` or `active_window`.
+    pub center: Vec<str> = []
+    pub end_clock: bool = false
+    pub labels: Vec<str> = []
+    pub rounding: u64 = 0
+    pub border: u64 = 0
+    pub gaps_in: u64 = 0
+    pub gaps_out: u64 = 0
+    pub blur: bool = false
+}
+
+priv fn number_of(t: toml.Value, key: str, fallback: f32) -> f32 {
+    if t.get_float(key) is .Some(x) { return x.to_f32() }
+    if t.get_int(key) is .Some(n) { n.to_f32() } else { fallback }
+}
+
+/// The number after `key` in a Hyprland batch such as `keyword decoration:rounding 10 ; …`.
+priv fn keyword_value(batch: str, key: str) -> Option<str> {
+    for part in batch.split(";") {
+        let words = part.trim().split(" ")
+        if words.len() == 3 && words[1] == key { return .Some(words[2].clone()) }
+    }
+    .None
+}
+
+priv fn keyword_number(batch: str, key: str) -> u64 {
+    let .Some(text) = keyword_value(batch, key) else { return 0 }
+    std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+priv fn names(t: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.get_array(key) is .Some(items) {
+        for item in items {
+            if item is .Str { v } { out.push(v.clone()) }
+        }
+    }
+    out
+}
+
+priv fn is_mono(table: Option<toml.Value>) -> bool {
+    let .Some(t) = table else { return false }
+    (t.get_str("font_family") ?? "").contains("Mono")
+}
+
+/// The widgets of the bar's `[[capsule_group]]` called `id`.
+priv fn group_members(bar: toml.Value, id: str) -> Vec<str> {
+    if bar.get_array("capsule_group") is .Some(groups) {
+        for g in groups {
+            if g.get_str("id") == .Some(id.clone()) { return names(g, "members") }
+        }
+    }
+    []
+}
+
+/// Reads `bar-styles/<style>.toml` and that style's row of `bar-styles/catalog.tsv`, so the preview
+/// uses the numbers Noctalia and Hyprland get. `.None` when either is missing or broken.
+pub fn parse_bar(style_toml: str, catalog: str, style: str) -> Option<BarLook> {
+    let doc: Option<toml.Value> = try toml.parse(style_toml)
+    let .Some(root) = doc else { return .None }
+    let .Some(bars) = root.get_table("bar") else { return .None }
+    let .Some(bar) = bars.get_table("default") else { return .None }
+    for line in catalog.lines() {
+        let cols = line.split("\t")
+        if cols.len() < 5 || cols[0] != style { continue }
+        let batch = cols[3].clone()
+        let edge = number_of(bar, "margin_edge", 0.0)
+        let opacity = number_of(bar, "background_opacity", 1.0)
+        let kind: BarKind = if opacity <= 0.0 {
+            if edge > 0.0 { .Islands } else { .Notch }
+        } else if bar.get_bool("concave_edge_corners") ?? false {
+            .Concave
+        } else {
+            .Solid
+        }
+        let middle: Vec<str> = []
+        for widget in names(bar, "center") {
+            if widget.starts_with("group:") {
+                middle.append_move(group_members(bar, widget[6..widget.len()]))
+            } else {
+                middle.push(widget.clone())
+            }
+        }
+        let labels = cols[4].trim().split(" ")
+        let mono = is_mono(root.get_table("shell"))
+        let mono_labels = mono
+        if root.get_table("widget") is .Some(widgets) { mono_labels = mono || is_mono(widgets.get_table("workspaces")) }
+        return .Some(BarLook {
+            kind
+            bottom: bar.get_str("position") == .Some("bottom")
+            edge
+            ends: number_of(bar, "margin_ends", 0.0)
+            thickness: number_of(bar, "thickness", 34.0)
+            radius: number_of(bar, "radius", 0.0)
+            // Without a backdrop, the pills carry the opacity.
+            opacity: if opacity > 0.0 { opacity } else { number_of(bar, "capsule_opacity", 1.0) }
+            outlined: number_of(bar, "border_width", 0.0) > 0.0
+            capsule: bar.get_bool("capsule") ?? false
+            capsule_radius: number_of(bar, "capsule_radius", 0.0)
+            capsule_share: number_of(bar, "capsule_thickness", 0.72)
+            mono
+            mono_labels
+            center: middle
+            end_clock: names(bar, "end").contains("clock")
+            labels
+            rounding: keyword_number(batch, "decoration:rounding")
+            border: keyword_number(batch, "general:border_size")
+            gaps_in: keyword_number(batch, "general:gaps_in")
+            gaps_out: keyword_number(batch, "general:gaps_out")
+            blur: keyword_value(batch, "decoration:blur:enabled") == .Some("true")
+        })
+    }
+    .None
+}

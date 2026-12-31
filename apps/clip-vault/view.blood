@@ -1,0 +1,587 @@
+/// Workbench-style declarative UI for `clip-vault` (`760x580`).
+namespace clip_vault
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn mix(a: u32, b: u32, t: f32) -> ui.Color {
+    rgb(cachy_kit.blend_rgb(a, b, t))
+}
+
+priv fn rule_color(p: cachy_kit.Palette) -> ui.Color {
+    mix(p.surface, p.outline, 0.72)
+}
+
+priv fn subtle_surface(p: cachy_kit.Palette) -> ui.Color {
+    mix(p.surface, p.surface_variant, 0.78)
+}
+
+priv fn active_row_bg(p: cachy_kit.Palette) -> ui.Color {
+    mix(p.surface, p.hover, 0.85)
+}
+
+priv fn hover_row_bg(p: cachy_kit.Palette) -> ui.Color {
+    mix(p.surface, p.hover, 0.45)
+}
+
+priv fn h_rule(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str) {
+    let st = v.style(ui.Style { bg: .Some(rule_color(p)) })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed(1.0) })
+}
+
+priv fn v_rule(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str) {
+    let st = v.style(ui.Style { bg: .Some(rule_color(p)) })
+    v.rect(key, ui.Box { style: st, w: .Fixed(1.0), h: .Fill })
+}
+
+priv fn label_text(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style {
+        color: .Some(color)
+        font: ui.Font.sized(size, face)
+    })
+    v.text(key, text, st)
+}
+
+priv fn glyph_text(mut v: ui.View<Msg>, has_icons: bool, key: str, glyph: str, size: f32, color: ui.Color) {
+    if !has_icons || glyph.is_empty() { return }
+    let st = v.style(ui.Style {
+        color: .Some(color)
+        font: ui.Font.sized(size, noctalia_ui.FACE_ICON)
+    })
+    v.text(key, glyph, st)
+}
+
+/// Registers all window-wide keyboard shortcuts (zero `Alt+*`, zero `Ctrl+G`, zero `Super+*`).
+priv fn bind_shortcuts(s: AppState, mut v: ui.View<Msg>) {
+    // Always active, including while typing inside the search field.
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Enter, ui.Mods {}, .CopyAndClose)
+    v.key(.Down, ui.Mods {}, .Move { delta: 1 })
+    v.key(.Up, ui.Mods {}, .Move { delta: -1 })
+    noctalia_ui.bind_ctrl(mut v, 'j', .Move { delta: 1 })
+    noctalia_ui.bind_ctrl(mut v, 'k', .Move { delta: -1 })
+    noctalia_ui.bind_ctrl(mut v, 'n', .Move { delta: 1 })
+    noctalia_ui.bind_ctrl(mut v, 'p', .Move { delta: -1 })
+    noctalia_ui.bind_slash(mut v, .FocusSearch)
+
+    // Single-key navigation and actions (yield to the focused search field automatically).
+    v.key(.Char { ch: '1' }, ui.Mods {}, .SwitchTab { tab: .Snippets })
+    v.key(.Char { ch: '2' }, ui.Mods {}, .SwitchTab { tab: .Transform })
+    v.key(.Char { ch: 'j' }, ui.Mods {}, .Move { delta: 1 })
+    v.key(.Char { ch: 'k' }, ui.Mods {}, .Move { delta: -1 })
+    v.key(.Char { ch: 'd' }, ui.Mods {}, .Move { delta: PAGE_JUMP.to_i64() })
+    v.key(.Char { ch: 'u' }, ui.Mods {}, .Move { delta: -(PAGE_JUMP.to_i64()) })
+    v.key(.Char { ch: 'g' }, ui.Mods {}, .JumpTop)
+    v.key(.Char { ch: 'G' }, ui.Mods { shift: true }, .JumpBottom)
+    v.key(.Char { ch: 'G' }, ui.Mods {}, .JumpBottom)
+    v.key(.Char { ch: 'y' }, ui.Mods {}, .CopyKeepOpen)
+    v.key(.Char { ch: 'x' }, ui.Mods {}, .ShareSelected)
+    v.key(.Char { ch: 'r' }, ui.Mods {}, .ReloadClipboard)
+    if !s.search_focused {
+        v.key(.Char { ch: 'q' }, ui.Mods {}, .Quit)
+    }
+}
+
+struct TabSpec {
+    key: str
+    num: str
+    glyph: str
+    title: str
+    tab: Tab
+}
+
+priv fn draw_tab(mut v: ui.View<Msg>, p: cachy_kit.Palette, has_icons: bool, spec: TabSpec, active: bool) {
+    let text_col = if active { rgb(p.on_surface) } else { rgb(p.on_surface_variant) }
+    let key_col = if active { rgb(p.primary) } else { rgb(p.on_surface_variant) }
+    let bar_col = if active { rgb(p.primary) } else { ui.Color.clear() }
+    let col_st = v.style(ui.Style {
+        hover_bg: .Some(hover_row_bg(p))
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true }
+    })
+    v.col(spec.key, ui.Box { style: col_st, w: .Hug, h: .Fixed(42.0), justify: .SpaceBetween }) { mut v =>
+        v.on_click(.SwitchTab { tab: spec.tab })
+        v.row("inner", ui.Box { w: .Hug, h: .Fixed(38.0), gap: 7.0, align: .Center }) { mut v =>
+            label_text(mut v, "num", spec.num, 11.0, noctalia_ui.FACE_DIGITS, key_col)
+            glyph_text(mut v, has_icons, "ico", spec.glyph, 13.5, if active { rgb(p.primary) } else { rgb(p.on_surface_variant) })
+            label_text(mut v, "lbl", spec.title, 13.0, if active { noctalia_ui.FACE_TITLE } else { noctalia_ui.FACE_BODY }, text_col)
+        }
+        let bar_st = v.style(ui.Style { bg: .Some(bar_col) })
+        v.rect("underline", ui.Box { style: bar_st, w: .Fill, h: .Fixed(2.0) })
+    }
+}
+
+priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(rgb(p.surface))
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }
+    })
+    v.row("header", ui.Box { style: hdr_st, w: .Fill, h: .Fixed(42.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("tabs", ui.Box { w: .Hug, h: .Fixed(42.0), gap: 4.0, align: .Center }) { mut v =>
+            draw_tab(
+                mut v,
+                p,
+                s.has_icons,
+                TabSpec { key: "tab_snippets", num: "1", glyph: noctalia_ui.ICON_CLIPPY, title: "Snippets", tab: .Snippets },
+                s.tab is .Snippets,
+            )
+            draw_tab(
+                mut v,
+                p,
+                s.has_icons,
+                TabSpec { key: "tab_transform", num: "2", glyph: noctalia_ui.ICON_DIFF, title: "Transformar", tab: .Transform },
+                s.tab is .Transform,
+            )
+        }
+        let meta = match s.tab {
+            .Snippets => {
+                let src = match s.snippet_source {
+                    .File { .. } => "snippets.toml"
+                    .Embedded => "embebidos"
+                    .FallbackBroken { .. } => "respaldo"
+                }
+                "${s.filtered.len()}/${s.snippets.len()} · $src"
+            }
+            .Transform => "${s.analysis.kind_label} · ${s.analysis.items.len()} opciones"
+        }
+        v.row("meta_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            label_text(mut v, "meta", meta, 11.0, noctalia_ui.FACE_DIGITS, rgb(p.on_surface_variant))
+        }
+    }
+}
+
+/// Renders monospace lines without relying on huge single-node text wrapping.
+priv fn draw_code_lines(mut v: ui.View<Msg>, p: cachy_kit.Palette, text: str, max_lines: u64) {
+    let line_st = v.style(ui.Style {
+        color: .Some(rgb(p.on_surface))
+        font: ui.Font.sized(12.0, noctalia_ui.FACE_DIGITS)
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(rgb(p.on_surface_variant))
+        font: ui.Font.sized(11.0, noctalia_ui.FACE_DIGITS)
+    })
+    let lines = text.lines()
+    if lines.is_empty() {
+        v.text("empty", "(vacío)", muted_st)
+        return
+    }
+    let shown: u64 = 0
+    for i in 0..lines.len() {
+        if shown >= max_lines {
+            let rem = lines.len() - shown
+            v.text("more", "… (+$rem líneas más)", muted_st)
+            break
+        }
+        let line = lines[i]
+        // Empty lines still occupy vertical rhythm; keep full line text so previews never hide content.
+        let display = if line.is_empty() { " " } else { line.clone() }
+        v.text("l_$i", display, line_st)
+        shown += 1
+    }
+}
+
+priv fn draw_snippets_tab(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette
+    v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Recessed search strip (`root -> body -> search_bar -> search`).
+        let search_bar_st = v.style(ui.Style {
+            bg: .Some(subtle_surface(p))
+            pad: ui.Insets { left: 14.0, top: 4.0, right: 14.0, bottom: 4.0, specified: true }
+        })
+        v.row("search_bar", ui.Box { style: search_bar_st, w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
+            let ico_col = if s.search_focused { rgb(p.primary) } else { rgb(p.on_surface_variant) }
+            glyph_text(mut v, s.has_icons, "search_ico", noctalia_ui.ICON_SEARCH, 13.5, ico_col)
+            let field_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                color: .Some(rgb(p.on_surface))
+                caret_ink: .Some(rgb(p.primary))
+                font: ui.Font.sized(13.0, noctalia_ui.FACE_BODY)
+                pad: ui.Insets { left: 2.0, top: 4.0, right: 4.0, bottom: 4.0, specified: true }
+            })
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: field_st }
+            v.field("search", "Buscar snippets (/ para enfocar)…", s.query, spec) { move text =>
+                Msg.QueryChanged { text }
+            }
+            let badge_txt = if s.search_focused {
+                "Ctrl+J/K mover · Esc salir"
+            } else if !s.query.is_empty() {
+                "Esc limpiar"
+            } else {
+                "/"
+            }
+            label_text(mut v, "search_hint", badge_txt, 10.5, noctalia_ui.FACE_DIGITS, rgb(p.on_surface_variant))
+        }
+        h_rule(mut v, p, "search_rule")
+
+        // Truthful warning bar when user's `snippets.toml` could not be parsed.
+        if s.snippet_source is .FallbackBroken { reason, .. } {
+            let warn_st = v.style(ui.Style {
+                bg: .Some(mix(p.surface, p.tertiary, 0.12))
+                pad: ui.Insets { left: 14.0, top: 5.0, right: 14.0, bottom: 5.0, specified: true }
+            })
+            v.row("toml_warn", ui.Box { style: warn_st, w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                glyph_text(mut v, s.has_icons, "warn_ico", noctalia_ui.ICON_WARNING, 12.5, rgb(p.tertiary))
+                label_text(mut v, "warn_txt", "snippets.toml: $reason (usando embebidos)", 11.5, noctalia_ui.FACE_BODY, rgb(p.tertiary))
+            }
+            h_rule(mut v, p, "warn_rule")
+        }
+
+        // Asymmetric two-pane split: flat hairline list left | full monospace preview right.
+        v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("snip_list", ui.Box { w: .Fixed(298.0), h: .Fill }) { mut v =>
+                if s.filtered.is_empty() {
+                    let empty_st = v.style(ui.Style {
+                        pad: ui.Insets.all(16.0)
+                    })
+                    v.col("empty_list", ui.Box { style: empty_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        label_text(mut v, "e1", "Sin coincidencias", 13.0, noctalia_ui.FACE_STRONG, rgb(p.on_surface))
+                        label_text(mut v, "e2", "Pulsa Esc para limpiar el filtro.", 11.5, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                    }
+                } else {
+                    let row_plain = v.style(ui.Style {
+                        bg: .Some(rgb(p.surface))
+                        hover_bg: .Some(hover_row_bg(p))
+                    })
+                    let row_sel = v.style(ui.Style {
+                        bg: .Some(active_row_bg(p))
+                    })
+                    let rail_on = v.style(ui.Style { bg: .Some(rgb(p.primary)) })
+                    let rail_off = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                    let title_on = v.style(ui.Style { color: .Some(rgb(p.on_surface)), font: ui.Font.sized(12.5, noctalia_ui.FACE_STRONG) })
+                    let title_off = v.style(ui.Style { color: .Some(rgb(p.on_surface)), font: ui.Font.sized(12.5, noctalia_ui.FACE_BODY) })
+                    let group_st = v.style(ui.Style { color: .Some(rgb(p.primary)), font: ui.Font.sized(10.0, noctalia_ui.FACE_DIGITS) })
+                    let group_dim = v.style(ui.Style { color: .Some(rgb(p.on_surface_variant)), font: ui.Font.sized(10.0, noctalia_ui.FACE_DIGITS) })
+                    let sub_st = v.style(ui.Style { color: .Some(rgb(p.on_surface_variant)), font: ui.Font.sized(11.0, noctalia_ui.FACE_DIGITS) })
+                    let hr_st = v.style(ui.Style { bg: .Some(rule_color(p)) })
+
+                    for i in 0..s.filtered.len() {
+                        let sn_idx = s.filtered[i]
+                        let sn = s.snippets[sn_idx]
+                        let active = i == s.snippet_sel
+                        v.col("srow_$i", ui.Box { style: if active { row_sel } else { row_plain }, w: .Fill, h: .Hug }) { mut v =>
+                            v.on_click(.SelectSnippet { idx: i })
+                            v.row("inner", ui.Box { w: .Fill, h: .Fixed(50.0), align: .Center }) { mut v =>
+                                v.rect("rail", ui.Box { style: if active { rail_on } else { rail_off }, w: .Fixed(2.0), h: .Fill })
+                                v.col("txt", ui.Box {
+                                    w: .Fill
+                                    h: .Fill
+                                    gap: 3.0
+                                    justify: .Center
+                                    pad: ui.Insets { left: 12.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                                }) { mut v =>
+                                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.text("t", truncate_chars(sn.title, 28), if active { title_on } else { title_off })
+                                        v.text("g", sn.group, if active { group_st } else { group_dim })
+                                    }
+                                    v.text("p", snippet_preview_line(sn.body, 36), sub_st)
+                                }
+                            }
+                            v.rect("hr", ui.Box { style: hr_st, w: .Fill, h: .Fixed(1.0) })
+                        }
+                    }
+                }
+            }
+
+            v_rule(mut v, p, "split_rule")
+
+            // Right preview pane
+            v.col("preview", ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 10.0
+                pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 12.0, specified: true }
+            }) { mut v =>
+                if s.selected_snippet() is .Some(sn) {
+                    v.col("p_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.row("p_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            label_text(mut v, "p_title", truncate_chars(sn.title, 44), 14.5, noctalia_ui.FACE_TITLE, rgb(p.on_surface))
+                            label_text(mut v, "p_grp", sn.group, 11.0, noctalia_ui.FACE_DIGITS, rgb(p.primary))
+                        }
+                        if !sn.note.is_empty() {
+                            label_text(mut v, "p_note", sn.note, 12.0, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                        }
+                        if !sn.tags.is_empty() {
+                            let tag_line = "#${std.text.join(sn.tags, "  #")}"
+                            label_text(mut v, "p_tags", tag_line, 11.0, noctalia_ui.FACE_DIGITS, rgb(p.on_surface_variant))
+                        }
+                    }
+                    h_rule(mut v, p, "p_rule")
+                    let well_st = v.style(ui.Style {
+                        bg: .Some(subtle_surface(p))
+                        border: .Some(rule_color(p))
+                        border_w: 1.0
+                        radius: 4.0
+                        pad: ui.Insets.all(12.0)
+                    })
+                    v.scroll("p_code", ui.Box { style: well_st, w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                        draw_code_lines(mut v, p, sn.body, 40)
+                    }
+                    v.row("p_actions", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                        v.row("a_copy", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                            glyph_text(mut v, s.has_icons, "i_cp", noctalia_ui.ICON_COPY, 12.0, rgb(p.primary))
+                            label_text(mut v, "l_cp", "Enter copiar y cerrar · y sin cerrar", 11.0, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                        }
+                        v.row("a_share", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                            glyph_text(mut v, s.has_icons, "i_sh", noctalia_ui.ICON_SEND, 12.0, rgb(p.on_surface_variant))
+                            label_text(mut v, "l_sh", "x local-share", 11.0, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                        }
+                    }
+                } else {
+                    label_text(mut v, "none", "Selecciona un snippet para ver su contenido completo.", 12.5, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_color_card(mut v: ui.View<Msg>, p: cachy_kit.Palette, has_icons: bool, ci: ColorInfo) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(subtle_surface(p))
+        border: .Some(rule_color(p))
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true }
+    })
+    v.row("color_card", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        let sw_st = v.style(ui.Style {
+            bg: .Some(rgb(ci.rgb))
+            border: .Some(rule_color(p))
+            border_w: 1.0
+            radius: 4.0
+        })
+        v.rect("swatch", ui.Box { style: sw_st, w: .Fixed(56.0), h: .Fixed(56.0) })
+        v.col("c_meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("c_vals", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                glyph_text(mut v, has_icons, "c_ico", noctalia_ui.ICON_SYMBOL_COLOR, 13.0, rgb(p.primary))
+                label_text(mut v, "c_hex", ci.hex, 13.0, noctalia_ui.FACE_DIGITS, rgb(p.on_surface))
+                label_text(mut v, "c_sep", "·", 12.0, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                label_text(mut v, "c_rgb", ci.rgb_css, 12.0, noctalia_ui.FACE_DIGITS, rgb(p.on_surface_variant))
+            }
+            v.row("c_wcag", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                let w_ok = ci.contrast_white >= 4.5
+                let b_ok = ci.contrast_black >= 4.5
+                label_text(
+                    mut v,
+                    "w_ratio",
+                    "vs blanco ${format_ratio_2(ci.contrast_white)}:1 (${ci.wcag_white})",
+                    11.5,
+                    noctalia_ui.FACE_DIGITS,
+                    if w_ok { rgb(p.ok) } else { rgb(p.on_surface_variant) },
+                )
+                label_text(
+                    mut v,
+                    "b_ratio",
+                    "vs negro ${format_ratio_2(ci.contrast_black)}:1 (${ci.wcag_black})",
+                    11.5,
+                    noctalia_ui.FACE_DIGITS,
+                    if b_ok { rgb(p.ok) } else { rgb(p.on_surface_variant) },
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_transform_tab(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette
+    v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Source summary strip
+        let src_st = v.style(ui.Style {
+            bg: .Some(subtle_surface(p))
+            pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+        })
+        v.row("src_bar", ui.Box { style: src_st, w: .Fill, h: .Fixed(38.0), gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("src_left", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                let tag_bg = mix(p.surface, p.primary, 0.16)
+                let tag_st = v.style(ui.Style {
+                    bg: .Some(tag_bg)
+                    border: .Some(mix(p.surface, p.primary, 0.45))
+                    border_w: 1.0
+                    radius: 3.0
+                    pad: ui.Insets { left: 7.0, top: 2.0, right: 7.0, bottom: 2.0, specified: true }
+                })
+                v.row("kind_tag", ui.Box { style: tag_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    label_text(mut v, "kind", s.analysis.kind_label, 11.0, noctalia_ui.FACE_DIGITS, rgb(p.primary))
+                }
+                let raw_line = if !s.clipboard_err.is_empty() {
+                    s.clipboard_err.clone()
+                } else if s.clipboard_raw.trim().is_empty() {
+                    "Sin texto en el portapapeles · pulsa r para releer"
+                } else {
+                    truncate_chars(to_single_line(s.clipboard_raw), 62)
+                }
+                let raw_col = if !s.clipboard_err.is_empty() { rgb(p.error) } else { rgb(p.on_surface_variant) }
+                label_text(mut v, "raw_sample", raw_line, 11.5, noctalia_ui.FACE_DIGITS, raw_col)
+            }
+            v.row("reload_btn", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: 5.0
+                align: .Center
+                pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true }
+            }) { mut v =>
+                v.on_click(.ReloadClipboard)
+                glyph_text(mut v, s.has_icons, "r_ico", noctalia_ui.ICON_REFRESH, 12.0, rgb(p.on_surface_variant))
+                label_text(mut v, "r_lbl", "r releer", 11.0, noctalia_ui.FACE_DIGITS, rgb(p.on_surface_variant))
+            }
+        }
+        h_rule(mut v, p, "src_rule")
+
+        // Asymmetric two-pane split: transforms left | live preview right
+        v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("tx_list", ui.Box { w: .Fixed(266.0), h: .Fill }) { mut v =>
+                if s.analysis.items.is_empty() {
+                    v.col("empty_tx", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                        label_text(mut v, "et1", "Portapapeles vacío", 13.0, noctalia_ui.FACE_STRONG, rgb(p.on_surface))
+                        label_text(mut v, "et2", "Copia texto y pulsa r para analizarlo.", 11.5, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                    }
+                } else {
+                    let row_plain = v.style(ui.Style {
+                        bg: .Some(rgb(p.surface))
+                        hover_bg: .Some(hover_row_bg(p))
+                    })
+                    let row_sel = v.style(ui.Style {
+                        bg: .Some(active_row_bg(p))
+                    })
+                    let rail_on = v.style(ui.Style { bg: .Some(rgb(p.primary)) })
+                    let rail_off = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                    let lbl_on = v.style(ui.Style { color: .Some(rgb(p.on_surface)), font: ui.Font.sized(12.5, noctalia_ui.FACE_STRONG) })
+                    let lbl_off = v.style(ui.Style { color: .Some(rgb(p.on_surface)), font: ui.Font.sized(12.5, noctalia_ui.FACE_BODY) })
+                    let hint_st = v.style(ui.Style { color: .Some(rgb(p.on_surface_variant)), font: ui.Font.sized(11.0, noctalia_ui.FACE_BODY) })
+                    let rec_st = v.style(ui.Style { color: .Some(rgb(p.primary)), font: ui.Font.sized(10.0, noctalia_ui.FACE_DIGITS) })
+                    let hr_st = v.style(ui.Style { bg: .Some(rule_color(p)) })
+
+                    for i in 0..s.analysis.items.len() {
+                        let tx = s.analysis.items[i]
+                        let active = i == s.transform_sel
+                        v.col("trow_$i", ui.Box { style: if active { row_sel } else { row_plain }, w: .Fill, h: .Hug }) { mut v =>
+                            v.on_click(.SelectTransform { idx: i })
+                            v.row("inner", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center }) { mut v =>
+                                v.rect("rail", ui.Box { style: if active { rail_on } else { rail_off }, w: .Fixed(2.0), h: .Fill })
+                                v.col("txt", ui.Box {
+                                    w: .Fill
+                                    h: .Fill
+                                    gap: 2.0
+                                    justify: .Center
+                                    pad: ui.Insets { left: 12.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                                }) { mut v =>
+                                    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.text("l", truncate_chars(tx.label, 28), if active { lbl_on } else { lbl_off })
+                                        if tx.recommended { v.text("rec", "auto", rec_st) }
+                                    }
+                                    v.text("h", truncate_chars(tx.hint, 34), hint_st)
+                                }
+                            }
+                            v.rect("hr", ui.Box { style: hr_st, w: .Fill, h: .Fixed(1.0) })
+                        }
+                    }
+                }
+            }
+
+            v_rule(mut v, p, "tx_split_rule")
+
+            // Right live preview pane
+            v.col("tx_preview", ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 10.0
+                pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 12.0, specified: true }
+            }) { mut v =>
+                if s.selected_transform() is .Some(tx) {
+                    v.col("tp_hdr", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("tp_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            label_text(mut v, "tp_lbl", tx.label, 14.5, noctalia_ui.FACE_TITLE, rgb(p.on_surface))
+                            label_text(mut v, "tp_bytes", "${tx.output.len()} B", 11.0, noctalia_ui.FACE_DIGITS, rgb(p.on_surface_variant))
+                        }
+                        label_text(mut v, "tp_sum", s.analysis.summary, 11.5, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                    }
+
+                    if s.analysis.color is .Some(ci) {
+                        draw_color_card(mut v, p, s.has_icons, ci)
+                    }
+
+                    if !tx.warning.is_empty() {
+                        let w_st = v.style(ui.Style {
+                            bg: .Some(mix(p.surface, p.tertiary, 0.14))
+                            border: .Some(mix(p.surface, p.tertiary, 0.45))
+                            border_w: 1.0
+                            radius: 4.0
+                            pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                        })
+                        v.row("jwt_warn", ui.Box { style: w_st, w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                            glyph_text(mut v, s.has_icons, "jw_ico", noctalia_ui.ICON_WARNING, 12.5, rgb(p.tertiary))
+                            label_text(mut v, "jw_txt", tx.warning, 11.5, noctalia_ui.FACE_BODY, rgb(p.tertiary))
+                        }
+                    }
+
+                    h_rule(mut v, p, "tp_rule")
+                    let well_st = v.style(ui.Style {
+                        bg: .Some(subtle_surface(p))
+                        border: .Some(rule_color(p))
+                        border_w: 1.0
+                        radius: 4.0
+                        pad: ui.Insets.all(12.0)
+                    })
+                    v.scroll("tp_code", ui.Box { style: well_st, w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                        draw_code_lines(mut v, p, tx.output, 44)
+                    }
+                    v.row("tp_actions", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                        v.row("ta_copy", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                            glyph_text(mut v, s.has_icons, "ti_cp", noctalia_ui.ICON_COPY, 12.0, rgb(p.primary))
+                            label_text(mut v, "tl_cp", "Enter copiar y cerrar · y sin cerrar", 11.0, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                        }
+                        v.row("ta_share", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                            glyph_text(mut v, s.has_icons, "ti_sh", noctalia_ui.ICON_SEND, 12.0, rgb(p.on_surface_variant))
+                            label_text(mut v, "tl_sh", "x local-share", 11.0, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                        }
+                    }
+                } else {
+                    label_text(mut v, "tp_empty", "No hay transformaciones disponibles para el portapapeles actual.", 12.5, noctalia_ui.FACE_BODY, rgb(p.on_surface_variant))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_footer(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let ft_st = v.style(ui.Style {
+        bg: .Some(subtle_surface(p))
+        pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }
+    })
+    v.row("footer", ui.Box { style: ft_st, w: .Fill, h: .Fixed(30.0), gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        let keys = match s.tab {
+            .Snippets => "1/2 pestañas · / buscar · j/k mover · Enter copiar · y mantener · x compartir · Esc/q"
+            .Transform => "1/2 pestañas · j/k elegir · Enter copiar · y mantener · r releer · x compartir · Esc/q"
+        }
+        label_text(mut v, "keys", keys, 10.5, noctalia_ui.FACE_DIGITS, rgb(p.on_surface_variant))
+        if !s.toast.is_empty() {
+            let col = if s.toast_is_err { rgb(p.error) } else { rgb(p.ok) }
+            let ico = if s.toast_is_err { noctalia_ui.ICON_ERROR } else { noctalia_ui.ICON_CHECK }
+            v.row("toast", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                glyph_text(mut v, s.has_icons, "t_ico", ico, 11.5, col)
+                label_text(mut v, "t_msg", s.toast, 11.0, noctalia_ui.FACE_STRONG, col)
+            }
+        }
+    }
+}
+
+/// Top-level `ui.View` draw entry point.
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette
+    bind_shortcuts(s, mut v)
+    let root_st = v.style(ui.Style {
+        bg: .Some(rgb(p.surface))
+        border: .Some(rule_color(p))
+        border_w: 1.0
+        clip_children: true
+    })
+    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        draw_header(s, mut v)
+        h_rule(mut v, p, "hdr_rule")
+        match s.tab {
+            .Snippets => draw_snippets_tab(s, mut v)
+            .Transform => draw_transform_tab(s, mut v)
+        }
+        h_rule(mut v, p, "ftr_rule")
+        draw_footer(s, mut v)
+    }
+}

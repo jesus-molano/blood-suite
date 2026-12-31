@@ -1,3 +1,208 @@
+/// dotf-studio: one window to update, collect and publish `~/.dotfiles` and to tune Noctalia's
+/// appearances.
 namespace dotf_studio
 
-pub fn main() -> u8 { 0 }
+const TITLE: str = "dotf-studio"
+const FRAME_MS: u64 = 16
+const IDLE_MS: u64 = 100
+/// How often the theme, the appearances and the pending palettes are checked.
+const WATCH_NS: u64 = 1_500_000_000
+/// Slot for the kanji workspace labels of the `hairline` bar; `noctalia_ui` owns 16 to 20.
+const FACE_KANJI: u8 = 21
+const USAGE: str = """
+Uso: dotf-studio [--window | --toggle]
+     dotf-studio --screenshot RUTA.png [centro|diff|apariencia|bundles]
+
+  --window      Abre la ventana (es lo que hace sin opciones)
+  --toggle      Cierra la ventana si ya está abierta; si no, la abre
+  --screenshot  Guarda una captura sin abrir ninguna ventana
+  --help        Muestra esta ayuda
+"""
+
+priv fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$TITLE: $text") }
+
+priv fn fail_with(text: str) -> u8 needs { std.sys.Stdio } {
+    warn(text)
+    1
+}
+
+priv fn load_faces(mut sh: ui.Window) needs { ui.WindowHost, std.sys.Stdio } {
+    if !noctalia_ui.load_fonts(mut sh) { warn("falta alguna fuente; uso la del sistema") }
+    if !noctalia_ui.load_icons(mut sh) { warn("falta JetBrainsMono Nerd Font: no se verán los iconos") }
+    if !sh.font(FACE_KANJI, "Noto Sans CJK JP", ui.FACE_REGULAR) { warn("falta Noto Sans CJK JP para la barra hairline") }
+}
+
+/// Everything read before the first frame; Git and chezmoi come later.
+priv fn first_state(at: Places, palette: cachy_kit.Palette) -> State needs { std.sys.Fs, std.sys.Clock } {
+    let s = State { palette, places: at.clone() }
+    s.look.items = load_items(at)
+    s.look.active = read_active(at)
+    s.look.clock = clock_text()
+    s.look.open()
+    s
+}
+
+priv fn theme_watch() -> cachy_kit.ThemeWatch needs { std.sys.Env, std.sys.Fs } {
+    let watch = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    let _ = watch.poll()
+    watch
+}
+
+/// Carries out what a key or button asked for. Returns whether the window has something new to show.
+priv fn run_errand(mut s: State, mut job: Option<std.sys.IoChild>, mut sh: ui.Window) -> bool
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(errand) = s.errand else { return false }
+    s.errand = .None
+    match errand {
+        .Apply => start_apply(mut s, mut job)
+        .AdoptAccent => adopt_accent(mut s)
+        .CopyAccent => {
+            let text = hex(s.look.accent)
+            // Without `wl-copy`, the window's own clipboard lasts as long as the window.
+            s.look.finish_copy(run_copy(copy_command(text)) || sh.clipboard_write(text))
+        }
+    }
+    true
+}
+
+priv fn run_window(at: Places) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let watch = theme_watch()
+    let s = first_state(at, watch.current)
+    s.wants_refresh = true
+    // Closed after the window, so a slow read or script never keeps a closed window on screen.
+    let loader = Loader.new()
+    defer loader.close()
+    let job: Option<std.sys.IoChild> = .None
+    defer finish_job(move job)
+    let sh = ui.Window.open(WIDTH, HEIGHT, TITLE, noctalia_ui.window_theme(s.palette), .Standard { min_w_pt: WIDTH, min_h_pt: HEIGHT })
+    if !sh.is_open() { return fail_with("no se pudo abrir la ventana (Wayland o Vulkan no disponible)") }
+    defer sh.close()
+    load_faces(mut sh)
+    let q = Runner.new()
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let exports = dir_stamp(at.pending)
+    let looks = look_stamp(at)
+    let watched = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(watched) >= WATCH_NS {
+            watched = now
+            if watch.poll() is .Some(palette) {
+                if palette.is_light != s.palette.is_light { let _ = sh.set_theme(noctalia_ui.window_theme(palette)) }
+                s.palette = palette
+                w.invalidate()
+            }
+            let seen = dir_stamp(at.pending)
+            if seen != exports {
+                exports = seen
+                s.wants_refresh = true
+            }
+            let fresh = look_stamp(at)
+            if fresh != looks {
+                looks = fresh
+                s.look.refresh(load_items(at))
+                w.invalidate()
+            }
+            let active = read_active(at)
+            let clock = clock_text()
+            if active != s.look.active || clock != s.look.clock {
+                s.look.active = active
+                s.look.clock = clock
+                w.invalidate()
+            }
+        }
+        if drive(mut s, mut q) { w.invalidate() }
+        if run_errand(mut s, mut job, mut sh) { w.invalidate() }
+        if poll_apply(mut s, mut job) { w.invalidate() }
+        if s.open_path is .Some(path) {
+            open_file(path)
+            s.open_path = .None
+        }
+        if run_scroll(mut w, mut s) { w.invalidate() }
+        let kind = w.step_host_with(s, mut sh, draw)
+        // A scroll that waited for this frame's layout runs before the next one.
+        let active = w.wants_frame() || s.glide.is_some() || s.reveal
+        if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            let _ = sh.present(mut w, kind, active)
+        }
+        // After the frame, so the window is already on screen when the first read begins.
+        if loader.poll(mut s) { w.invalidate() }
+        let wait_ms: u64 = if active { FRAME_MS } else { IDLE_MS }
+        if !sh.poll_inputs_with(wait_ms, mut events, mut w, mut s, ui.OutlineText {}, draw, on) { break }
+    }
+    q.close()
+    0
+}
+
+/// Runs the window as the only one, or closes the one that is open when `toggle` asks for it.
+priv fn launch(at: Places, toggle: bool) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    // Without a private runtime folder there is no safe place for the lock.
+    let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_window(at) }
+    let got = cachy_kit.acquire(rt_dir, TITLE, toggle) catch {
+        std.sys.IoError { path, .. } => return fail_with("no se pudo crear el bloqueo de instancia: $path")
+        cachy_kit.BadAppName { .. } => return fail_with("nombre de instancia no válido")
+    }
+    match got {
+        .ToggledOff => 0
+        .AlreadyRunning => {
+            warn("ya está abierto")
+            0
+        }
+        .Owned(lock) => {
+            let code = run_window(at)
+            lock.release()
+            code
+        }
+    }
+}
+
+struct Shot { path: str, view: str }
+
+/// Draws one settled frame offscreen. Nothing here can apply, adopt or publish: errands and plans
+/// need the frame loop of `run_window`.
+priv fn run_screenshot(at: Places, shot: Shot) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let tab: u64 = match shot.view {
+        "centro" => TAB_CENTER
+        "diff" => TAB_DIFF
+        "apariencia" => TAB_LOOK
+        "bundles" => TAB_BUNDLES
+        _ => {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    let watch = theme_watch()
+    let s = first_state(at, watch.current)
+    s.tab = tab
+    if tab != TAB_LOOK { s.apply(read_snapshot(at)) }
+    let sh = noctalia_ui.open_headless(WIDTH, HEIGHT, TITLE, s.palette)
+    if !sh.is_open() { return fail_with("no se pudo abrir la superficie GPU sin ventana") }
+    defer sh.close()
+    load_faces(mut sh)
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    w.prefer(.Instant)
+    w.input_with(mut s, ui.Input.Move { x: -1.0, y: -1.0 }, draw, on)
+    let kind = w.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    if !sh.screenshot(shot.path) { return fail_with("no se pudo guardar ${shot.path}") }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, std.sys.Threads.Live } {
+        let args = std.os.args()
+        let first = args.get_cloned(0) ?? "--window"
+        if args.len() < 2 && (first == "--help" || first == "-h") {
+            std.sys.Stdio.write_out(std.bytes.of_str(USAGE)) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let .Some(at) = user_places() else { return fail_with("falta la variable HOME") }
+        if args.len() < 2 && (first == "--window" || first == "--toggle") { return launch(at, first == "--toggle") }
+        if first == "--screenshot" && (args.len() == 2 || args.len() == 3) {
+            return run_screenshot(at, Shot { path: args[1].clone(), view: args.get_cloned(2) ?? "centro" })
+        }
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    }
+}

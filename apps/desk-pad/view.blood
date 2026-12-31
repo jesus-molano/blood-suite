@@ -1,0 +1,378 @@
+/// Ruled technical calculation sheet view (`$ui-craft`) for Desk Pad.
+namespace desk_pad
+
+const ROW_H: f32 = 40.0
+const RESULT_W: f32 = 296.0
+const GUTTER_W: f32 = 30.0
+const RAIL_W: f32 = 2.0
+
+priv fn rgb(c: u32, alpha: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(c, alpha) }
+
+priv fn bind_ctrl_enter(mut v: ui.View<Msg>, msg: Msg) {
+    v.key(.Enter, ui.Mods { cmd: true }, msg.clone())
+    v.key(.Enter, ui.Mods { ctrl: true }, msg.clone())
+}
+
+priv fn bind_field_ctrl(mut v: ui.View<Msg>, ch: u32, msg: Msg) {
+    v.on_key(.Char { ch }, ui.Mods { cmd: true }, msg.clone())
+    v.on_key(.Char { ch }, ui.Mods { ctrl: true }, msg.clone())
+}
+
+priv fn bind_field_ctrl_shift(mut v: ui.View<Msg>, ch: u32, msg: Msg) {
+    v.on_key(.Char { ch }, ui.Mods { cmd: true, shift: true }, msg.clone())
+    v.on_key(.Char { ch }, ui.Mods { ctrl: true, shift: true }, msg.clone())
+    if ch >= 'a' && ch <= 'z' {
+        v.on_key(.Char { ch: ch - 32 }, ui.Mods { cmd: true, shift: true }, msg.clone())
+        v.on_key(.Char { ch: ch - 32 }, ui.Mods { ctrl: true, shift: true }, msg.clone())
+    }
+}
+
+priv fn bind_shortcuts(s: State, mut v: ui.View<Msg>) {
+    noctalia_ui.bind_ctrl(mut v, 'j', .MoveDown)
+    noctalia_ui.bind_ctrl(mut v, 'n', .MoveDown)
+    noctalia_ui.bind_ctrl(mut v, 'k', .MoveUp)
+    noctalia_ui.bind_ctrl(mut v, 'p', .MoveUp)
+    noctalia_ui.bind_ctrl_shift(mut v, 'c', .CopySheet)
+    bind_ctrl_enter(mut v, .CopyLine)
+
+    if s.editing {
+        v.key(.Up, ui.Mods {}, .MoveUp)
+        v.key(.Down, ui.Mods {}, .MoveDown)
+        v.key(.Enter, ui.Mods {}, .InsertLineBelow)
+        v.key(.Escape, ui.Mods {}, .ExitEdit)
+    } else {
+        v.key(.Char { ch: 'j' }, ui.Mods {}, .MoveDown)
+        v.key(.Down, ui.Mods {}, .MoveDown)
+        v.key(.Char { ch: 'k' }, ui.Mods {}, .MoveUp)
+        v.key(.Up, ui.Mods {}, .MoveUp)
+        v.key(.Char { ch: 'g' }, ui.Mods {}, .GoTop)
+        v.key(.Char { ch: 'G' }, ui.Mods { shift: true }, .GoBottom)
+        v.key(.Char { ch: 'G' }, ui.Mods {}, .GoBottom)
+        v.key(.Char { ch: 'i' }, ui.Mods {}, .EnterEdit)
+        v.key(.Enter, ui.Mods {}, .EnterEdit)
+        noctalia_ui.bind_slash(mut v, .EnterEdit)
+        v.key(.Char { ch: 'o' }, ui.Mods {}, .InsertLineBelow)
+        v.key(.Char { ch: 'd' }, ui.Mods {}, .DeleteLine)
+        v.key(.Char { ch: 'u' }, ui.Mods {}, .UndoDelete)
+        v.key(.Char { ch: 'y' }, ui.Mods {}, .CopyLine)
+        v.key(.Char { ch: 'c' }, ui.Mods {}, .CopySheet)
+        v.key(.Char { ch: 'q' }, ui.Mods {}, .Quit)
+        v.key(.Escape, ui.Mods {}, .Quit)
+    }
+}
+
+priv fn format_line_no(i: u64) -> str {
+    let n = i + 1
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn draw_header(s: State, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let header_bg = cachy_kit.blend_rgb(p.surface, p.surface_variant, 0.45)
+    let st_hdr = v.style(ui.Style.plain().with_bg(rgb(header_bg)))
+    let st_title = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.on_surface))
+            .with_font(ui.Font.sized(13.0, noctalia_ui.FACE_TITLE))
+    )
+    let mode_label = if s.editing || s.screenshot_mode { "Edición" } else { "Navegación" }
+    let mode_fg = if s.editing || s.screenshot_mode { p.primary } else { p.secondary }
+    let mode_bg = cachy_kit.blend_rgb(p.surface, mode_fg, 0.14)
+    let st_mode = v.style(
+        ui.Style.plain()
+            .with_bg(rgb(mode_bg))
+            .with_color(rgb(mode_fg))
+            .with_radius(4.0)
+            .with_pad_xy(7.0, 2.0)
+            .with_font(ui.Font.sized(10.5, noctalia_ui.FACE_STRONG))
+    )
+    let st_meta = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.on_surface_variant, 0.85))
+            .with_font(ui.Font.sized(11.0, noctalia_ui.FACE_DIGITS))
+    )
+
+    let count = s.lines.len()
+    let count_text = if count == 1 { "1 línea" } else { "$count líneas" }
+
+    v.row(
+        "hdr",
+        ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 38.0 }
+            align: .Center
+            justify: .SpaceBetween
+            pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 0.0 }
+            style: st_hdr
+        },
+    ) { mut v =>
+        v.row("hl", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("title", "Desk Pad", st_title)
+            v.text("mode", mode_label, st_mode)
+        }
+        v.text("count", count_text, st_meta)
+    }
+}
+
+priv fn draw_footer(s: State, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let footer_bg = cachy_kit.blend_rgb(p.surface, p.surface_variant, 0.55)
+    let st_ftr = v.style(ui.Style.plain().with_bg(rgb(footer_bg)))
+    let st_hint = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.on_surface_variant, 0.82))
+            .with_font(ui.Font.sized(11.0, noctalia_ui.FACE_BODY))
+    )
+    let st_notice = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.ok))
+            .with_font(ui.Font.sized(11.5, noctalia_ui.FACE_STRONG))
+    )
+    let st_icon_ok = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.ok))
+            .with_font(ui.Font.sized(12.0, noctalia_ui.FACE_ICON))
+    )
+    let st_total_lbl = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.on_surface_variant))
+            .with_font(ui.Font.sized(11.5, noctalia_ui.FACE_STRONG))
+    )
+    let total_color = if s.sheet.total.is_some() { p.primary } else { p.on_surface_variant }
+    let st_total_val = v.style(
+        ui.Style.plain()
+            .with_color(rgb(total_color))
+            .with_font(ui.Font.aligned(14.0, noctalia_ui.FACE_DIGITS, .Right))
+    )
+
+    let hints = if s.editing || s.screenshot_mode {
+        "Enter nueva  ·  Ctrl+Enter copiar  ·  Ctrl+Shift+C hoja  ·  Esc navegar"
+    } else {
+        "j/k mover  ·  i editar  ·  o nueva  ·  d borrar  ·  u deshacer  ·  y copiar  ·  q salir"
+    }
+
+    v.row(
+        "ftr",
+        ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 44.0 }
+            align: .Center
+            justify: .SpaceBetween
+            pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 0.0 }
+            style: st_ftr
+        },
+    ) { mut v =>
+        if !s.notice.is_empty() {
+            v.row("notice", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if s.icons_ok {
+                    v.text("ico", noctalia_ui.ICON_CHECK, st_icon_ok)
+                }
+                v.text("msg", s.notice, st_notice)
+            }
+        } else {
+            v.text("hints", hints, st_hint)
+        }
+        v.row("tot", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("lbl", "Total", st_total_lbl)
+            v.text("val", s.sheet.total_text, st_total_val)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let active_bg = cachy_kit.blend_rgb(p.surface, p.hover, 0.72)
+    let rule_color = rgb(p.outline, 0.42)
+    let border_color = rgb(p.outline, 0.58)
+
+    let root_base = ui.Style.plain()
+        .with_bg(rgb(p.surface))
+        .with_border(1.0, border_color)
+        .with_radius(10.0)
+    let st_root = v.style(ui.Style { clip_children: true, ..root_base })
+    let st_hrule = v.style(ui.Style.plain().with_bg(rule_color))
+    let st_vrule = v.style(ui.Style.plain().with_bg(rgb(p.outline, 0.36)))
+
+    let st_row_idle = v.style(ui.Style.plain().with_hover_bg(rgb(cachy_kit.blend_rgb(p.surface, p.surface_variant, 0.55))))
+    let st_row_active = v.style(ui.Style.plain().with_bg(rgb(active_bg)))
+    let st_rail_on = v.style(ui.Style.plain().with_bg(rgb(p.primary, if s.editing || s.screenshot_mode { 1.0 } else { 0.65 })))
+    let st_rail_off = v.style(ui.Style.plain().with_bg(ui.Color.clear()))
+
+    let st_gutter_idle = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.on_surface_variant, 0.42))
+            .with_font(ui.Font.aligned(10.5, noctalia_ui.FACE_DIGITS, .Right))
+    )
+    let st_gutter_active = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.on_surface_variant, 0.88))
+            .with_font(ui.Font.aligned(10.5, noctalia_ui.FACE_DIGITS, .Right))
+    )
+
+    let expr_font = ui.Font.sized(13.5, noctalia_ui.FACE_BODY)
+    let note_font = ui.Font.sized(13.0, noctalia_ui.FACE_STRONG)
+    let st_expr_text = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.on_surface))
+            .with_font(expr_font)
+            .with_pad_xy(10.0, 0.0)
+    )
+    let st_note_text = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.on_surface_variant, 0.78))
+            .with_font(note_font)
+            .with_pad_xy(10.0, 0.0)
+    )
+    let st_placeholder = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.on_surface_variant, 0.42))
+            .with_font(expr_font)
+            .with_pad_xy(10.0, 0.0)
+    )
+    let st_field_expr = v.style(
+        ui.Style.plain()
+            .with_bg(ui.Color.clear())
+            .with_color(rgb(p.on_surface))
+            .with_font(expr_font)
+            .with_pad_xy(10.0, 0.0)
+    )
+    let st_field_note = v.style(
+        ui.Style.plain()
+            .with_bg(ui.Color.clear())
+            .with_color(rgb(p.on_surface_variant, 0.82))
+            .with_font(note_font)
+            .with_pad_xy(10.0, 0.0)
+    )
+
+    let digits_font = ui.Font.aligned(13.0, noctalia_ui.FACE_DIGITS, .Right)
+    let st_res_active = v.style(ui.Style.plain().with_color(rgb(p.primary)).with_font(digits_font))
+    let st_res_idle = v.style(ui.Style.plain().with_color(rgb(p.on_surface)).with_font(digits_font))
+    let st_res_err = v.style(
+        ui.Style.plain()
+            .with_color(rgb(p.error, 0.92))
+            .with_font(ui.Font.aligned(12.0, noctalia_ui.FACE_DIGITS, .Right))
+    )
+
+    v.col("desk", ui.Box { w: .Fill, h: .Fill, style: st_root }) { mut v =>
+        bind_shortcuts(s, mut v)
+        draw_header(s, mut v)
+        v.rect("hr_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hrule })
+
+        v.scroll("sheet", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..s.lines.len() {
+                let line = s.lines[i]
+                let ev = s.sheet.rows[i]
+                let is_active = i == s.active
+                let is_comment = line.text.trim().starts_with("#")
+                let show_field = is_active && s.editing && !s.screenshot_mode
+                let line_id = line.id
+
+                v.row_ix(
+                    line_id,
+                    ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: ROW_H }
+                        align: .Center
+                        style: if is_active { st_row_active } else { st_row_idle }
+                    },
+                ) { mut v =>
+                    v.rect(
+                        "rail",
+                        ui.Box {
+                            w: .Fixed { pt: RAIL_W }
+                            h: .Fixed { pt: ROW_H }
+                            style: if is_active { st_rail_on } else { st_rail_off }
+                        },
+                    )
+                    v.text_box(
+                        "no",
+                        format_line_no(i),
+                        .Fixed { pt: GUTTER_W },
+                        .Hug,
+                        if is_active { st_gutter_active } else { st_gutter_idle },
+                    )
+
+                    if show_field {
+                        let f_style = if is_comment { st_field_note } else { st_field_expr }
+                        let spec = ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: ROW_H - 4.0 }
+                            font: .Some(if is_comment { note_font } else { expr_font })
+                            style: f_style
+                        }
+                        v.field("in", "Línea ${i + 1}", line.text, spec) { move next =>
+                            .EditLine { id: line_id, text: move next }
+                        }
+                        v.on_key(.Enter, ui.Mods {}, .InsertLineBelow)
+                        v.on_key(.Enter, ui.Mods { cmd: true }, .CopyLine)
+                        v.on_key(.Enter, ui.Mods { ctrl: true }, .CopyLine)
+                        v.on_key(.Escape, ui.Mods {}, .ExitEdit)
+                        v.on_key(.Up, ui.Mods {}, .MoveUp)
+                        v.on_key(.Down, ui.Mods {}, .MoveDown)
+                        bind_field_ctrl(mut v, 'j', .MoveDown)
+                        bind_field_ctrl(mut v, 'n', .MoveDown)
+                        bind_field_ctrl(mut v, 'k', .MoveUp)
+                        bind_field_ctrl(mut v, 'p', .MoveUp)
+                        bind_field_ctrl_shift(mut v, 'c', .CopySheet)
+                    } else {
+                        let disp_txt = if line.text.is_empty() && s.lines.len() == 1 {
+                            "Escribe una expresión o nota..."
+                        } else {
+                            line.text
+                        }
+                        let disp_st = if line.text.is_empty() && s.lines.len() == 1 {
+                            st_placeholder
+                        } else if is_comment || ev.kind == .Note {
+                            st_note_text
+                        } else {
+                            st_expr_text
+                        }
+                        v.text_box("txt", disp_txt, .Fill, .Hug, disp_st)
+                    }
+
+                    v.rect("vr", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: ROW_H }, style: st_vrule })
+
+                    v.row(
+                        "ans",
+                        ui.Box {
+                            w: .Fixed { pt: RESULT_W }
+                            h: .Fixed { pt: ROW_H }
+                            align: .Center
+                            justify: .End
+                            gap: 8.0
+                            pad: ui.Insets { left: 12.0, right: 16.0, top: 0.0, bottom: 0.0 }
+                        },
+                    ) { mut v =>
+                        if ev.swatch is .Some(swatch_rgb) {
+                            let st_swatch = v.style(
+                                ui.Style.plain()
+                                    .with_bg(rgb(swatch_rgb))
+                                    .with_border(1.0, rgb(p.outline, 0.75))
+                                    .with_radius(3.0)
+                            )
+                            v.rect("sw", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 11.0 }, style: st_swatch })
+                        }
+                        if !ev.display.is_empty() {
+                            let st_ans = match ev.kind {
+                                .Error => st_res_err
+                                _ => if is_active { st_res_active } else { st_res_idle }
+                            }
+                            v.text("val", ev.display, st_ans)
+                        }
+                    }
+                }
+                v.on_click(.SelectRow { index: i, edit: true })
+            }
+
+            // Fill remaining sheet height while continuing the subtle vertical divider line.
+            v.row("tail", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.rect("tl", ui.Box { w: .Fill, h: .Fill })
+                v.rect("tv", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st_vrule })
+                v.rect("tr", ui.Box { w: .Fixed { pt: RESULT_W }, h: .Fill })
+            }
+        }
+
+        v.rect("hr_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hrule })
+        draw_footer(s, mut v)
+    }
+}

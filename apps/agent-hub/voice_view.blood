@@ -1,0 +1,238 @@
+/// The conversation tab: tape scale, transcript, linked repository, composer and settings.
+namespace agent_hub
+
+const SCALE_H: f32 = 28.0
+/// The scale is the tape: two minutes, one tick every five seconds.
+const TAPE_NS: u64 = 120_000_000_000
+const TICKS: u64 = 24
+const SWEEP_NS: u64 = 1_800_000_000
+/// The column that names who speaks, and the longest line that still reads well.
+const WHO_W: f32 = 76.0
+const PROSE_W: f32 = 640.0
+
+/// Minutes and seconds, as on a recorder's counter.
+pub fn counter(ns: u64) -> str {
+    let total = ns / 1_000_000_000
+    let seconds = total % 60
+    "${total / 60}:${if seconds < 10 { "0" } else { "" }}$seconds"
+}
+
+/// The tape scale. It lies still at rest; recording fills it up to the real elapsed time, and a
+/// step of unknown length only sends a short mark along its base line.
+priv fn paint_scale(mut c: ui.canvas.Ctx, p: cachy_kit.Palette, phase: Phase, elapsed: u64) {
+    let base = SCALE_H - 3.0
+    let faint = wash(p.surface, p.on_surface_variant, 0.45)
+    let span = INNER_W - 2.0
+    let done = std.num.min(elapsed, TAPE_NS).to_f32() / TAPE_NS.to_f32()
+    for i in 0..=TICKS {
+        let at = i.to_f32() / TICKS.to_f32()
+        let x = 1.0 + span * at
+        let tall: f32 = if i % 6 == 0 { 14.0 } else { 7.0 }
+        let lit = phase == .Listening && at <= done
+        c.line(ui.canvas.Pt.new(x, base - tall), ui.canvas.Pt.new(x, base), ui.canvas.StrokeStyle { width: 1.0, ink: if lit { ink(p.primary) } else { faint } })
+    }
+    let rail = if phase == .Failed { ink(p.error) } else { faint }
+    c.line(ui.canvas.Pt.new(1.0, base), ui.canvas.Pt.new(1.0 + span, base), ui.canvas.StrokeStyle { width: 1.0, ink: rail })
+    if phase == .Listening {
+        let x = 1.0 + span * done
+        c.line(ui.canvas.Pt.new(1.0, base), ui.canvas.Pt.new(x, base), ui.canvas.StrokeStyle { width: 2.0, ink: ink(p.primary) })
+        c.line(ui.canvas.Pt.new(x, 2.0), ui.canvas.Pt.new(x, base), ui.canvas.StrokeStyle { width: 2.0, ink: ink(p.primary) })
+    } else if phase == .Transcribing || phase == .Thinking {
+        let turn = (elapsed % SWEEP_NS).to_f32() / SWEEP_NS.to_f32()
+        let head = turn * (span + 72.0)
+        let from = std.num.max(head - 72.0, 0.0)
+        let to = std.num.min(head, span)
+        c.line(ui.canvas.Pt.new(1.0 + from, base), ui.canvas.Pt.new(1.0 + to, base), ui.canvas.StrokeStyle { width: 2.0, ink: ink(p.primary) })
+    }
+}
+
+priv fn band(mut v: ui.View<Msg>, s: Session) {
+    let p = s.palette
+    let busy = s.phase.is_busy()
+    let elapsed = s.elapsed()
+    let left = if !s.notice.is_empty() {
+        s.notice.clone()
+    } else if busy || s.phase == .Failed {
+        s.phase.label()
+    } else if s.is_blank() {
+        ""
+    } else {
+        "Espacio para dictar"
+    }
+    let right = match s.phase {
+        .Listening => "${counter(elapsed)} / ${counter(TAPE_NS)}"
+        .Transcribing | .Thinking => counter(elapsed)
+        _ => "Máx. ${counter(TAPE_NS)}"
+    }
+    let failed = s.phase == .Failed && s.notice.is_empty()
+    let loud = if failed { p.error } else if busy { p.on_surface } else { p.on_surface_variant }
+    let mark = if s.notice == COPIED {
+        s.glyph(noctalia_ui.ICON_CHECK)
+    } else if failed {
+        s.glyph(noctalia_ui.ICON_ERROR)
+    } else {
+        Option<str>.None
+    }
+    v.col("band", ui.Box { h: .Fixed(52.0), gap: 4.0 }) { mut v =>
+        v.row("status", ui.Box { h: .Fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
+            if mark is .Some(glyph) { icon(mut v, glyph, 14.0, loud) }
+            write(mut v, "state", left, 12.5, noctalia_ui.FACE_STRONG, loud)
+            v.space()
+            write(mut v, "time", right, 12.0, noctalia_ui.FACE_BODY, if busy { p.on_surface } else { p.on_surface_variant })
+        }
+        v.canvas("scale", ui.Size { w: INNER_W, h: SCALE_H }) { mut c, _ => paint_scale(mut c, p, s.phase, elapsed) }
+    }
+}
+
+/// What someone said, beside their name.
+priv fn said(mut v: ui.View<Msg>, key: str, who: str, tint: u32, text: str, size: f32, line: f32, rgb: u32) {
+    v.row(key, ui.Box {}) { mut v =>
+        v.row("who", ui.Box { w: .Fixed(WHO_W), pad: ui.Insets { top: (line - 15.0) * 0.5, ..ui.Insets.all(0.0) } }) { mut v =>
+            write(mut v, "name", who, 12.0, noctalia_ui.FACE_STRONG, tint)
+        }
+        v.col("page", ui.Box { max_w: PROSE_W }) { mut v =>
+            let st = v.style(ui.Style {
+                font: ui.Font { line_height: line, ..ui.Font.sized(size, noctalia_ui.FACE_BODY) }, color: .Some(ink(rgb))
+            })
+            v.text("text", text, st)
+        }
+    }
+}
+
+priv fn asked(mut v: ui.View<Msg>, key: str, text: str, p: cachy_kit.Palette) {
+    said(mut v, key, "Tú", p.secondary, text, 13.0, 19.0, p.on_surface_variant)
+}
+
+/// The column under the speakers' names stays empty beside anything that nobody said.
+priv fn indent(left: f32) -> ui.Insets { ui.Insets { left, ..ui.Insets.all(0.0) } }
+
+priv fn suggestions(mut v: ui.View<Msg>, s: Session) {
+    let p = s.palette
+    v.col("blank", ui.Box { gap: 12.0, pad: indent(WHO_W), max_w: WHO_W + PROSE_W }) { mut v =>
+        write(mut v, "hint", if s.phase == .Listening {
+            "Habla y pulsa Espacio para terminar."
+        } else {
+            "Pulsa Espacio para dictar o escribe una consulta sobre tus threads."
+        }, 14.0, noctalia_ui.FACE_BODY, p.on_surface)
+        v.col("quick", ui.Box {}) { mut v =>
+            for i in 0..QUICK_LABELS.len() {
+                if i > 0 { hairline(mut v, "rule$i", p) }
+                button(mut v, QUICK_LABELS[i], QUICK_LABELS[i], Look {
+                    w: .Fill, h: 36.0, size: 13.0, pad_x: 0.0, radius: 0.0, align: .Left
+                    fg: p.on_surface, under: p.surface, enabled: !s.phase.is_busy()
+                }, .Quick(i))
+            }
+        }
+    }
+}
+
+/// Every turn so far, then the order in progress or why it failed.
+priv fn transcript(mut v: ui.View<Msg>, s: Session) {
+    let p = s.palette
+    v.scroll("talk", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+        if s.is_blank() { suggestions(mut v, s) }
+        for i in 0..s.history.len() {
+            v.col_at("turn", i, ui.Box { gap: 8.0 }) { mut v =>
+                asked(mut v, "user", s.history[i].user, p)
+                said(mut v, "jarvis", "Jarvis", p.on_surface_variant, s.history[i].answer, 14.0, 21.0, p.on_surface)
+                if i + 1 == s.history.len() {
+                    // The label's own padding would push it off the text's left edge.
+                    v.row("tools", ui.Box { pad: indent(WHO_W - 8.0) }) { mut v =>
+                        button(mut v, "copy", "Copiar respuesta", Look { h: 24.0, pad_x: 8.0, fg: p.on_surface_variant, under: p.surface, icon: s.glyph(noctalia_ui.ICON_COPY) }, .CopyAnswer)
+                    }
+                }
+            }
+        }
+        if !s.heard.is_empty() { asked(mut v, "heard", s.heard, p) }
+        if !s.error.is_empty() { said(mut v, "error", "Error", p.error, s.error, 13.0, 19.0, p.on_surface) }
+    }
+}
+
+/// The repository that travels with every question, and the way to drop it.
+priv fn linked_strip(mut v: ui.View<Msg>, s: Session, c: Context) {
+    let p = s.palette
+    v.col("linked", ui.Box { gap: 5.0 }) { mut v =>
+        hairline(mut v, "rule", p)
+        v.row("strip", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+            if s.glyph(noctalia_ui.ICON_WORKTREE) is .Some(glyph) { icon(mut v, glyph, 14.0, p.primary) }
+            write(mut v, "title", ui.tokens.fit(one_line(c.title()), 84, .Right), 12.5, noctalia_ui.FACE_STRONG, p.on_surface)
+            write(mut v, "summary", ui.tokens.fit(one_line(c.summary), 40, .Right), 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            v.space()
+            button(mut v, "unlink", if s.icons { "Quitar contexto" } else { "×" }, Look {
+                w: .Fixed(24.0), h: 24.0, pad_x: 0.0, radius: 6.0, fg: p.on_surface_variant, under: p.surface
+                icon: s.glyph(noctalia_ui.ICON_CLOSE), bare: true
+            }, .Unlink)
+        }
+    }
+}
+
+priv fn composer(mut v: ui.View<Msg>, s: Session) {
+    let p = s.palette
+    let bar = v.style(ui.Style {
+        bg: .Some(ink(p.surface_variant)), border: .Some(ink(p.outline)), border_w: 1.0
+        radius: 12.0, pad: ui.Insets.all(5.0)
+    })
+    v.row("composer", ui.Box { h: .Fixed(46.0), gap: 4.0, align: .Center, style: bar }) { mut v =>
+        let label = match s.phase {
+            .Listening => "Detener"
+            .Transcribing | .Thinking => "Cancelar"
+            _ => "Hablar"
+        }
+        let sign = s.glyph(if s.phase.is_busy() { noctalia_ui.ICON_DEBUG_STOP } else { noctalia_ui.ICON_MIC })
+        button(mut v, "talk_button", label, Look { w: .Fixed(96.0), h: 36.0, size: 13.0, fg: p.on_primary, bg: .Some(p.primary), under: p.surface_variant, icon: sign }, .Talk)
+        let st = v.style(ui.Style {
+            bg: .Some(ink(p.surface_variant)), color: .Some(ink(if s.draft.is_empty() { p.on_surface_variant } else { p.on_surface })), caret_ink: .Some(ink(p.primary))
+            radius: 7.0, pad: ui.Insets.xy(8.0, 8.0), focus_for: v.scope_id()
+        })
+        let spec = ui.FieldSpec { h: .Fixed(36.0), font: .Some(ui.Font.sized(13.0, noctalia_ui.FACE_BODY)), style: st, follow_caret: true }
+        v.field("draft", "Escribe una consulta…", s.draft, spec) { move text => Msg.Draft(text) }
+        v.on_key(.Enter, ui.Mods {}, .Submit)
+        // Linux reports the physical Ctrl as `cmd`; other hosts report it as `ctrl`.
+        v.on_key(.Enter, ui.Mods { cmd: true }, .Submit)
+        v.on_key(.Enter, ui.Mods { ctrl: true }, .Submit)
+        v.on_key(.Escape, ui.Mods {}, .Write(false))
+        // Otherwise the window's Tab would change tabs in the middle of a sentence.
+        v.on_key(.Tab, ui.Mods {}, .Write(false))
+        button(mut v, "send", "Enviar", Look {
+            w: .Fixed(if s.icons { 36.0 } else { 66.0 }), h: 36.0, size: 13.0, fg: p.on_surface, under: p.surface_variant
+            enabled: !s.phase.is_busy(), icon: s.glyph(noctalia_ui.ICON_SEND), bare: true
+        }, .Submit)
+    }
+}
+
+priv fn segment(mut v: ui.View<Msg>, p: cachy_kit.Palette, label: str, w: f32, on: bool, about: str, move msg: Msg) {
+    button(mut v, label, label, Look {
+        w: .Fixed(w), h: 24.0, size: 11.5, pad_x: 4.0, radius: 6.0
+        fg: if on { p.on_surface } else { p.on_surface_variant }, bg: if on { .Some(p.hover) } else { .None }, under: p.surface_variant
+    }, move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, about)
+}
+
+priv fn settings(mut v: ui.View<Msg>, s: Session) {
+    let p = s.palette
+    let group = v.style(ui.Style { bg: .Some(ink(p.surface_variant)), radius: 8.0, pad: ui.Insets.all(2.0) })
+    v.row("footer", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("models", ui.Box { w: .Hug, style: group }) { mut v =>
+            for i in 0..MODEL_LABELS.len() { segment(mut v, p, MODEL_LABELS[i], 58.0, i == s.model, "Modelo", .PickModel(i)) }
+        }
+        v.row("language", ui.Box { w: .Hug, align: .Center, style: group }) { mut v =>
+            if s.glyph(noctalia_ui.ICON_GLOBE) is .Some(glyph) {
+                v.row("sign", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+                    icon(mut v, glyph, 13.0, p.on_surface_variant)
+                }
+            }
+            segment(mut v, p, "ES", 40.0, !s.auto_language, "Idioma del dictado", .AutoLanguage(false))
+            segment(mut v, p, "Auto", 44.0, s.auto_language, "Idioma del dictado", .AutoLanguage(true))
+        }
+        v.space()
+        hints(mut v, [Hint { chord: "/", does: "escribir" }, Hint { chord: "Ctrl+1 2 3", does: "modelo" }, Hint { chord: "l", does: "idioma" }, Hint { chord: "Esc", does: "cierra" }], p)
+    }
+}
+
+fn draw_voice(mut v: ui.View<Msg>, s: Session) {
+    band(mut v, s)
+    transcript(mut v, s)
+    if s.linked is .Some(c) { linked_strip(mut v, s, c) }
+    composer(mut v, s)
+    settings(mut v, s)
+}

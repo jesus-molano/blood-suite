@@ -1,0 +1,226 @@
+/// State of the appearance tab and its pure update. Files, processes and the clipboard belong to
+/// `look_host.blood`.
+namespace dotf_studio
+
+pub struct Item {
+    pub info: Appearance
+    /// `.None` when the palette file is missing or malformed.
+    pub theme: Option<Theme> = .None
+    /// The deployed palette document, kept so adopting an accent preserves every untouched field.
+    pub source: str = ""
+    /// `.None` when the bar style's files cannot be read.
+    pub bar: Option<BarLook> = .None
+    /// Accent being edited, kept while other appearances are browsed.
+    pub draft: Option<u32> = .None
+    /// Accent already in the checkout when it differs from the deployed one.
+    pub adopted: Option<u32> = .None
+    /// Accent of an export still waiting in the pending folder.
+    pub pending: Option<u32> = .None
+}
+
+pub struct Look {
+    pub items: Vec<Item> = []
+    pub selected: u64 = 0
+    pub active: str = ""
+    pub accent: u32 = 0
+    /// Text of the hex field; it can be half typed while `accent` holds the last valid color.
+    pub hex_text: str = ""
+    pub clock: str = "--:--"
+    pub note: str = ""
+    pub failed: bool = false
+    pub busy: bool = false
+    /// Label of the appearance being applied, which may no longer be the selected one.
+    pub applying: str = ""
+    pub keep_bar: bool = false
+    /// Channel that `h`/`l` and the horizontal arrows adjust.
+    pub channel: Channel = .Red
+}
+
+@derive(Eq)
+pub enum LookMsg {
+    Pick(u64)
+    Prev
+    Next
+    /// `Pick` from the keyboard: the focus follows the selection.
+    Jump(u64)
+    Tune { channel: Channel, value: f32 }
+    UseChannel(Channel)
+    PrevChannel
+    NextChannel
+    Hex(str)
+    FocusHex
+    ConfirmHex
+    LeaveHex
+    Reset
+    KeepBar
+}
+
+pub fn Look.current(s: Look) -> Option<Item> { s.items.get_cloned(s.selected) }
+
+/// Opens on the active appearance, or on the first one when it is unknown.
+pub fn Look.open(mut s: Look) {
+    let first: u64 = 0
+    for i in 0..s.items.len() {
+        if s.items[i].info.id == s.active { first = i }
+    }
+    s.pick(first)
+}
+
+pub fn Look.original_accent(s: Look) -> Option<u32> {
+    if s.selected >= s.items.len() { return .None }
+    if s.items[s.selected].theme is .Some(t) { .Some(t.roles.primary) } else { .None }
+}
+
+pub fn Look.is_tuned(s: Look) -> bool {
+    if s.original_accent() is .Some(c) { c != s.accent } else { false }
+}
+
+pub fn Look.is_selected_active(s: Look) -> bool { s.selected < s.items.len() && s.items[s.selected].info.id == s.active }
+
+/// `appearance-switch` only takes an id, so an accent edit never makes the active one applicable.
+pub fn Look.can_apply(s: Look) -> bool { !s.busy && s.original_accent().is_some() && !s.is_selected_active() }
+
+/// The accent the checkout holds for the selected appearance.
+pub fn Look.repo_accent(s: Look) -> Option<u32> {
+    if s.selected >= s.items.len() { return .None }
+    if s.items[s.selected].adopted is .Some(c) { .Some(c) } else { s.original_accent() }
+}
+
+/// Whether adopting would change the checkout.
+pub fn Look.can_adopt(s: Look) -> bool {
+    if s.repo_accent() is .Some(c) { c != s.accent && s.is_hex_valid() } else { false }
+}
+
+pub fn Look.is_hex_valid(s: Look) -> bool { parse_accent(s.hex_text).is_some() }
+
+/// An empty field is waiting for a color, not wrong.
+pub fn Look.has_hex_error(s: Look) -> bool { !s.hex_text.is_empty() && !s.is_hex_valid() }
+
+/// The selected theme with the accent being edited.
+pub fn Look.live_theme(s: Look) -> Option<Theme> {
+    if s.selected >= s.items.len() { return .None }
+    if s.items[s.selected].theme is .Some(t) { .Some(t.with_accent(s.accent)) } else { .None }
+}
+
+pub fn Look.say(mut s: Look, text: str, failed: bool) {
+    s.note = text.clone()
+    s.failed = failed
+}
+
+priv fn Look.pick(mut s: Look, ix: u64) {
+    if ix >= s.items.len() { return }
+    s.selected = ix
+    // An accent adopted but not deployed yet is where the user left this theme.
+    s.accent = s.items[ix].draft ?? (s.repo_accent() ?? 0)
+    s.hex_text = hex(s.accent)
+    s.say("", false)
+}
+
+priv fn Look.set_accent(mut s: Look, rgb: u32) {
+    if s.selected >= s.items.len() { return }
+    s.accent = rgb
+    s.items[s.selected].draft = if s.repo_accent() == .Some(rgb) { .None } else { .Some(rgb) }
+    s.say("", false)
+}
+
+/// Shows items read again from disk, keeping the edits, the selection and a half typed field.
+pub fn Look.refresh(mut s: Look, move items: Vec<Item>) {
+    let id = if s.selected < s.items.len() { s.items[s.selected].info.id.clone() } else { s.active.clone() }
+    let before = s.repo_accent()
+    let fresh = items
+    for i in 0..fresh.len() {
+        for old in s.items {
+            if old.info.id != fresh[i].info.id { continue }
+            // An edit that reached the checkout by any route is no longer an edit.
+            let reached: Option<u32> = if fresh[i].adopted is .Some(c) { .Some(c) } else if fresh[i].theme is .Some(t) { .Some(t.roles.primary) } else { .None }
+            fresh[i].draft = if old.draft == reached { .None } else { old.draft }
+        }
+    }
+    s.items = fresh
+    s.selected = 0
+    for i in 0..s.items.len() {
+        if s.items[i].info.id == id { s.selected = i }
+    }
+    if s.repo_accent() != before && s.selected < s.items.len() && s.items[s.selected].draft.is_none() {
+        s.accent = s.repo_accent() ?? 0
+        s.hex_text = hex(s.accent)
+    }
+}
+
+pub fn Look.begin_apply(mut s: Look) {
+    s.busy = true
+    s.applying = s.items[s.selected].info.label.clone()
+    s.say("", false)
+}
+
+/// Closes a run of `appearance-switch`; an empty `error` means it succeeded.
+pub fn Look.finish_apply(mut s: Look, error: str) {
+    let label = std.mem.replace(mut s.applying, "")
+    s.busy = false
+    if error.is_empty() { s.say("$label aplicada.", false) } else { s.say("No se aplicó $label: $error", true) }
+}
+
+/// Reports whether the accent reached the clipboard.
+pub fn Look.finish_copy(mut s: Look, copied: bool) {
+    if copied { s.say("Copiado ${hex(s.accent)}.", false) } else { s.say("No se pudo copiar ${hex(s.accent)}.", true) }
+}
+
+pub fn Look.reduce(mut s: Look, msg: LookMsg) {
+    match msg {
+        .Pick(ix) | .Jump(ix) => s.pick(ix)
+        .Prev => if s.selected > 0 { s.pick(s.selected - 1) }
+        .Next => s.pick(s.selected + 1)
+        .UseChannel(ch) => s.channel = ch
+        .NextChannel => s.channel = match s.channel { .Red => .Green, .Green => .Blue, .Blue => .Red }
+        .PrevChannel => s.channel = match s.channel { .Red => .Blue, .Green => .Red, .Blue => .Green }
+        // Focusing cannot select the old text, so it is cleared; the accent itself stays.
+        .FocusHex => s.hex_text = ""
+        .ConfirmHex | .LeaveHex => s.hex_text = hex(s.accent)
+        .Tune { channel, value } => {
+            s.channel = channel
+            s.set_accent(with_channel(s.accent, channel, std.f32.round(value).to_u32()))
+            s.hex_text = hex(s.accent)
+        }
+        .Hex(text) => {
+            s.hex_text = text.clone()
+            if parse_accent(text) is .Some(rgb) { s.set_accent(rgb) }
+        }
+        .Reset => {
+            s.set_accent(s.original_accent() ?? s.accent)
+            s.hex_text = hex(s.accent)
+        }
+        .KeepBar => s.keep_bar = !s.keep_bar
+    }
+}
+
+/// `reduce` plus the focus moves that keep the focused control and the keyboard state together.
+pub fn update_look(mut s: Look, msg: LookMsg, mut cmds: ui.Cmds<Msg>) {
+    // A wrong value stays in the field to be corrected.
+    if msg is .ConfirmHex && s.has_hex_error() { return }
+    s.reduce(msg)
+    match msg {
+        .Prev | .Next | .Jump(_) | .ConfirmHex | .LeaveHex => cmds.focus(theme_row_id(s.selected))
+        .PrevChannel | .NextChannel => cmds.focus(slider_id(s.channel))
+        .FocusHex => cmds.focus(hex_id())
+        _ => {}
+    }
+}
+
+/// Edits that would otherwise be easy to forget once another appearance is on screen.
+pub fn edit_state(item: Item) -> str {
+    if item.draft.is_some() { return "retocada" }
+    if item.adopted.is_some() { return "en dotfiles" }
+    if item.pending.is_some() { "pendiente" } else { "" }
+}
+
+/// What the buttons will do right now, so an accent edit is never mistaken for an applied one.
+pub fn look_hint(s: Look) -> str {
+    if !s.note.is_empty() { return s.note.clone() }
+    if s.selected >= s.items.len() { return "" }
+    let item = s.items[s.selected]
+    if item.draft.is_some() { return "Adoptar guarda ${hex(s.accent)} en ~/.dotfiles. Aplicar usa la paleta ya desplegada." }
+    if item.adopted is .Some(c) { return "${hex(c)} está en ~/.dotfiles, sin desplegar: súbelo o aplícalo desde Centro." }
+    if item.pending is .Some(c) { return "Hay una paleta pendiente con ${hex(c)}: revísala en Centro." }
+    if s.is_selected_active() { return "Es la apariencia actual del escritorio." }
+    "El escritorio no cambia hasta aplicar."
+}

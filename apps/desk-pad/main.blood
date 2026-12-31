@@ -1,3 +1,207 @@
+/// Entry point for Desk Pad: CLI flags, single-instance toggle, headless screenshots, and live loop.
 namespace desk_pad
 
-pub fn main() -> u8 { 0 }
+const HELP_TEXT: str = """
+    desk-pad — bloc flotante persistente y calculadora viva exacta
+
+    Uso:
+      desk-pad [OPCIONES]
+
+    Opciones:
+      --window             Abrir como ventana estándar en lugar de layer-shell
+      --toggle             Cerrar la instancia en ejecución si ya hay una abierta
+      --screenshot RUTA    Renderizar la hoja de demostración en PNG (Retina 2x) y salir
+      -h, --help           Mostrar esta ayuda y salir
+    """
+
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub standard_window: bool = false
+    pub toggle: bool = false
+    pub screenshot_path: Option<str> = .None
+    pub show_help: bool = false
+}
+
+pub struct BadCliArg { pub msg: str }
+
+pub fn parse_cli(args: [str]) -> CliArgs fails { BadCliArg } {
+    let out = CliArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-h" | "--help" => { out.show_help = true; i += 1 }
+            "--window" => { out.standard_window = true; i += 1 }
+            "--toggle" => { out.toggle = true; i += 1 }
+            "--screenshot" => {
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    fail BadCliArg { msg: "Falta la ruta PNG tras --screenshot" }
+                }
+                out.screenshot_path = .Some(args[i + 1].clone())
+                i += 2
+            }
+            _ => fail BadCliArg { msg: "Opción desconocida: $a" }
+        }
+    }
+    out
+}
+
+/// Copies `text` via `wl-copy --sensitive`, falling back to the window clipboard.
+priv fn copy_to_clipboard(sh: ui.Window, text: str) needs { std.sys.Process, ui.WindowHost } {
+    let cmd = std.sys.command("wl-copy")
+    cmd.args.push("--sensitive")
+    let copied = try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let write_res = try child.write_all(std.bytes.of_str(text))
+        child.close_stdin()
+        if write_res.is_err() {
+            child.abort()
+            false
+        } else {
+            let exit = child.close_exit()?
+            exit is .Code { code: 0 }
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if !copied {
+        let _ = sh.clipboard_write(text)
+    }
+}
+
+priv fn load_initial_palette() -> (cachy_kit.Palette, cachy_kit.ThemeWatch, bool) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = cachy_kit.active_palette_path() else {
+        return (cachy_kit.Palette {}, cachy_kit.ThemeWatch.new(""), false)
+    }
+    let watch = cachy_kit.ThemeWatch.new(path)
+    let _ = watch.poll()
+    let pal = watch.current
+    (pal, watch, true)
+}
+
+priv fn run_screenshot(path: str, palette: cachy_kit.Palette) -> u8 needs { ui.WindowHost } {
+    let sh = noctalia_ui.open_headless(WIDTH, HEIGHT, "Desk Pad", palette)
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+
+    let _ = noctalia_ui.load_fonts(mut sh)
+    let icons_ok = noctalia_ui.load_icons(mut sh)
+    let state = State.from_lines(demo_lines().view_of(), palette, true)
+    state.icons_ok = icons_ok
+
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    w.prefer(.Instant)
+    let kind = w.step_host_with(state, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    if sh.screenshot(path) { 0 } else { 1 }
+}
+
+priv fn persist_state(mut state: State, persist_path: Option<str>) needs { std.sys.Fs } {
+    if persist_path is .Some(path) {
+        let raw = state.raw_lines()
+        let saved = try save_pad(path, raw.view_of())
+        if saved.is_err() {
+            state.notice = "No se pudo guardar"
+        }
+    }
+    state.dirty = false
+}
+
+priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.WaylandHost } {
+    let lock_opt: Option<cachy_kit.InstanceLock> = .None
+    if cachy_kit.runtime_dir() is .Some(rt_dir) {
+        let acq = cachy_kit.acquire(rt_dir, "desk-pad", cli.toggle) catch {
+            std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => cachy_kit.Acquire.AlreadyRunning
+        }
+        match acq {
+            .Owned(lock) => lock_opt = .Some(lock)
+            .ToggledOff | .AlreadyRunning => return 0
+        }
+    }
+    defer {
+        if lock_opt is .Some(lock) { lock.release() }
+    }
+
+    let (palette, watch, has_watch) = load_initial_palette()
+    let persist_path = default_pad_path()
+    let initial_lines: Vec<str> = if persist_path is .Some(p) { load_pad(p) } else { [""] }
+
+    let sh = noctalia_ui.open_overlay(WIDTH, HEIGHT, "Desk Pad", palette, ui.WaylandOptions {}, cli.standard_window)
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+
+    let _ = noctalia_ui.load_fonts(mut sh)
+    let icons_ok = noctalia_ui.load_icons(mut sh)
+
+    let state = State.from_lines(initial_lines.view_of(), palette, false)
+    state.icons_ok = icons_ok
+
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    let first_kind = w.step_host_with(state, mut sh, draw)
+    let _ = sh.present(mut w, first_kind, true)
+
+    // Focus the active input line immediately so typing works without clicking.
+    if state.editing && !state.lines.is_empty() {
+        w.input_with(mut state, .Focus { id: line_field_id(state.active_id()) }, draw, on)
+    }
+
+    let ev_buf = Vec.filled(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText {}
+    let theme_timer = std.time.Timer.start()
+
+    loop {
+        let kind = w.step_host_with(state, mut sh, draw)
+        if !(kind is .Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+        }
+
+        if std.mem.take(mut state.pending_copy) is .Some(clip_text) {
+            copy_to_clipboard(sh, clip_text)
+        }
+
+        if state.dirty {
+            persist_state(mut state, persist_path)
+        }
+
+        if state.quit_requested { break }
+
+        if has_watch && theme_timer.elapsed_ms() >= 500u64 {
+            theme_timer = std.time.Timer.start()
+            if watch.poll() is .Some(next_pal) {
+                state.palette = next_pal
+                let _ = sh.set_theme(noctalia_ui.window_theme(next_pal))
+                w.invalidate()
+            }
+        }
+
+        if !sh.poll_inputs_with(16u64, mut ev_buf, mut w, mut state, text, draw, on) {
+            break
+        }
+    }
+
+    if state.dirty {
+        persist_state(mut state, persist_path)
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+        let args = std.os.args()
+        let cli = parse_cli(args.view_of()) catch {
+            BadCliArg { msg } => {
+                std.sys.Stdio.eprintln(msg)
+                return 2
+            }
+        }
+        if cli.show_help {
+            std.sys.Stdio.write_out(std.bytes.of_str(HELP_TEXT)) catch {
+                std.sys.IoError { .. } => return 1
+            }
+            return 0
+        }
+        if cli.screenshot_path is .Some(png_path) {
+            let (palette, _, _) = load_initial_palette()
+            return run_screenshot(png_path, palette)
+        }
+        run_live(cli)
+    }
+}

@@ -1,0 +1,755 @@
+/// The dotfiles half: rules, plans, runner and the keys of its tabs.
+namespace dotf_studio
+
+test "chezmoi status separates local edits, templates, scripts and incoming files" {
+    let rows = parse_status(" R .chezmoiscripts/40-reload.sh\nMM .config/mimeapps.list\nMM .config/fish/config.fish\n M .config/starship.toml\nDA .bashrc\n\nxx\n")
+    assert rows.len() == 5
+    assert rows[0].is_script()
+    assert rows[1].path == ".config/mimeapps.list"
+    assert classify(rows[1], "/r/home/dot_config/mimeapps.list") == .Local
+    let locked = classify(rows[2], "/r/home/dot_config/fish/config.fish.tmpl")
+    assert locked == .Template
+    assert !locked.can_adopt()
+    assert locked.label() == "Plantilla, solo lectura"
+    assert classify(rows[3], "/r/home/dot_config/starship.toml") == .Incoming
+    assert classify(rows[4], "/r/home/dot_bashrc") == .Removed
+    assert classify(rows[1], "/r/home/dot_config/modify_mimeapps.list") == .Special
+}
+
+test "source_of reads chezmoi's managed map" {
+    let doc = "{\".config/a.tmpl.toml\":{\"absolute\":\"/h/a\",\"sourceAbsolute\":\"/r/home/dot_config/a.toml.tmpl\"}}"
+    assert source_of(doc, ".config/a.tmpl.toml") == .Some("/r/home/dot_config/a.toml.tmpl")
+    assert source_of(doc, ".config/b").is_none()
+    assert source_of("", "x").is_none()
+}
+
+test "commit suggestions are valid Conventional Commits" {
+    let mime = RepoFile { path: "home/dot_config/mimeapps.list" }
+    let palette = RepoFile { path: "home/dot_config/noctalia/palettes/MeridianIslands.json" }
+    let readme = RepoFile { path: "README.md" }
+    assert suggest_commit([mime.clone()]) == "chore(mimeapps): update mimeapps.list"
+    assert suggest_commit([palette.clone()]) == "feat(noctalia): update MeridianIslands palette"
+    assert suggest_commit([palette.clone(), mime.clone()]) == "feat: sync 2 desktop files"
+    assert suggest_commit([readme.clone()]) == "docs(README): update README.md"
+    assert suggest_commit([]) == ""
+    assert commit_problem(suggest_commit([palette.clone(), mime.clone()])) == ""
+    assert commit_problem(suggest_commit([readme.clone()])) == ""
+    assert commit_problem("feat(ui)!: drop the old bar") == ""
+    assert commit_problem("cambios varios") != ""
+    assert commit_problem("wip: algo") != ""
+    assert commit_problem("feat(): algo") != ""
+    assert commit_problem("feat: ") != ""
+}
+
+test "plain_name undoes chezmoi attributes" {
+    assert plain_name("home/private_dot_bashrc.tmpl") == ".bashrc"
+    assert plain_name("home/dot_local/bin/executable_dotf") == "dotf"
+}
+
+test "a branch name comes from the subject" {
+    assert branch_for("chore(mimeapps): update mimeapps.list") == "feat/mimeapps-update-mimeapps-list"
+    assert branch_for("fix(bar): añade más aire") == "fix/bar-anade-mas-aire"
+    assert branch_for("feat: añadir ÁÉÍÓÚÜÑ áéíóúüñ") == "feat/anadir-aeiouun-aeiouun"
+    assert branch_for("") == "feat/dotfiles"
+}
+
+const REPO_TOML: str = "schema = 1\n[bundles.gaming-core]\nmodules = [\"gaming-core\"]\nmanaged_paths = [\"a\", \"b\"]\n[bundles.local-ai]\nmodules = []\n[compatibility.noctalia_plugins.\"noctalia/notes\"]\nlabel = \"Noctalia Notes\"\nsource = \"official\"\npolicy = \"minimum\"\nminimum = \"1.0.3\"\n[compatibility.noctalia_plugins.\"x/special\"]\nsource = \"community\"\npolicy = \"review\"\nminimum = \"1.4.0\"\nreviewed = \"1.7.0\"\n[compatibility.noctalia_plugins.\"noctalia/timer\"]\npolicy = \"local\"\nversion = \"1.2.1\"\n"
+
+test "bundles and plugins are read from dotfiles.toml and host.toml" {
+    let bundles = parse_bundles(REPO_TOML, "schema = 1\nbundles = [\"gaming-core\"]\n") ?? []
+    assert bundles.len() == 2
+    assert bundles[0] == Bundle { name: "gaming-core", modules: 1, paths: 2, active: true }
+    assert bundles[1] == Bundle { name: "local-ai", modules: 0, paths: 0, active: false }
+    let plugins = parse_plugins(REPO_TOML) ?? []
+    assert plugins.len() == 3
+    assert plugins[0].label == "Noctalia Notes"
+    assert plugins[0].version == "≥ 1.0.3"
+    assert plugins[1].version == "≥ 1.4.0, revisada 1.7.0"
+    assert plugins[2].policy == "local"
+    assert plugins[2].version == "1.2.1"
+    assert (try parse_bundles("[broken", "")).is_err()
+}
+
+const ROLES: str = "{\"mPrimary\":\"#5ed3e6\",\"mOnPrimary\":\"#07171b\",\"mSecondary\":\"#7ea4e8\",\"mTertiary\":\"#e6b450\",\"mError\":\"#f06e78\",\"mSurface\":\"#0d1015\",\"mOnSurface\":\"#eef2f7\",\"mSurfaceVariant\":\"#151a22\",\"mOnSurfaceVariant\":\"#919eb2\",\"mOutline\":\"#556073\",\"mHover\":\"#1e2633\"}"
+
+/// A throwaway home; nothing in these tests reaches the real one.
+fn Places.under(home: str) -> Places {
+    let state = std.path.join(home, "state")
+    Places {
+        home: home.clone()
+        root: std.path.join(home, ".dotfiles")
+        pending: std.path.join(state, "noctalia-studio/pending-palettes")
+        state
+        config: std.path.join(home, "config")
+    }
+}
+
+test "a light theme written under dark still opens a light window" {
+    // The template always writes `dark`; Washi Paper's surface is what makes it light.
+    let washi = cachy_kit.parse_active_palette("{\"dark\":${ROLES.replace("#0d1015", "#f4f0e8")}}")
+    assert washi.is_light && washi.surface == 0xf4f0e8
+    assert noctalia_ui.window_theme(washi) is .Light
+    assert !cachy_kit.parse_active_palette("{\"light\":$ROLES}").is_light
+}
+
+test "an exported palette lands on the catalog's file" {
+    let catalog = "# id\tlabel\tsource\tname\natlas\tAtlas\tcustom\tProjectAtlas\t-\tdark\tconcave\n"
+    assert palette_target("atlas-custom.json", catalog) == .Some("ProjectAtlas.json")
+    assert palette_target("nueva.json", catalog) == .Some("nueva.json")
+    assert palette_target("..-custom.json", catalog).is_none()
+    assert palette_target("notas.txt", catalog).is_none()
+}
+
+test "a diff numbers both sides across distant hunks" {
+    let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n"
+    let d = build_diff(std.bytes.of_str(old), std.bytes.of_str(old.replace("b\n", "B\n").replace("k\n", "")))
+    assert d.added == 1
+    assert d.deleted == 2
+    let gone = d.lines.filter { l => l.kind == .Del }
+    assert gone.len() == 2
+    assert gone[1].text == "k"
+    assert gone[1].old_no == 11
+    let new = d.lines.filter { l => l.kind == .Add }
+    assert new[0].text == "B"
+    assert new[0].new_no == 2
+    let heads = d.lines.filter { l => l.kind == .Hunk }
+    assert heads.len() == 2
+    assert heads[0].text == "@@ -1,5 +1,5 @@"
+    assert heads[1].text == "@@ -8,5 +8,4 @@"
+    assert build_diff(std.bytes.of_str("x\n"), std.bytes.of_str("x\n")).lines[0].kind == .Note
+}
+
+priv fn argv_text(steps: Vec<Step>) -> str {
+    let out = ""
+    for s in steps {
+        if s.task is .Exec { argv } { out.push("${std.text.join(argv, " ")}\n") }
+    }
+    out
+}
+
+test "updating never overwrites local edits" {
+    let full = argv_text(plan_update(true))
+    assert full.starts_with("git fetch --prune origin\ngit pull --ff-only\nchezmoi apply --no-tty --error-on-conflict\n")
+    assert !full.contains("--force")
+    assert argv_text(plan_update(false)).starts_with("chezmoi apply")
+}
+
+test "publishing from main moves to a branch and stages only the reviewed files" {
+    let repo = Repo { branch: "main", head: "abc", files: [RepoFile { path: "a" }, RepoFile { path: "b", xy: "M ", unstaged: false }] }
+    let plan = plan_ship(repo, "chore: x", "feat/x", true)
+    assert plan[0].task is .SameRepo { .. }
+    assert argv_text(plan) == "git switch -c feat/x\ngit --literal-pathspecs add -A -- a\ngit commit -m chore: x\ngit push -u origin HEAD:refs/heads/feat/x\n"
+    assert !argv_text(plan_ship(repo, "chore: x", "feat/x", false)).contains("push")
+}
+
+test "adopting checks and backs up before writing, and skips what is not ticked" {
+    let changes: Vec<Change> = [
+        Change { origin: .Local, title: "m", from: "/h/m", to: "/r/m", picked: true }
+        Change { origin: .Palette, title: "p", from: "/x/p", to: "/r/p", replaces: false, picked: true }
+        Change { origin: .Template, title: "t", from: "/h/t", to: "/r/t.tmpl", picked: true }
+        Change { origin: .Local, title: "n", from: "/h/n", to: "/r/n" }
+    ]
+    let plan = plan_adopt(changes)
+    assert plan.len() == 5
+    assert plan[0].task is .Unchanged { .. }
+    assert plan[1].task == Task.Backup { paths: ["/r/m"] }
+    assert argv_text(plan) == "chezmoi re-add --no-tty -- /h/m\n"
+    assert plan[3].task is .Save { .. }
+    assert plan[4].task == Task.Archive { file: Reviewed { path: "/x/p", bytes: [] }, saved: "/r/p" }
+    assert plan_adopt([]).is_empty()
+}
+
+test "a plan only starts from its own dialog" {
+    let s = State { modal: .Update, repo: Repo { branch: "main" } }
+    let _ = on(mut s, .ConfirmShip { push: true }, ui.Cmds.new<Msg>())
+    assert !s.run.active
+    let _ = on(mut s, .Close, ui.Cmds.new<Msg>())
+    let _ = on(mut s, .ConfirmUpdate, ui.Cmds.new<Msg>())
+    assert !s.run.active
+}
+
+test "credentials never reach the remote label" {
+    assert public_url("https://me:token@github.com/a/b.git") == "https://github.com/a/b.git"
+    assert public_url("git@github.com:a/b.git") == "git@github.com:a/b.git"
+}
+
+test "backups keep the path below the repository" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/home")?
+        std.sys.write_text("/r/home/a", "viejo")?
+        backup(["/r/home/a"], "/r", "/b")?
+        assert std.sys.Fs.read_text("/b/home/a")? == "viejo"
+        let seen: Vec<Reviewed> = [Reviewed { path: "/r/home/a", bytes: std.bytes.of_str("viejo") }]
+        assert unchanged(seen)
+        std.sys.write_text("/r/home/a", "otro")?
+        assert !unchanged(seen)
+    }
+}
+
+priv fn git_in(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn finish(mut s: State, mut q: Runner) needs { std.sys.Process, std.sys.Env,std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let turns: u64 = 0
+    while s.run.active && turns < 2000 {
+        let _ = drive(mut s, mut q)
+        std.sys.Clock.sleep(std.time.millis(5))
+        turns += 1
+    }
+}
+
+// Real git against a throwaway repository and bare remote: nothing here points at ~/.dotfiles.
+test "the runner publishes a reviewed change to a new branch and refuses a stale review" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("dotf-studio")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let root = std.path.join(home, ".dotfiles")
+        git_in(home, ["init", "-q", "--bare", "-b", "main", "origin.git"])?
+        git_in(home, ["init", "-q", "-b", "main", ".dotfiles"])?
+        git_in(root, ["config", "user.name", "Test"])?
+        git_in(root, ["config", "user.email", "test@example.invalid"])?
+        git_in(root, ["config", "commit.gpgsign", "false"])?
+        git_in(root, ["remote", "add", "origin", "../origin.git"])?
+        std.sys.write_text(std.path.join(root, "a.txt"), "uno\n")?
+        git_in(root, ["add", "a.txt"])?
+        git_in(root, ["commit", "-qm", "chore: start"])?
+        std.sys.write_text(std.path.join(root, "a.txt"), "dos\n")?
+
+        // Ignored the way a global excludes file does it, which `pkg/git` alone does not see.
+        std.sys.write_text(std.path.join(home, "excludes"), "*.draft\n")?
+        git_in(root, ["config", "core.excludesFile", std.path.join(home, "excludes")])?
+        std.sys.write_text(std.path.join(root, "nota.draft"), "privado\n")?
+
+        let s = State { places: Places.under(home), modal: .Ship, loaded: true }
+        s.repo = read_repo(root)
+        s.repo.remote = "../origin.git"
+        assert s.repo.branch == "main"
+        assert s.repo.files.len() == 1
+        assert s.repo.diffs[0].added == 1
+        let q = Runner.new()
+        defer q.close()
+
+        std.sys.write_text(std.path.join(root, "a.txt"), "tres, sin revisar\n")?
+        let _ = on(mut s, .ConfirmShip { push: true }, ui.Cmds.new<Msg>())
+        finish(mut s, mut q)
+        assert s.run.steps[0].state == .Error
+        assert s.run.steps[1].state == .Waiting
+        assert read_repo(root).branch == "main"
+
+        s.repo = read_repo(root)
+        s.repo.remote = "../origin.git"
+        s.modal = .Ship
+        let _ = on(mut s, .ConfirmShip { push: true }, ui.Cmds.new<Msg>())
+        finish(mut s, mut q)
+        for step in s.run.steps { assert step.state == .Ok }
+        assert s.committed()
+        let after = read_repo(root)
+        assert after.branch == "feat/a-update-a-txt"
+        assert after.files.is_empty()
+        assert after.tracked && after.ahead == 0
+        assert s.run.steps[s.run.steps.len() - 1].log_path.starts_with(std.path.join(home, "state/dotf-studio/logs"))
+    }
+}
+
+test "a commit only holds files that are really in the repository" {
+    let adopting: Vec<Change> = [Change { origin: .Local, title: "m", from: "/h/m", to: "/r/home/m", picked: true }]
+    let s = State { repo: Repo { root: "/r", branch: "main" }, changes: adopting, message: .Some("chore(m): typed early"), loaded: true }
+    assert s.commit_files().is_empty()
+    assert s.ship_problem() == "Nada que subir todavía"
+
+    let a = RepoFile { path: "home/dot_config/a/x", mtime_ns: 1 }
+    s.apply(Snapshot { repo: Repo { root: "/r", branch: "main", files: [a.clone()] } })
+    assert s.commit_files() == [a.clone()]
+    assert s.message.is_none()
+    assert s.subject() == "chore(a): update x"
+
+    // The same files edited again keep what the user typed; other files do not.
+    s.message = .Some("fix(a): typed")
+    s.apply(Snapshot { repo: Repo { root: "/r", branch: "main", files: [RepoFile { mtime_ns: 2, ..a.clone() }] } })
+    assert s.subject() == "fix(a): typed"
+    s.apply(Snapshot { repo: Repo { root: "/r", branch: "main", files: [RepoFile { path: "README.md" }] } })
+    assert s.subject() == "docs(README): update README.md"
+}
+
+test "a snapshot keeps the ticks and the selected file" {
+    let one = Change { origin: .Local, title: "1", from: "/h/1", to: "/r/1" }
+    let two = Change { origin: .Local, title: "2", from: "/h/2", to: "/r/2" }
+    let locked = Change { origin: .Template, title: "t", from: "/h/t", to: "/r/t.tmpl" }
+    let s = State {}
+    s.apply(Snapshot { changes: [one.clone(), two.clone()] })
+    assert s.picked() == 2
+    s.changes[1].picked = false
+    s.selected = 1
+    s.apply(Snapshot { changes: [locked, one, two] })
+    assert s.selected == 2
+    assert !s.changes[0].picked && s.changes[1].picked && !s.changes[2].picked
+}
+
+test "the recommended step follows the flow" {
+    let local = Change { origin: .Local, title: "m", from: "/h/m", to: "/r/m", picked: true }
+    let s = State { repo: Repo { branch: "main", files: [RepoFile { path: "a" }], behind: 1, tracked: true }, changes: [local.clone()] }
+    assert s.next_step() == .Nothing
+    s.loaded = true
+    assert s.next_step() == .Adopt
+    s.changes = []
+    assert s.next_step() == .Ship
+    s.repo.files = []
+    assert s.next_step() == .Update
+    s.changes = [Change { picked: false, ..local.clone() }]
+    assert s.next_step() == .Nothing
+    s.changes = []
+    s.repo.behind = 0
+    assert s.next_step() == .Nothing
+}
+
+test "commits made on main are announced as staying there" {
+    let s = State { repo: Repo { branch: "main", summary: "fix: algo", ahead: 2, tracked: true }, loaded: true }
+    assert s.ship_branch() == "fix/algo"
+    assert s.ahead_notice().contains("Tu main local seguirá 2 commits por delante de origin/main")
+    s.repo.branch = "feat/x"
+    assert s.ahead_notice() == ""
+    s.repo.branch = "main"
+    s.repo.ahead = 0
+    assert s.ahead_notice() == ""
+}
+
+test "long lines wrap without losing a character, and long texts page" {
+    let text = "  añadir   ${std.text.join(Vec.filled(30, "0123456789"), " ")}日本語  "
+    let parts = wrap(text, 20)
+    assert parts.len() > 10
+    assert std.text.join(parts, "") == text
+    for part in parts { assert std.text.str_width(part) <= 20 }
+    assert wrap("", 20) == [""]
+
+    let seen: u64 = 0
+    let page = Page.at(80, 0)
+    for i in 0..1000 { page.add(i, "x") }
+    assert page.count() == 3
+    for n in 0..page.count() {
+        let one = Page.at(80, n)
+        for i in 0..1000 { one.add(i, "x") }
+        for row in one.rows {
+            assert row.line == seen
+            seen += 1
+        }
+    }
+    assert seen == 1000
+}
+
+test "a diff longer than one page is kept whole" {
+    let d = build_diff([], std.bytes.of_str(std.text.join(Vec.filled(1500, "linea"), "\n")))
+    assert d.added == 1500
+    assert d.lines.filter { l => l.kind == .Add }.len() == 1500
+}
+
+test "a log keeps its lines and drops only terminal control" {
+    let raw = "\u{1b}[32mok\u{1b}[0m uno\n 10%\r 100%\n\n  sangría\n\n"
+    assert log_lines(std.bytes.of_str(raw)) == ["ok uno", " 100%", "", "  sangría"]
+    assert last_line(["a", "último", ""]) == "último"
+}
+
+// A throwaway HOME whose `.dotfiles` is a plain folder; nothing here reaches the real one.
+test "a finished step keeps its whole output, and a huge log keeps its end" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("dotf-studio-log")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let s = State { places: Places.under(home), repo: Repo { root: home.clone() } }
+        s.run = Run { title: "t", active: true, steps: [Step { label: "imprime", soft: true, task: .Exec { argv: ["sh", "-c", "seq -f 'linea %g' 1 200; echo fallo >&2; exit 3"] } }] }
+        let q = Runner.new()
+        defer q.close()
+        finish(mut s, mut q)
+        let step = s.run.steps[0].clone()
+        assert step.state == .Warn
+        assert step.note == "fallo"
+        assert step.log.len() == 201
+        assert step.log[0] == "linea 1"
+        assert step.log[199] == "linea 200"
+        assert std.text.join(step.log, "\n").len() > 1500
+        assert step.log_path.starts_with(std.path.join(home, "state/dotf-studio/logs"))
+        assert std.sys.Fs.exists(step.log_path)?
+
+        let tail = read_log(step.log_path, 40)
+        assert tail[0].starts_with("[Faltan")
+        assert tail[tail.len() - 1] == "fallo"
+
+        let _ = on(mut s, .ShowLog(0), ui.Cmds.new<Msg>())
+        assert s.log_step == .Some(0)
+        let _ = on(mut s, .OpenLog, ui.Cmds.new<Msg>())
+        assert s.open_path == .Some(step.log_path.clone())
+        let _ = on(mut s, .Close, ui.Cmds.new<Msg>())
+        assert s.log_step.is_none()
+    }
+}
+
+test "an adopted palette leaves the pending folder and does not come back" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("dotf-studio-palette")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let root = std.path.join(home, ".dotfiles")
+        let pending = Places.under(home).pending
+        let palettes = std.path.join(root, "home/dot_config/noctalia/palettes")
+        std.sys.Fs.make_dir_all(pending)?
+        std.sys.Fs.make_dir_all(palettes)?
+        let from = std.path.join(pending, "atlas-custom.json")
+        let to = std.path.join(palettes, "atlas.json")
+        std.sys.write_text(from, "{\"dark\":$ROLES}")?
+        std.sys.write_text(to, "{}")?
+
+        let s = State { places: Places.under(home), repo: Repo { root: root.clone() }, loaded: true }
+        s.apply(Snapshot { repo: Repo { root: root.clone() }, changes: scan_palettes(pending, root) })
+        assert s.picked() == 1
+        s.modal = .Adopt
+        let q = Runner.new()
+        defer q.close()
+        let _ = on(mut s, .ConfirmAdopt, ui.Cmds.new<Msg>())
+        finish(mut s, mut q)
+        for step in s.run.steps { assert step.state == .Ok }
+        assert std.sys.Fs.read_text(to)? == "{\"dark\":$ROLES}"
+        assert !std.sys.Fs.exists(from)?
+        assert std.sys.Fs.list(std.path.join(pending, "adopted"))?.len() == 1
+        assert dir_stamp(pending) == ""
+
+        std.sys.write_text(to, "{\"light\":$ROLES}")?
+        assert scan_palettes(pending, root).is_empty()
+
+        // Exported again between the review and the archive: the newer version stays pending.
+        std.sys.write_text(from, "{\"light\":$ROLES} ")?
+        let reviewed = Reviewed { path: from.clone(), bytes: std.bytes.of_str("{\"light\":$ROLES}") }
+        assert archive(reviewed, to, "x")? != ""
+        assert std.sys.Fs.exists(from)?
+        // And so does one whose copy never reached the repository.
+        assert archive(Reviewed { path: from.clone(), bytes: std.bytes.of_str("{\"light\":$ROLES} ") }, to, "x")? != ""
+        assert std.sys.Fs.exists(from)?
+    }
+}
+
+test "the user's folders follow HOME and XDG" {
+    provide { std.sys.Env.Test } {
+        assert user_places().is_none()
+        std.sys.Env.Test.set("HOME", "/h")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/x/state")
+        let .Some(at) = user_places() else { fail NotFound {} }
+        assert at.root == "/h/.dotfiles"
+        assert at.config == "/h/.config"
+        assert at.pending == "/x/state/noctalia-studio/pending-palettes"
+    }
+}
+
+priv fn wait_read(l: Loader) needs { std.sys.Clock } {
+    let turns: u64 = 0
+    while !l.reads[0].is_finished() && turns < 2000 {
+        std.sys.Clock.sleep(std.time.millis(5))
+        turns += 1
+    }
+}
+
+test "snapshots load beside the window and wait for an open dialog" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("dotf-studio-load")?
+        defer tmp.close_quiet()
+        // Without a repository the read ends early with an error the window can show.
+        let s = State { places: Places.under(tmp.path()), wants_refresh: true }
+        let l = Loader.new()
+        defer l.close()
+        assert l.poll(mut s)
+        assert s.loading && !s.loaded
+        s.modal = .Update
+        wait_read(l)
+        assert !l.poll(mut s)
+        s.modal = .None
+        assert l.poll(mut s)
+        assert !s.loading
+        assert s.loaded
+        assert !s.repo.error.is_empty()
+        assert s.next_step() == .Nothing
+    }
+}
+
+test "every screen keeps its controls, and only one action is filled" {
+    let local = Change { origin: .Local, title: ".config/mimeapps.list", from: "/h/m", to: "/r/m", picked: true, diff: build_diff(std.bytes.of_str("a\n"), std.bytes.of_str("b\n")) }
+    let s = State { repo: Repo { root: "/r", branch: "main" }, changes: [local.clone()], loaded: true }
+    let w = ui.Scene.open<Msg>(2048, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let page = ui.key("window").child("page")
+    w.input_with(mut s, .Activate { id: page.child("actions").child("adopt") }, draw, on)
+    assert s.modal == .Adopt
+    let _ = on(mut s, .Close, ui.Cmds.new<Msg>())
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: page.child("header").child("bar").child("tab1").child("label") }, draw, on)
+    assert s.tab == 1
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+// ---- Keyboard ----
+
+/// The real view with a state behind it. No runner is attached, so a started plan never executes.
+struct Desk { w: ui.Scene<Msg>, sh: ui.FakeShell, s: State }
+
+fn Desk.open(move s: State) -> Desk {
+    let d = Desk { w: ui.Scene.open<Msg>(4096, WIDTH, HEIGHT), sh: ui.FakeShell {}, s: move s }
+    d.w.prefer(.Instant)
+    d.frame()
+    d
+}
+
+/// Draws until the scrolling a key asked for has been carried out.
+fn Desk.frame(mut d: Desk) {
+    for _ in 0..4 {
+        if run_scroll(mut d.w, mut d.s) { d.w.invalidate() }
+        let _ = d.w.step_with(d.s, mut d.sh, ui.OutlineText {}, draw)
+        if d.s.glide.is_none() && !d.s.reveal { break }
+    }
+    let _ = d.w.step_with(d.s, mut d.sh, ui.OutlineText {}, draw)
+}
+
+fn Desk.press(mut d: Desk, key: ui.KeyIn, mods: ui.Mods) {
+    d.w.input_with(mut d.s, .Key { key, mods }, draw, on)
+    d.frame()
+}
+
+fn Desk.hit(mut d: Desk, ch: u32) { d.press(.Char { ch }, ui.Mods { shift: ch == 'G' }) }
+
+priv fn sample_change(n: u64) -> Change {
+    let after = std.text.join(Vec.filled(1500, "linea"), "\n")
+    Change { origin: .Local, title: "f$n", from: "/h/f$n", to: "/r/f$n", picked: false, diff: build_diff([], std.bytes.of_str(after)) }
+}
+
+priv fn sample_state(changes: u64, files: u64) -> State {
+    let s = State { repo: Repo { root: "/r", branch: "main", remote: "git@example.invalid:x/y.git" }, loaded: true }
+    for i in 0..changes { s.changes.push(sample_change(i)) }
+    for i in 0..files {
+        s.repo.files.push(RepoFile { path: "home/dot_config/a/x$i" })
+        s.repo.diffs.push(build_diff([], std.bytes.of_str("x")))
+    }
+    s
+}
+
+test "1 to 4 switch tabs from any of them, also after clicking one" {
+    let d = Desk.open(sample_state(2, 0))
+    let steps: Vec<(u32, u64)> = [('2', TAB_DIFF), ('3', TAB_LOOK), ('4', TAB_BUNDLES), ('3', TAB_LOOK), ('1', TAB_CENTER)]
+    for (ch, want) in steps {
+        d.hit(ch)
+        assert d.s.tab == want
+    }
+    d.hit('5')
+    assert d.s.tab == TAB_CENTER
+    d.w.input_with(mut d.s, .Focus { id: page_id().child("header").child("bar").child("tab1").child("label") }, draw, on)
+    d.press(.Enter, ui.Mods {})
+    assert d.s.tab == 1
+    assert d.w.focused().is_none()
+}
+
+test "keys select, tick and open a file, and keep the row in view" {
+    let d = Desk.open(sample_state(40, 1))
+    let list = page_id().child("lower").child("incoming").child("list")
+    d.hit('j')
+    d.press(.Down, ui.Mods {})
+    assert d.s.selected == 2
+    d.hit('k')
+    d.press(.Up, ui.Mods {})
+    d.hit('k')
+    assert d.s.selected == 0
+    d.hit('d')
+    d.press(.Char { ch: 'd' }, ui.Mods { cmd: true })
+    d.press(.Char { ch: 'd' }, ui.Mods { ctrl: true })
+    assert d.s.selected == 15
+    d.hit('u')
+    d.press(.Char { ch: 'u' }, ui.Mods { cmd: true })
+    d.press(.Char { ch: 'u' }, ui.Mods { ctrl: true })
+    assert d.s.selected == 0
+    assert d.w.scroll_of(list) == 0.0
+    d.hit('G')
+    // Only the changes are listed here; the repository file belongs to the next tab.
+    assert d.s.selected == 39
+    assert d.w.scroll_of(list) > 0.0
+    let area = d.w.rect_of(list) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let row = d.w.rect_of(list.index(39)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert row.h > 0.0 && row.y >= area.y && row.y + row.h <= area.y + area.h + 0.5
+
+    d.press(.Space, ui.Mods {})
+    assert d.s.changes[39].picked && d.s.picked() == 1
+    d.press(.Space, ui.Mods {})
+    assert d.s.picked() == 0
+    d.press(.Enter, ui.Mods {})
+    assert d.s.tab == 1 && d.s.selected == 39
+    d.hit('j')
+    assert d.s.selected == 40
+    let files = page_id().child("compare").child("files")
+    assert d.w.scroll_of(files) > 0.0
+    d.hit('1')
+    d.hit('g')
+    assert d.s.selected == 0
+    assert d.w.scroll_of(list) == 0.0
+}
+
+test "Space leaves a file that cannot be adopted alone" {
+    let s = sample_state(1, 0)
+    s.changes[0].origin = .Template
+    let d = Desk.open(s)
+    d.press(.Space, ui.Mods {})
+    assert d.s.picked() == 0
+}
+
+test "d, u, g and G travel a whole diff across its pages" {
+    let s = sample_state(2, 0)
+    s.tab = 1
+    let d = Desk.open(s)
+    let at = page_id().child("compare").child("diff")
+    let first = at.child("lines0_0")
+    d.hit('d')
+    let half = d.w.scroll_of(first)
+    assert half > 0.0
+    d.hit('u')
+    assert d.w.scroll_of(first) == 0.0
+    d.hit('G')
+    assert d.s.diff_page == 3
+    let last = at.child("lines0_1200")
+    assert d.w.scroll_of(last) > 0.0
+    d.hit('g')
+    assert d.s.diff_page == 0
+    assert d.w.scroll_of(first) == 0.0
+    let turns: u64 = 0
+    while d.s.diff_page == 0 && turns < 100 {
+        d.hit('d')
+        turns += 1
+    }
+    assert d.s.diff_page == 1
+    assert d.w.scroll_of(at.child("lines0_400")) == 0.0
+    d.hit('u')
+    assert d.s.diff_page == 0
+    assert d.w.scroll_of(first) > half
+    d.hit('j')
+    assert d.s.selected == 1 && d.s.diff_page == 0
+}
+
+test "Escape closes the log and never the window, and q does" {
+    let s = sample_state(1, 0)
+    s.run = Run { title: "t", steps: [Step { label: "x", task: .Exec { argv: [] }, state: .Ok, log: Vec.filled(900, "linea"), log_path: "/x.log" }] }
+    s.log_step = .Some(0)
+    let d = Desk.open(s)
+    let lines = page_id().child("log").child("lines0")
+    d.hit('j')
+    assert d.w.scroll_of(lines) == LINE_STEP
+    d.hit('k')
+    assert d.w.scroll_of(lines) == 0.0
+    d.hit('G')
+    assert d.s.log_page == 2
+    // The list is hidden behind the log, so its keys must not reach it.
+    d.press(.Space, ui.Mods {})
+    d.press(.Enter, ui.Mods {})
+    assert d.s.picked() == 0 && d.s.tab == 0
+    d.press(.Escape, ui.Mods {})
+    assert d.s.log_step.is_none()
+    d.press(.Escape, ui.Mods {})
+    assert !d.w.quit
+    d.hit('q')
+    assert d.w.quit
+}
+
+test "a, t, s, r, h and c start their flows, only when the buttons would" {
+    let d = Desk.open(sample_state(1, 0))
+    d.hit('t')
+    d.hit('s')
+    assert d.s.modal == .None
+    d.press(.Space, ui.Mods {})
+    d.hit('t')
+    assert d.s.modal == .Adopt
+    d.press(.Escape, ui.Mods {})
+    assert d.s.modal == .None && !d.w.quit
+    d.hit('a')
+    assert d.s.modal == .Update
+    d.press(.Escape, ui.Mods {})
+    d.hit('r')
+    assert d.s.wants_refresh
+    d.hit('h')
+    assert d.s.run.active && d.s.run.title == "Salud"
+    d.hit('c')
+    d.hit('a')
+    assert d.s.run.title == "Salud" && d.s.modal == .None
+    d.s.run.active = false
+    d.w.invalidate()
+    d.frame()
+    d.hit('c')
+    assert d.s.run.title == "Comprobación"
+}
+
+test "a dialog takes Enter and Ctrl+Enter, and hides the page's keys" {
+    for mods in [ui.Mods {}, ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+        let d = Desk.open(sample_state(1, 0))
+        d.hit('a')
+        let letters: Vec<u32> = ['3', 'r', 't', 's', 'h', 'c', 'q']
+        for ch in letters { d.hit(ch) }
+        d.press(.Space, ui.Mods {})
+        assert d.s.modal == .Update && d.s.tab == 0 && !d.s.wants_refresh
+        assert !d.s.run.active && d.s.picked() == 0 && !d.w.quit
+        d.press(.Enter, mods)
+        assert d.s.modal == .None
+        assert d.s.run.active && d.s.run.title == "Actualizar y aplicar"
+    }
+}
+
+test "Enter on a focused Cancel cancels" {
+    let d = Desk.open(sample_state(1, 0))
+    d.hit('a')
+    d.w.input_with(mut d.s, .Focus { id: panel_id().child("buttons").child("cancel") }, draw, on)
+    d.press(.Enter, ui.Mods {})
+    assert d.s.modal == .None
+    assert !d.s.run.active
+}
+
+test "the commit field takes every letter, and only Ctrl+Enter confirms from it" {
+    let d = Desk.open(sample_state(1, 2))
+    d.hit('s')
+    assert d.s.modal == .Ship
+    let field = panel_id().child("dialog_message")
+    d.w.input_with(mut d.s, .Focus { id: field }, draw, on)
+    assert d.w.focused() == field
+    d.s.message = .Some("fix: ")
+    d.w.invalidate()
+    d.frame()
+    d.press(.End, ui.Mods {})
+    let letters: Vec<u32> = ['q', 'r', 'a', 't', 's', 'h', 'c', '1', '2', '3', 'j', 'k', 'd', 'u', 'g', 'G']
+    for ch in letters { d.hit(ch) }
+    d.press(.Space, ui.Mods {})
+    d.hit('x')
+    assert d.s.subject() == "fix: qratshc123jkdugG x"
+    assert d.s.modal == .Ship && d.s.tab == 0 && !d.w.quit
+    assert !d.s.wants_refresh && !d.s.run.active && d.s.picked() == 0
+    d.press(.Enter, ui.Mods {})
+    assert d.s.modal == .Ship && !d.s.run.active
+
+    // The first Escape leaves the field and the second one the dialog.
+    d.press(.Escape, ui.Mods {})
+    assert d.s.modal == .Ship && d.w.focused().is_none()
+    d.press(.Escape, ui.Mods {})
+    assert d.s.modal == .None
+    assert d.s.subject() == "fix: qratshc123jkdugG x"
+
+    d.hit('s')
+    d.w.input_with(mut d.s, .Focus { id: field }, draw, on)
+    d.press(.Enter, ui.Mods { cmd: true })
+    assert d.s.modal == .None
+    assert d.s.run.active && d.s.run.title == "Revisar y subir"
+}
+
+test "Ctrl+Enter does nothing with an invalid subject or without origin" {
+    let s = sample_state(0, 1)
+    s.message = .Some("sin formato")
+    let d = Desk.open(s)
+    d.hit('s')
+    d.press(.Enter, ui.Mods { cmd: true })
+    assert d.s.modal == .Ship && !d.s.run.active
+    d.s.message = .None
+    d.s.repo.remote = ""
+    let _ = on(mut d.s, .ConfirmShip { push: true }, ui.Cmds.new<Msg>())
+    assert d.s.modal == .Ship && !d.s.run.active
+}

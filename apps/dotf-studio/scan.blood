@@ -1,0 +1,235 @@
+/// Read-only snapshot of the dotfiles: Git through `pkg/git`, chezmoi through its read-only commands.
+namespace dotf_studio
+
+const FILE_LIMIT: u64 = 524_288
+const PROBE_LIMIT_NS: u64 = 20_000_000_000
+/// The palettes inside the checkout.
+pub const PALETTES: str = "home/dot_config/noctalia/palettes"
+
+pub fn read_or_empty(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// A file's bytes, or `.None` when it is missing, too large or not a regular file.
+pub fn read_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, FILE_LIMIT) catch { std.sys.IoError { .. } => return .None }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Runs a command that only prints. `.None` when it cannot start, fails or takes too long.
+priv fn probe(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = PROBE_LIMIT_NS
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out || !(out.status is .Code(0)) { return .None }
+    .Some(out.stdout.clone())
+}
+
+/// Drops a user or token embedded in an HTTP remote before it is shown.
+pub fn public_url(url: str) -> str {
+    let at = url.find("@") catch { NotFound => return url.clone() }
+    let scheme = url.find("://") catch { NotFound => return url.clone() }
+    if scheme > at { return url.clone() }
+    "${url[0..scheme + 3]}${url[at + 1..url.len()]}"
+}
+
+priv fn count_commits(repo: git.Repo, mut store: git.object.Store, from: git.Oid, hidden: git.Oid) -> u64 needs { std.sys.Fs } {
+    let w = git.rev.Walk.new(git.rev.WalkOptions.default())
+    w.push(from)
+    w.hide(hidden)
+    let found: Option<Vec<git.rev.Entry>> = try w.walk(mut store)
+    if found is .Some(list) { list.len() } else { 0 }
+}
+
+priv fn head_blob(mut store: git.object.Store, tree: Option<git.Oid>, path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let .Some(root) = tree else { return [] }
+    let entry: Option<git.object.TreeEntry> = try store.read_tree_path(root, path)
+    let .Some(found) = entry else { return [] }
+    let blob: Option<Vec<u8>> = try store.read_blob(found.oid)
+    blob ?? []
+}
+
+/// Which of `paths` Git ignores. `pkg/git` reads `.gitignore` but not the user's `core.excludesFile`,
+/// so without this a globally ignored file would look ready to commit.
+priv fn ignored(root: str, paths: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process } {
+    if paths.is_empty() { return .Some([]) }
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", root.clone(), "-c", "core.quotePath=false", "check-ignore", "--"]
+    for path in paths { cmd.args.push(path.clone()) }
+    cmd.timeout_ns = PROBE_LIMIT_NS
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out { return .None }
+    match out.status {
+        .Code(0) => .Some(out.stdout.lines())
+        // Git answers 1 when none of them is ignored.
+        .Code(1) => .Some([])
+        _ => .None
+    }
+}
+
+/// The changed files of `root` with the Git metadata a commit dialog must show.
+pub fn read_repo(root: str) -> Repo needs { std.sys.Fs, std.sys.Process } {
+    let out = Repo { root: root.clone() }
+    let opened: Option<git.Repo> = try git.open(root)
+    let .Some(repo) = opened else {
+        out.error = "No se pudo abrir ~/.dotfiles como repositorio Git"
+        return out
+    }
+    let branch: Option<Option<str>> = try git.refs.head_branch(repo)
+    if branch is .Some(.Some(name)) { out.branch = name.clone() }
+    let entries: Option<Vec<git.status.Entry>> = try git.status.status(repo, git.status.Options.default())
+    let .Some(changed) = entries else {
+        out.error = "No se pudo leer el estado de Git"
+        return out
+    }
+    let fresh: Vec<str> = []
+    for e in changed {
+        if e.worktree is .Untracked { fresh.push(e.path.clone()) }
+    }
+    let .Some(skip) = ignored(root, fresh) else {
+        out.error = "Git no pudo comprobar los archivos ignorados"
+        return out
+    }
+    for e in changed {
+        if skip.contains(e.path) { continue }
+        let at = std.path.join(root, e.path)
+        let mtime: i64 = 0
+        if (try std.sys.Fs.lstat(at)).ok() is .Some(st) { mtime = st.modified.ns }
+        out.files.push(RepoFile {
+            path: e.path.clone()
+            xy: e.xy()
+            added: e.index is .Added || e.worktree is .Untracked
+            deleted: e.index is .Deleted || e.worktree is .Deleted
+            unstaged: !(e.worktree is .Unchanged)
+            mtime_ns: mtime
+        })
+    }
+    let head: Option<Option<git.Oid>> = try git.refs.resolve_head(repo)
+    let .Some(.Some(oid)) = head else { return out }
+    out.head = oid.short_hex(12)
+    let opened_store: Option<git.object.Store> = try git.object.Store.open(repo)
+    match move opened_store {
+        .None => {}
+        .Some(found) => {
+            let store = found
+            let commit: Option<git.object.Commit> = try store.read_commit(oid)
+            let tree: Option<git.Oid> = .None
+            if commit is .Some(c) {
+                out.summary = c.summary.clone()
+                tree = .Some(c.tree)
+            }
+            let upstream: Option<git.Oid> = try git.refs.resolve_ref(repo, "refs/remotes/origin/${out.branch}")
+            if upstream is .Some(up) {
+                out.tracked = true
+                out.ahead = count_commits(repo, mut store, oid, up)
+                out.behind = count_commits(repo, mut store, up, oid)
+            }
+            for f in out.files {
+                let old = head_blob(mut store, tree, f.path)
+                let new: Option<Vec<u8>> = if f.deleted { .Some([]) } else { read_bounded(std.path.join(root, f.path)) }
+                if new is .Some(bytes) {
+                    // Git's own binary test decides whether a text diff makes sense.
+                    let blob = git.diff.diff_blobs(old, bytes, 3)
+                    out.diffs.push(if blob.is_binary { FileDiff.note("Archivo binario: sin vista previa.") } else { build_diff(old, bytes) })
+                } else {
+                    out.diffs.push(FileDiff.note("Archivo demasiado grande o ilegible."))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The user's real folders, or `.None` without a usable home.
+pub fn user_places() -> Option<Places> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { return .None }
+    let .Some(state) = cachy_kit.state_dir() else { return .None }
+    let .Some(config) = cachy_kit.config_dir() else { return .None }
+    let .Some(pending) = cachy_kit.pending_palettes_dir() else { return .None }
+    .Some(Places { root: std.path.join(home, ".dotfiles"), home, state, config, pending })
+}
+
+/// Pending palettes that are valid and differ from the ones already in the repository.
+pub fn scan_palettes(pending: str, root: str) -> Vec<Change> needs { std.sys.Fs } {
+    let out: Vec<Change> = []
+    let catalog = read_or_empty(std.path.join(root, "home/dot_config/noctalia/appearances/catalog.tsv"))
+    let entries = std.sys.Fs.list(pending) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        let .Some(name) = palette_target(e.name, catalog) else { continue }
+        let from = std.path.join(pending, e.name)
+        let .Some(bytes) = read_bounded(from) else { continue }
+        let text = std.text.from_utf8_slice(bytes) ?? ""
+        let decoded: Option<cachy_kit.Palette> = try cachy_kit.decode_palette(text)
+        if decoded.is_none() { continue }
+        let to = std.path.join(std.path.join(root, PALETTES), name)
+        let old = read_bounded(to)
+        let current: Vec<u8> = old ?? []
+        if current == bytes { continue }
+        out.push(Change { origin: .Palette, title: e.name.clone(), from, to, replaces: old.is_some(), diff: build_diff(current, bytes), seen: bytes })
+    }
+    out
+}
+
+priv fn scan_target(home: str, root: str, managed: str, e: StatusEntry) -> Change needs { std.sys.Fs, std.sys.Process } {
+    let live = std.path.join(home, e.path)
+    let source = source_of(managed, e.path) ?? ""
+    let origin = classify(e, source)
+    // Anything outside the checkout is never a place to write.
+    if !source.starts_with("$root/") && origin.can_adopt() { origin = .Special }
+    let now = read_bounded(live) ?? []
+    let wanted: Vec<u8> = if origin == .Local {
+        read_bounded(source) ?? []
+    } else {
+        std.bytes.of_str(probe("chezmoi", ["cat", "--no-tty", "--", live.clone()]) ?? "")
+    }
+    let shown = if origin == .Incoming { build_diff(now, wanted) } else { build_diff(wanted, now) }
+    Change { origin, title: e.path.clone(), from: live, to: source, diff: shown, seen: now }
+}
+
+/// Reads everything the window shows. It writes nothing.
+pub fn read_snapshot(at: Places) -> Snapshot needs { std.sys.Fs, std.sys.Process } {
+    let root = at.root.clone()
+    let s = Snapshot { repo: read_repo(root) }
+    if !s.repo.error.is_empty() {
+        s.chezmoi_error = "Sin repositorio con el que comparar"
+        return s
+    }
+    s.repo.remote = public_url((probe("git", ["-C", root.clone(), "remote", "get-url", "origin"]) ?? "").trim())
+    let next = scan_palettes(at.pending, root)
+    let status = probe("chezmoi", ["status", "--no-tty"])
+    if status is .Some(text) {
+        let entries = parse_status(text)
+        let managed = if entries.is_empty() { "" } else { probe("chezmoi", ["managed", "--path-style=all", "--format=json", "--no-tty"]) ?? "" }
+        for e in entries {
+            if e.is_script() {
+                s.scripts += 1
+            } else {
+                next.push(scan_target(at.home, root, managed, e))
+            }
+        }
+    } else {
+        s.chezmoi_error = "chezmoi status no respondió"
+    }
+    s.changes = next
+    let repo_toml = read_or_empty(std.path.join(root, "dotfiles.toml"))
+    let host_toml = read_or_empty(std.path.join(at.config, "dotfiles/host.toml"))
+    try {
+        s.bundles = parse_bundles(repo_toml, host_toml)?
+        s.plugins = parse_plugins(repo_toml)?
+    } catch {
+        toml.Error { line, msg, .. } => s.config_error = "TOML ilegible (línea $line): $msg"
+    }
+    s
+}
+
+/// Changes whenever a file directly in `dir` does, so the window can pick it up on its own.
+pub fn dir_stamp(dir: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        // Only palettes and Noctalia's own files matter; `pending-palettes/adopted` is a folder.
+        if !e.name.contains(".") { continue }
+        if (try std.sys.Fs.stat(std.path.join(dir, e.name))).ok() is .Some(st) { out.push("${e.name}:${st.modified.ns};") }
+    }
+    out
+}

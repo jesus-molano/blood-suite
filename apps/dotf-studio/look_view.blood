@@ -1,0 +1,483 @@
+/// The appearance tab: theme list, desktop preview, contrast strip and accent controls. The controls
+/// follow the live Noctalia palette; only the preview and the strip are painted with the theme
+/// selected in the list.
+namespace dotf_studio
+
+const THEMES_W: f32 = 222.0
+const ACTIONS_W: f32 = 232.0
+const CHANNEL_LABEL_W: f32 = 12.0
+const CHANNEL_VALUE_W: f32 = 28.0
+const THUMB: f32 = 14.0
+const BIG_STEP: i64 = 10
+
+fn look_id() -> ui.Id { page_id().child("look") }
+
+/// Identity of theme row `ix`, so keyboard selection can carry the focus with it.
+fn theme_row_id(ix: u64) -> ui.Id { look_id().child("themes").index(ix) }
+
+priv fn controls_id() -> ui.Id { look_id().child("main").child("controls") }
+
+fn hex_id() -> ui.Id { controls_id().child("accent").child("head").child("hex") }
+
+priv fn Channel.key(ch: Channel) -> str {
+    match ch {
+        .Red => "r"
+        .Green => "g"
+        .Blue => "b"
+    }
+}
+
+fn slider_id(ch: Channel) -> ui.Id { controls_id().child("accent").child(ch.key()).child("slider").child("action") }
+
+priv fn pt(n: f32) -> ui.Sizing { ui.Sizing.Fixed { pt: n } }
+
+priv fn paint(rgb: u32, radius: f32) -> ui.Style { ui.Style.plain().with_bg(ink(rgb)).with_radius(radius) }
+
+/// Contiguous color patches, like the control strip on the edge of a printed proof.
+priv fn proof_strip(mut v: ui.View<Msg>, key: str, colors: [u32], w: f32, h: f32, edge: ui.Color) {
+    let st = v.style(ui.Style { radius: 2.0, border_w: 1.0, border: .Some(edge), clip_children: true })
+    v.row(key, ui.Box { w: .Hug, h: pt(h), style: st }) { mut v =>
+        v.decorative()
+        for i in 0..colors.len() {
+            let patch = v.style(paint(colors[i], 0.0))
+            v.row_ix(i, ui.Box { w: pt(w), h: .Fill, style: patch }) { mut _v => {} }
+        }
+    }
+}
+
+// ---- Themes ----
+
+priv fn theme_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, item: Item, selected: bool, active: bool) {
+    let bg = if selected { wash(p.surface, p.primary, 0.14) } else { ink(p.surface) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(if selected { bg } else { ink(p.hover) }), radius: 6.0, pad: ui.Insets.xy(9.0, 7.0), focus_for: theme_row_id(ix)
+    })
+    v.col_ix(ix, ui.Box { gap: 4.0, style: st }) { mut v =>
+        v.on_click(Msg.Look(.Pick(ix)))
+        v.describe_label(item.info.label)
+        v.describe_radio(selected)
+        v.row("top", ui.Box { h: pt(17.0), gap: 6.0, align: .Center }) { mut v =>
+            write(mut v, "name", item.info.label, 12.5, noctalia_ui.FACE_STRONG, p.on_surface)
+            if item.theme is .Some(t) {
+                if t.roles.is_light {
+                    icon(mut v, "mode", noctalia_ui.ICON_SUN, 11.0, p.on_surface_variant)
+                    v.describe_label("Tema claro")
+                }
+            }
+            v.space()
+            if active { write(mut v, "active", "activa", 11.0, noctalia_ui.FACE_STRONG, p.on_surface) }
+        }
+        v.row("bottom", ui.Box { h: pt(14.0), gap: 8.0, align: .Center }) { mut v =>
+            if item.theme is .Some(t) {
+                let r = t.roles
+                proof_strip(mut v, "colors", [r.primary, r.secondary, r.surface, r.on_surface], 13.0, 11.0, wash(p.surface, p.outline, 0.7))
+            }
+            write(mut v, "bar", item.info.bar_style, 11.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            v.space()
+            write(mut v, "state", edit_state(item), 11.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+    }
+}
+
+// ---- Desktop preview ----
+
+/// Workspace labels are words, Nerd Font glyphs or kanji, depending on the bar style.
+priv fn label_face(label: str, plain: u8) -> u8 {
+    if label.is_empty() { return plain }
+    let cp: u32 = std.text.decode_char(label, 0).c
+    if (cp >= 0xe000 && cp <= 0xf8ff) || cp >= 0xf0000 { return noctalia_ui.FACE_ICON }
+    if cp >= 0x3000 { FACE_KANJI } else { plain }
+}
+
+/// One third of the bar. Styles without a backdrop wrap its content in a floating pill.
+@inline
+priv fn bar_group(mut v: ui.View<Msg>, look: BarLook, p: cachy_kit.Palette, key: str, justify: ui.Justify, body: (mut ui.View<Msg>) -> ()) {
+    let floating = look.kind is .Islands || look.kind is .Notch
+    let hangs = look.kind is .Notch && justify is .Center
+    let h = if hangs { look.thickness } else { look.thickness * look.capsule_share + 2.0 }
+    let st = if floating {
+        let pill = ui.Style {
+            radii: if hangs { .Some(ui.CornerRadii.new(0.0, 0.0, look.radius, look.radius)) } else { .None }
+            ..ui.Style.plain().with_bg(ink(p.surface).with_alpha(look.opacity)).with_radius(look.capsule_radius).with_pad_xy(if hangs { 18.0 } else { 8.0 }, 0.0)
+        }
+        if hangs { v.style(pill) } else { v.style(pill.with_border(1.0, ink(p.outline))) }
+    } else {
+        ui.StyleId.none()
+    }
+    v.row(key, ui.Box { h: .Fill, justify, align: if hangs { .Start } else { .Center } }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: pt(h), gap: 5.0, align: .Center, style: st }) { mut v => body(mut v) }
+    }
+}
+
+/// The bar of the selected appearance, laid out with the numbers of its Noctalia bar style.
+priv fn desktop_bar(mut v: ui.View<Msg>, clock: str, p: cachy_kit.Palette, look: BarLook) {
+    let face = if look.mono { noctalia_ui.FACE_DIGITS } else { noctalia_ui.FACE_STRONG }
+    let solid = look.kind is .Solid || look.kind is .Concave
+    let slot_st = v.style(ui.Style.plain().with_pad(ui.Insets {
+        // The concave bar touches both sides of the screen; its margin only insets the content.
+        left: if look.kind is .Concave { 0.0 } else { look.ends }
+        right: if look.kind is .Concave { 0.0 } else { look.ends }
+        top: if look.bottom { 0.0 } else { look.edge }
+        bottom: if look.bottom { look.edge } else { 0.0 }
+    }))
+    let bar_st = if solid {
+        let base = ui.Style.plain()
+            .with_bg(ink(p.surface).with_alpha(look.opacity))
+            .with_radius(if look.kind is .Concave { 0.0 } else { look.radius })
+            .with_pad_xy(if look.radius > 12.0 { 12.0 } else { 8.0 }, 0.0)
+        if look.outlined { v.style(base.with_border(1.0, ink(p.outline))) } else { v.style(base) }
+    } else {
+        ui.StyleId.none()
+    }
+    let cell_h: f32 = if solid { look.thickness * look.capsule_share } else { 18.0 }
+    v.col("bar_slot", ui.Box { style: slot_st }) { mut v =>
+        v.row("bar", ui.Box { h: pt(look.thickness), align: .Center, style: bar_st }) { mut v =>
+            // Equal thirds keep the middle block centered whatever the side contents measure.
+            bar_group(mut v, look, p, "left", .Start) { mut v =>
+                for i in 0..std.num.min(look.labels.len(), 4) {
+                    let on = i == 1
+                    let cell = if !look.capsule { ui.StyleId.none() } else { v.style(paint(if on { p.primary } else { p.surface_variant }, look.capsule_radius)) }
+                    let tint = if !on { p.on_surface_variant } else if look.capsule { p.on_primary } else { p.primary }
+                    v.row_ix(i, ui.Box { w: pt(29.0), h: pt(cell_h), align: .Center, justify: .Center, style: cell }) { mut v =>
+                        write(mut v, "n", look.labels[i], 10.5, label_face(look.labels[i], if look.mono_labels { noctalia_ui.FACE_DIGITS } else { face }), tint)
+                    }
+                }
+            }
+            bar_group(mut v, look, p, "mid", .Center) { mut v =>
+                for i in 0..look.center.len() {
+                    let text = match look.center[i] {
+                        "clock" => clock.clone()
+                        "media" => "En pausa 1:42"
+                        "active_window" => "~/noctalia"
+                        _ => continue
+                    }
+                    v.row_ix(i, ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => write(mut v, "text", text, 11.0, face, p.on_surface) }
+                }
+            }
+            bar_group(mut v, look, p, "right", .End) { mut v =>
+                write(mut v, "cpu", "CPU 12 %", 10.5, face, p.secondary)
+                write(mut v, "vol", "Vol 64 %", 10.5, face, p.tertiary)
+                if look.end_clock { write(mut v, "clock", clock, 11.0, face, p.on_surface) }
+            }
+        }
+    }
+}
+
+priv fn setting(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, name: str, value: str) {
+    v.col(key, ui.Box {}) { mut v =>
+        v.row("line", ui.Box { h: pt(29.0), align: .Center }) { mut v =>
+            write(mut v, "name", name, 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            v.space()
+            write(mut v, "value", value, 11.5, noctalia_ui.FACE_DIGITS, p.on_surface)
+        }
+        let rule = v.style(paint(p.outline, 0.0).with_opacity(0.55))
+        v.rect("rule", ui.Box { h: pt(1.0), style: rule })
+    }
+}
+
+/// A tiled window listing what the bar style really sets in Hyprland.
+priv fn mock_window(mut v: ui.View<Msg>, p: cachy_kit.Palette, look: BarLook) {
+    let radius = look.rounding.to_f32()
+    let st = v.style(paint(p.surface, radius).with_border(look.border.to_f32(), ink(p.primary)).with_pad_all(14.0))
+    v.col("window", ui.Box { h: .Fill, gap: 6.0, style: st }) { mut v =>
+        v.row("title", ui.Box { align: .Center }) { mut v =>
+            write(mut v, "text", "Hyprland", 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            v.space()
+            write(mut v, "file", "bar-styles/catalog.tsv", 10.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+        }
+        v.col("group", ui.Box {}) { mut v =>
+            setting(mut v, p, "in", "Separación interior", "${look.gaps_in} px")
+            setting(mut v, p, "out", "Separación exterior", "${look.gaps_out} px")
+            setting(mut v, p, "border", "Grosor del borde", "${look.border} px")
+            setting(mut v, p, "round", "Redondeo de esquinas", "${look.rounding} px")
+            setting(mut v, p, "blur", "Desenfoque de fondo", if look.blur { "Activado" } else { "Desactivado" })
+        }
+        v.spacer("push", .Fill, .Fill)
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            let samples = [("on", "Acento", p.primary, p.on_primary, p.primary), ("off", "Variante", p.surface_variant, p.on_surface, p.outline), ("bad", "Error", p.surface, p.error, p.error)]
+            for one in samples {
+                let chip = v.style(paint(one.2, std.num.clamp(radius - 6.0, 2.0, 8.0)).with_border(1.0, ink(one.4)).with_pad_xy(12.0, 5.0))
+                v.row(one.0, ui.Box { w: .Hug, style: chip }) { mut v => write(mut v, "label", one.1, 11.5, noctalia_ui.FACE_STRONG, one.3) }
+            }
+        }
+    }
+}
+
+priv fn term_line(mut v: ui.View<Msg>, key: str, first: str, first_rgb: u32, rest: str, rest_rgb: u32) {
+    v.row(key, ui.Box { gap: 7.0 }) { mut v =>
+        write(mut v, "a", first, 11.0, noctalia_ui.FACE_DIGITS, first_rgb)
+        write(mut v, "b", rest, 11.0, noctalia_ui.FACE_DIGITS, rest_rgb)
+    }
+}
+
+priv fn mock_terminal(mut v: ui.View<Msg>, t: Theme, info: Appearance, look: BarLook) {
+    let term = t.terminal_or_fallback()
+    let st = v.style(paint(term.background, look.rounding.to_f32()).with_border(look.border.to_f32(), ink(t.roles.outline)).with_pad_all(14.0))
+    v.col("terminal", ui.Box { h: .Fill, gap: 5.0, style: st }) { mut v =>
+        // The files behind this theme, not invented output: the window next door shows the real Git status.
+        term_line(mut v, "l1", "~ $", term.normal[2], "tree ~/.config/noctalia", term.foreground)
+        term_line(mut v, "l2", "palettes", term.normal[4], "${info.palette_name}.json", term.foreground)
+        term_line(mut v, "l3", "bar-styles", term.normal[4], "${info.bar_style}.toml", term.foreground)
+        term_line(mut v, "l4", "~ $", term.normal[2], "appearance-switch apply ${info.id}", term.normal[6])
+        v.row("prompt", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+            write(mut v, "p", "~ $", 11.0, noctalia_ui.FACE_DIGITS, term.normal[2])
+            let cursor = v.style(paint(term.cursor, 1.0))
+            v.rect("cursor", ui.Box { w: pt(7.0), h: pt(14.0), style: cursor })
+        }
+        v.spacer("push", .Fill, .Fill)
+        v.row("ansi", ui.Box { h: pt(12.0) }) { mut v =>
+            for i in 0..term.normal.len() {
+                let chip = v.style(paint(term.normal[i], 0.0))
+                v.row_ix(i, ui.Box { h: .Fill, style: chip }) { mut _v => {} }
+            }
+        }
+    }
+}
+
+priv fn preview(mut v: ui.View<Msg>, clock: str, item: Item, t: Theme) {
+    let p = t.roles
+    let look = item.bar ?? BarLook {}
+    let concave = look.kind is .Concave
+    let wall = cachy_kit.blend_rgb(p.surface_variant, p.primary, 0.24)
+    let st = v.style(ui.Style { clip_children: true, ..paint(if concave { p.surface } else { wall }, 8.0) })
+    // The concave bar shares the frame color, so rounding the desktop draws its curved corners.
+    let desk_st = v.style(ui.Style {
+        radii: if concave { .Some(ui.CornerRadii.new(look.radius, look.radius, 0.0, 0.0)) } else { .None }
+        ..paint(wall, 0.0).with_pad_all(look.gaps_out.to_f32())
+    })
+    v.col("preview", ui.Box { h: .Fill, style: st }) { mut v =>
+        if !look.bottom { desktop_bar(mut v, clock, p, look) }
+        // Hyprland leaves its inner gap on each side of the split.
+        v.row("windows", ui.Box { h: .Fill, gap: look.gaps_in.to_f32() * 2.0, style: desk_st }) { mut v =>
+            mock_window(mut v, p, look)
+            mock_terminal(mut v, t, item.info, look)
+        }
+        if look.bottom { desktop_bar(mut v, clock, p, look) }
+    }
+}
+
+// ---- Contrast ----
+
+/// One patch of the contrast strip, printed with the very pair it measures.
+priv fn audit_patch(mut v: ui.View<Msg>, key: str, title: str, fg: u32, bg: u32) {
+    let ratio = contrast(fg, bg)
+    let g = grade(ratio)
+    // A failing pair could not print its own result legibly.
+    let note = if g is .Low { ink_for(bg) } else { fg }
+    let st = v.style(paint(bg, 0.0).with_pad_xy(12.0, 0.0))
+    v.row(key, ui.Box { h: .Fill, gap: 12.0, align: .Center, style: st }) { mut v =>
+        write(mut v, "sample", "Aa", 20.0, noctalia_ui.FACE_TITLE, fg)
+        v.col("info", ui.Box { gap: 1.0 }) { mut v =>
+            write(mut v, "title", title, 11.0, noctalia_ui.FACE_BODY, note)
+            write(mut v, "ratio", "${ratio_text(ratio)} ${g.label()}", 12.5, noctalia_ui.FACE_TITLE, note)
+        }
+    }
+}
+
+priv fn audit(mut v: ui.View<Msg>, chrome: cachy_kit.Palette, p: cachy_kit.Palette) {
+    let line = wash(chrome.surface, chrome.outline, 0.7)
+    let st = v.style(ui.Style { clip_children: true, ..ui.Style.plain().with_radius(6.0).with_border(1.0, line) })
+    v.row("audit", ui.Box { h: pt(46.0), style: st }) { mut v =>
+        audit_patch(mut v, "text", "Texto sobre fondo", p.on_surface, p.surface)
+        audit_patch(mut v, "primary", "Texto sobre acento", p.on_primary, p.primary)
+        audit_patch(mut v, "muted", "Secundario sobre variante", p.on_surface_variant, p.surface_variant)
+    }
+}
+
+// ---- Accent ----
+
+priv fn nudge(ch: Channel, value: f32, by: i64) -> Msg {
+    Msg.Look(.Tune { channel: ch, value: ui.kit.slider_step_by(value, by, ui.kit.SliderSpec { max: 255.0, step: 1.0 }) })
+}
+
+/// Slider in Noctalia tokens. `ui.kit.slider` always fills with the kit's red, so only its value
+/// math is reused. Horizontal arrows step by one, Page keys by ten, and Home/End jump to the bounds;
+/// the vertical arrows stay with the theme list everywhere outside the hex field.
+priv fn channel_slider(mut v: ui.View<Msg>, p: cachy_kit.Palette, name: str, value: f32, ch: Channel, tint: u32, width: f32) {
+    let spec = ui.kit.SliderSpec { max: 255.0, step: 1.0 }
+    let ratio = ui.kit.slider_ratio(value, spec)
+    let travel = width - THUMB
+    let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(ink(p.outline)) })
+    let fill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(ink(tint)) })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.stack("slider", ui.Box { w: pt(width), h: pt(24.0) }) { mut v =>
+        let owner = v.scope_id().child("action")
+        v.button_box("action", "", .Fill, .Fill, clear_st, Msg.Look(.UseChannel(ch)))
+        v.describe_label("Canal $name del acento")
+        v.describe_range(value, 0.0, 255.0, true, true)
+        v.on_drag { ev =>
+            if ev.kind is .Cancel { return .None }
+            let next = ui.kit.slider_from_ratio((ev.x - ev.rect.x - THUMB * 0.5) / (ev.rect.w - THUMB), spec)
+            if next == value { .None } else { .Some(Msg.Look(.Tune { channel: ch, value: next })) }
+        }
+        v.on_key(.Left, ui.Mods {}, nudge(ch, value, -1))
+        v.on_key(.Right, ui.Mods {}, nudge(ch, value, 1))
+        v.on_key(.PageDown, ui.Mods {}, nudge(ch, value, -BIG_STEP))
+        v.on_key(.PageUp, ui.Mods {}, nudge(ch, value, BIG_STEP))
+        v.on_key(.Home, ui.Mods {}, nudge(ch, value, -255))
+        v.on_key(.End, ui.Mods {}, nudge(ch, value, 255))
+        v.row("track", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.row("line", ui.Box { h: pt(4.0), style: track_st }) { mut v =>
+                v.col("fill", ui.Box { w: pt(travel * ratio + THUMB * 0.5), h: .Fill, style: fill_st }) { mut _v => {} }
+            }
+        }
+        v.row("knob", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: travel * ratio, right: travel - travel * ratio } }) { mut v =>
+            v.decorative()
+            let thumb_st = v.style(ui.Style { corners: .Circle, bg: .Some(ink(p.on_surface)), border_w: 2.0, border: .Some(ink(p.surface)), focus_for: owner })
+            v.rect("thumb", ui.Box { w: pt(THUMB), h: pt(THUMB), style: thumb_st })
+        }
+    }
+}
+
+priv fn channel_row(mut v: ui.View<Msg>, s: State, name: str, ch: Channel, tint: u32, width: f32) {
+    let p = s.palette
+    let on = ch == s.look.channel
+    let value = channel_of(s.look.accent, ch)
+    let value_st = v.style(ui.Style { font: ui.Font.aligned(11.5, noctalia_ui.FACE_DIGITS, .Right), color: .Some(ink(p.on_surface)) })
+    v.row(ch.key(), ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.row("label", ui.Box { w: pt(CHANNEL_LABEL_W) }) { mut v =>
+            write(mut v, "text", name, 12.0, if on { noctalia_ui.FACE_TITLE } else { noctalia_ui.FACE_BODY }, if on { p.on_surface } else { p.on_surface_variant })
+        }
+        channel_slider(mut v, p, name, value.to_f32(), ch, tint, width)
+        v.text_box("value", "$value", pt(CHANNEL_VALUE_W), .Hug, value_st)
+    }
+}
+
+priv fn hex_field(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, noctalia_ui.FACE_DIGITS)
+        color: .Some(ink(p.on_surface))
+        caret_ink: .Some(ink(p.primary))
+        bg: .Some(ink(p.surface))
+        border: .Some(if s.look.has_hex_error() { ink(p.error) } else { ink(p.outline) })
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        focus_for: v.scope_id().child("hex")
+    })
+    v.field("hex", "#rrggbb", s.look.hex_text, ui.FieldSpec { w: pt(86.0), h: pt(26.0), style: st }) { move text => Msg.Look(.Hex(text)) }
+    v.describe_label("Acento en hexadecimal")
+    // The window binds the arrows to the theme list; typing must not switch it.
+    v.on_key(.Up, ui.Mods {}, .Ignore)
+    v.on_key(.Down, ui.Mods {}, .Ignore)
+    v.on_key(.Escape, ui.Mods {}, .Look(.LeaveHex))
+    v.on_key(.Enter, ui.Mods {}, .Look(.ConfirmHex))
+    // Linux delivers the physical Ctrl as `cmd`; `noctalia_ui.bind_ctrl` only takes characters.
+    v.on_key(.Enter, ui.Mods { cmd: true }, .Look(.ConfirmHex))
+    v.on_key(.Enter, ui.Mods { ctrl: true }, .Look(.ConfirmHex))
+}
+
+priv fn accent_panel(mut v: ui.View<Msg>, s: State, t: Theme, w: f32) {
+    let p = s.palette
+    let track_w = w - CHANNEL_LABEL_W - CHANNEL_VALUE_W - 20.0
+    // The channels keep their own hue in every theme: the terminal's red, green and blue.
+    let term = t.terminal_or_fallback()
+    v.col("accent", ui.Box { w: pt(w), gap: 5.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center, h: pt(28.0) }) { mut v =>
+            write(mut v, "title", "Acento", 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            let now_st = v.style(paint(s.look.accent, 6.0).with_border(1.0, ink(p.outline)))
+            v.rect("now", ui.Box { w: pt(26.0), h: pt(26.0), style: now_st })
+            hex_field(mut v, s)
+            button(mut v, p, "copy", "Copiar", .Fixed(82.0), 26.0, .Plain, s.look.is_hex_valid(), .Do(.CopyAccent), noctalia_ui.ICON_COPY)
+            if s.look.has_hex_error() { write(mut v, "error", "Usa #rrggbb", 11.5, noctalia_ui.FACE_BODY, p.error) }
+            v.space()
+            button(mut v, p, "reset", "Restaurar", .Fixed(100.0), 26.0, .Plain, s.look.is_tuned() || !s.look.is_hex_valid(), .Look(.Reset), noctalia_ui.ICON_DISCARD)
+        }
+        channel_row(mut v, s, "R", .Red, term.normal[1], track_w)
+        channel_row(mut v, s, "G", .Green, term.normal[2], track_w)
+        channel_row(mut v, s, "B", .Blue, term.normal[4], track_w)
+    }
+}
+
+/// Only the step the edit leads to is filled: adopting a new accent, otherwise applying the theme.
+priv fn action_panel(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let adopts = s.look.can_adopt()
+    let applies = s.look.can_apply() && !s.run.active
+    let label = if s.look.busy { "Aplicando…" } else if s.look.is_selected_active() { "Ya activa" } else { "Aplicar tema" }
+    v.col("actions", ui.Box { w: pt(ACTIONS_W), gap: 7.0 }) { mut v =>
+        button(mut v, p, "adopt", "Adoptar en dotfiles", .Fill, 34.0, if adopts { .Primary } else { .Plain }, adopts && !s.run.active, .Do(.AdoptAccent), noctalia_ui.ICON_ARROW_LEFT)
+        button(mut v, p, "apply", label, .Fill, 34.0, if applies && !adopts { .Primary } else { .Plain }, applies, .Do(.Apply), noctalia_ui.ICON_CHECK)
+        let st = v.style(ui.Style { radius: 4.0, focus_for: v.scope_id().child("keep_bar") })
+        v.row("keep_bar", ui.Box { h: pt(24.0), gap: 9.0, align: .Center, style: st }) { mut v =>
+            v.on_click(Msg.Look(.KeepBar))
+            own_press(mut v, .Look(.KeepBar))
+            v.describe_label("Conservar la barra al aplicar")
+            v.describe_switch(s.look.keep_bar)
+            tick_box(mut v, p, "tick", if s.look.keep_bar { .On } else { .Off })
+            write(mut v, "label", "Conservar la barra al aplicar", 12.0, noctalia_ui.FACE_BODY, p.on_surface)
+        }
+    }
+}
+
+fn look_tab(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let main_w = v.width() - 2.0 * SIDE - THEMES_W - 41.0
+    v.row("look", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+        // Room for the focus ring, which the scroll container would clip.
+        let list_st = v.style(ui.Style.plain().with_pad_all(3.0))
+        v.scroll("themes", ui.Box { w: pt(THEMES_W), h: .Fill, gap: 3.0, style: list_st }) { mut v =>
+            for i in 0..s.look.items.len() { theme_row(mut v, p, i, s.look.items[i], i == s.look.selected, s.look.items[i].info.id == s.look.active) }
+        }
+        divider(mut v, p, "split")
+        v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            let .Some(item) = s.look.current() else {
+                write(mut v, "empty", "No se pudo leer ninguna apariencia de ~/.config/noctalia/appearances/catalog.tsv.", 13.0, noctalia_ui.FACE_BODY, p.error)
+                return
+            }
+            let .Some(t) = s.look.live_theme() else {
+                write(mut v, "broken", "${item.info.palette_name}.json falta o no es válida para el modo ${item.info.mode}.", 13.0, noctalia_ui.FACE_BODY, p.error)
+                return
+            }
+            v.row("head", ui.Box { h: pt(24.0), gap: 10.0, align: .Center }) { mut v =>
+                write(mut v, "title", item.info.label, 17.0, noctalia_ui.FACE_TITLE, p.on_surface)
+                write(mut v, "sub", if item.bar.is_some() { "Vista previa con la barra ${item.info.bar_style}" } else { "La barra ${item.info.bar_style} no se puede leer" }, 12.0, noctalia_ui.FACE_BODY, if item.bar.is_some() { p.on_surface_variant } else { p.error })
+                v.space()
+                let r = t.roles
+                proof_strip(mut v, "roles", [r.primary, r.secondary, r.tertiary, r.error, r.surface, r.surface_variant, r.hover, r.outline, r.on_surface_variant, r.on_surface], 18.0, 14.0, wash(p.surface, p.outline, 0.7))
+            }
+            preview(mut v, s.look.clock, item, t)
+            audit(mut v, p, t.roles)
+            v.row("controls", ui.Box { gap: 28.0 }) { mut v =>
+                accent_panel(mut v, s, t, std.num.max(main_w - ACTIONS_W - 28.0, 300.0))
+                action_panel(mut v, s)
+            }
+            write(mut v, "status", look_hint(s.look), 12.0, noctalia_ui.FACE_BODY, if s.look.failed { p.error } else { p.on_surface_variant })
+            v.describe_live_polite()
+        }
+    }
+}
+
+/// Keys of the appearance tab. A focused hex field takes every plain character before these.
+fn look_keys(mut v: ui.View<Msg>, s: Look) {
+    if s.items.is_empty() { return }
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let last = s.items.len() - 1
+    line_keys(mut v, .Look(.Next), .Look(.Prev))
+    plain_key(mut v, 'g', .Look(.Jump(0)))
+    // Characters arrive with Shift applied and still flagged; Caps Lock leaves the flag out.
+    v.key(.Char { ch: 'G' }, shift, .Look(.Jump(last)))
+    plain_key(mut v, 'G', .Look(.Jump(last)))
+    if s.live_theme().is_none() { return }
+    let value = channel_of(s.accent, s.channel).to_f32()
+    v.key(.Tab, plain, .Look(.NextChannel))
+    v.key(.Tab, shift, .Look(.PrevChannel))
+    plain_key(mut v, 'h', nudge(s.channel, value, -1))
+    v.key(.Left, plain, nudge(s.channel, value, -1))
+    plain_key(mut v, 'l', nudge(s.channel, value, 1))
+    v.key(.Right, plain, nudge(s.channel, value, 1))
+    v.key(.Char { ch: 'H' }, shift, nudge(s.channel, value, -BIG_STEP))
+    v.key(.Left, shift, nudge(s.channel, value, -BIG_STEP))
+    v.key(.Char { ch: 'L' }, shift, nudge(s.channel, value, BIG_STEP))
+    v.key(.Right, shift, nudge(s.channel, value, BIG_STEP))
+    plain_key(mut v, 'x', .Look(.FocusHex))
+    noctalia_ui.bind_slash(mut v, Msg.Look(.FocusHex))
+    plain_key(mut v, 'y', .Do(.CopyAccent))
+    plain_key(mut v, '0', .Look(.Reset))
+    plain_key(mut v, 'c', .Look(.KeepBar))
+    plain_key(mut v, 'e', .Do(.AdoptAccent))
+    v.key(.Enter, plain, .Do(.Apply))
+}

@@ -1,0 +1,363 @@
+/// Drives the engine with shell stand-ins: no microphone, speaker, whisper, `t3` or `claude` runs.
+namespace agent_hub
+
+priv fn script(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n$body\n"))?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+/// The stand-in recorder saves a sample fixture when interrupted, independent of `on.wav`.
+priv fn stand_ins(dir: str, claude: str) -> Tools needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sample = chime(true) catch { audio.Error { .. } => [] }
+    std.sys.Fs.write("$dir/voice-sample.wav", sample)?
+    script("$dir/record", "for last; do :; done\ntrap 'cp \"$dir/voice-sample.wav\" \"$$last\"; exit 1' INT\ntouch ready\nwhile :; do sleep 0.02; done")?
+    script("$dir/play", "echo \"$$1\" >> '$dir/played'")?
+    script("$dir/whisper", "echo ' ¿Cómo van los threads?'")?
+    script("$dir/t3", "echo '{\"connect\":true,\"url\":\"https://secret.test/mcp\"}'")?
+    script("$dir/claude", claude)?
+    script("$dir/copy", "printf '%s:' \"$$@\" > ../copied.tmp; cat >> ../copied.tmp; mv ../copied.tmp ../copied")?
+    script("$dir/open", "echo \"$$PWD $$*\" > opened.tmp; mv opened.tmp opened")?
+    Tools {
+        clipboard: "$dir/copy", opener: "$dir/open", home: dir.clone(), reviewed: "$dir/state/reviewed.json"
+        recorder: "$dir/record", player: "$dir/play", whisper: "$dir/whisper"
+        whisper_model: "none", t3: "$dir/t3", claude: "$dir/claude"
+    }
+}
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Polls until the session leaves `phase` or five seconds pass.
+priv fn settle(mut q: Engine, mut s: Session, phase: Phase) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for _ in 0..500 {
+        if s.phase != phase { return }
+        q.poll(mut s)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Polls until `path` exists or five seconds pass.
+priv fn appears(mut q: Engine, mut s: Session, path: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for _ in 0..500 {
+        if present(path) { return true }
+        q.poll(mut s)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Polls until copying reports a result or five seconds pass.
+priv fn settle_copy(mut q: Engine, mut s: Session) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for _ in 0..500 {
+        if !s.notice.is_empty() || s.uncopied.is_some() { return }
+        q.poll(mut s)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Polls until both chimes have been written to `path` or two seconds pass.
+priv fn settle_chimes(mut q: Engine, mut s: Session, path: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for _ in 0..200 {
+        let log = std.sys.Fs.read_text(path) ?? ""
+        if log.contains("on.wav") && log.contains("off.wav") { return }
+        q.poll(mut s)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn run_wishes(mut q: Engine, mut s: Session) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let wishes = std.mem.take(mut s.wishes)
+    for wish in wishes { q.run(mut s, wish) }
+}
+
+test "a spoken order reaches claude with a private config that is then deleted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jarvis")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        // Reports the config's mode and server, and the question it got on stdin.
+        let claude = "while [ \"$$1\" != --mcp-config ]; do shift; done\necho \"$$(stat -c %a \"$$2\") $$(grep -c secret.test \"$$2\") $$(cat)\""
+        let q = Engine.open(stand_ins(base, claude)?, base)?
+        let s = Session {}
+        let dir = q.dir.clone()
+        let _ = on(mut s, .Talk, ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        let recording = appears(mut q, mut s, "$dir/ready")
+        let _ = on(mut s, .Talk, ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        settle(mut q, mut s, .Listening)
+        settle(mut q, mut s, .Transcribing)
+        let voice_left = present("$dir/voz.wav")
+        run_wishes(mut q, mut s)
+        settle(mut q, mut s, .Thinking)
+        let config_left = present("$dir/mcp.json")
+        q.close()
+        assert recording
+        assert s.error == ""
+        assert s.phase == .Answered
+        assert s.history[0].answer == "600 1 ¿Cómo van los threads?"
+        assert !voice_left
+        assert !config_left
+        assert !present(dir)
+    }
+}
+
+test "a failing claude shows its reason without the address and leaves no config behind" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jarvis")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        let q = Engine.open(stand_ins(base, "echo discarded; echo 'API Error: 401 OAuth token has expired (https://secret.test/mcp)' >&2; exit 3")?, base)?
+        let s = Session {}
+        s.ask("Estado")
+        run_wishes(mut q, mut s)
+        settle(mut q, mut s, .Thinking)
+        let config_left = present("${q.dir}/mcp.json")
+        q.close()
+        assert s.phase == .Failed
+        assert !s.error.contains("secret")
+        assert !s.error.contains("discarded")
+        assert s.error.contains("API Error: 401 OAuth token has expired")
+        assert !config_left
+    }
+}
+
+test "cancelling a question stops claude and deletes the config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jarvis")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        let q = Engine.open(stand_ins(base, "sleep 30")?, base)?
+        let s = Session {}
+        s.ask("Estado")
+        run_wishes(mut q, mut s)
+        let config = "${q.dir}/mcp.json"
+        let made = appears(mut q, mut s, config)
+        let _ = on(mut s, .Talk, ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        let left = present(config)
+        q.close()
+        assert made
+        assert !left
+        assert s.phase == .Ready
+    }
+}
+
+test "claude failures printed on stdout are shown too" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jarvis")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        let q = Engine.open(stand_ins(base, "echo 'There is an issue with the selected model'; exit 1")?, base)?
+        let s = Session {}
+        s.ask("Estado")
+        run_wishes(mut q, mut s)
+        settle(mut q, mut s, .Thinking)
+        q.close()
+        assert s.phase == .Failed
+        assert s.error == "Claude falló: There is an issue with the selected model"
+    }
+}
+
+/// Records with `recorder` as the stand-in, stopping it once it is ready when `stop` is set.
+priv fn record_with(recorder: str, stop: bool) -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("jarvis")?
+    defer tmp.close_quiet()
+    let base = tmp.path().clone()
+    let tools = stand_ins(base, "exit 0")?
+    script("$base/mic", recorder)?
+    tools.recorder = "$base/mic"
+    let q = Engine.open(tools, base)?
+    let s = Session {}
+    let _ = on(mut s, .Talk, ui.Cmds.new<Msg>())
+    run_wishes(mut q, mut s)
+    if stop {
+        let _ = appears(mut q, mut s, "${q.dir}/ready")
+        let _ = on(mut s, .Talk, ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+    }
+    settle(mut q, mut s, .Listening)
+    settle(mut q, mut s, .Transcribing)
+    q.close()
+    s
+}
+
+test "a broken recorder is told apart from silence" {
+    provide { std.sys.Host } {
+        let dead = record_with("echo 'error: pw_context_connect() failed: Host is down' >&2; exit 1", false)?
+        assert dead.phase == .Failed
+        assert dead.error == "pw-record no pudo grabar: error: pw_context_connect() failed: Host is down"
+        let mute = record_with("exit 7", false)?
+        assert mute.error == "pw-record no pudo grabar (código 7)."
+        let silent = record_with("trap 'exit 1' INT; touch ready; while :; do sleep 0.02; done", true)?
+        assert silent.phase == .Failed
+        assert silent.error.starts_with("No te he oído")
+        let lost = record_with("trap 'echo no target node >&2; exit 1' INT; touch ready; while :; do sleep 0.02; done", true)?
+        assert lost.error == "pw-record no pudo grabar: no target node"
+    }
+}
+
+test "whisper gets the chosen language" {
+    provide { std.sys.Host } {
+        for auto in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("jarvis")?
+            defer tmp.close_quiet()
+            let base = tmp.path().clone()
+            let tools = stand_ins(base, "exit 0")?
+            script("$base/args", "while [ \"$$1\" != -l ]; do shift; done; echo \"idioma $$2\"")?
+            tools.whisper = "$base/args"
+            let q = Engine.open(tools, base)?
+            let s = Session {}
+            let _ = on(mut s, .AutoLanguage(auto), ui.Cmds.new<Msg>())
+            let _ = on(mut s, .Talk, ui.Cmds.new<Msg>())
+            run_wishes(mut q, mut s)
+            let _ = appears(mut q, mut s, "${q.dir}/ready")
+            let _ = on(mut s, .Talk, ui.Cmds.new<Msg>())
+            run_wishes(mut q, mut s)
+            settle(mut q, mut s, .Listening)
+            settle(mut q, mut s, .Transcribing)
+            q.close()
+            assert s.heard == (if auto { "idioma auto" } else { "idioma es" })
+        }
+    }
+}
+
+test "copying and opening a repository leave the conversation alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jarvis")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        let q = Engine.open(stand_ins(base, "exit 0")?, base)?
+        let s = Session.demo()
+        let answer = s.history[1].answer.clone()
+        let _ = on(mut s, .CopyAnswer, ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        settle_copy(mut q, mut s)
+        let copied = s.notice.clone()
+        s.trees = Trees { loaded: true, repos: [sample_repo("demo", 1)] }
+        s.trees.repos[0].path = base.clone()
+        let _ = on(mut s, .OpenEditor, ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        let opened = appears(mut q, mut s, "$base/opened")
+        let closing = std.mem.take(mut s.closing)
+        q.tools.opener = "$base/missing"
+        let _ = on(mut s, .OpenTerminal, ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        let refused = s.notice.clone()
+        q.tools.clipboard = "$base/missing"
+        q.tools.opener = ""
+        let _ = on(mut s, .CopyAnswer, ui.Cmds.new<Msg>())
+        let _ = on(mut s, .OpenTerminal, ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        q.close()
+        // The window gives the keyboard up only once there is a terminal to take it.
+        assert closing
+        assert !s.closing
+        assert refused == "No se pudo ejecutar project-session"
+        assert copied == "Respuesta copiada"
+        assert std.sys.Fs.read_text("$base/copied")? == "--sensitive:$answer"
+        assert opened
+        assert std.sys.Fs.read_text("$base/opened")? == "$base nvim $base\n"
+        assert s.phase == .Answered
+        assert s.uncopied == .Some(answer)
+        assert s.notice == "No se encontró project-session"
+    }
+}
+
+test "a repository linked in the worktrees tab reaches claude inside the prompt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hub-link")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        seed_repo("$base/dev/demo", "feat/enlace")?
+        let q = Engine.open(stand_ins(base, "cat")?, base)?
+        let s = Session {}
+        let _ = on(mut s, .ShowTab(.Trees), ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        let _ = on(mut s, .LinkRepo, ui.Cmds.new<Msg>())
+        s.ask("¿Qué falta aquí?")
+        run_wishes(mut q, mut s)
+        settle(mut q, mut s, .Thinking)
+        let _ = on(mut s, .Unlink, ui.Cmds.new<Msg>())
+        s.ask("¿Y ahora?")
+        run_wishes(mut q, mut s)
+        settle(mut q, mut s, .Thinking)
+        q.close()
+        assert s.error == ""
+        assert s.history.len() == 2
+        let prompt = s.history[0].answer
+        for piece in ["- Proyecto: demo", "- Rama: feat/enlace", "- Ruta: $base/dev/demo", "?? nuevo.txt"] { assert prompt.contains(piece) }
+        assert prompt.ends_with("¿Qué falta aquí?")
+        // The second prompt repeats the first answer, which quotes the block once.
+        assert s.history[1].answer.split("Repositorio vinculado").len() == 2
+        assert s.history[1].answer.ends_with("Mensaje actual del usuario:\n¿Y ahora?")
+    }
+}
+
+test "a reviewed mark is saved, survives a new reading and expires with the next change" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hub-review")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        seed_repo("$base/dev/demo", "main")?
+        let q = Engine.open(stand_ins(base, "exit 0")?, base)?
+        let s = Session {}
+        let _ = on(mut s, .ShowTab(.Trees), ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        let _ = on(mut s, .MarkReviewed, ui.Cmds.new<Msg>())
+        run_wishes(mut q, mut s)
+        let saved = present(q.tools.reviewed)
+        s.trees.repos[0].reviewed = false
+        q.run(mut s, .Scan)
+        let kept = s.trees.repos[0].reviewed
+        let written = try std.sys.write_text("$base/dev/demo/otro.txt", "más\n")
+        q.run(mut s, .Scan)
+        let expired = !s.trees.repos[0].reviewed
+        q.tools.reviewed = ""
+        q.run(mut s, .SaveReviewed)
+        q.close()
+        assert saved
+        assert kept
+        assert written.is_ok()
+        assert expired
+        assert s.notice == "No se pudo guardar reviewed.json"
+    }
+}
+
+test "chimes are off by default and run only when enabled" {
+    provide { std.sys.Host } {
+        for enabled in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("jarvis-chimes")?
+            defer tmp.close_quiet()
+            let base = tmp.path().clone()
+            let tools = stand_ins(base, "exit 0")?
+            tools.chimes = enabled
+            let q = Engine.open(tools, base)?
+            let s = Session {}
+            let dir = q.dir.clone()
+            let has_on = present("$dir/on.wav")
+            let has_off = present("$dir/off.wav")
+            let _ = on(mut s, .Talk, ui.Cmds.new<Msg>())
+            run_wishes(mut q, mut s)
+            let _ = appears(mut q, mut s, "$dir/ready")
+            let _ = on(mut s, .Talk, ui.Cmds.new<Msg>())
+            run_wishes(mut q, mut s)
+            settle(mut q, mut s, .Listening)
+            settle(mut q, mut s, .Transcribing)
+            if enabled { settle_chimes(mut q, mut s, "$base/played") }
+            q.close()
+            assert has_on == enabled
+            assert has_off == enabled
+            if enabled {
+                let log = std.sys.Fs.read_text("$base/played")?
+                assert log.contains("on.wav")
+                assert log.contains("off.wav")
+            } else {
+                assert !present("$base/played")
+            }
+        }
+    }
+}

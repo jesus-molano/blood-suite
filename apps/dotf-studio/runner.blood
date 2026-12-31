@@ -1,0 +1,301 @@
+/// Runs a confirmed plan beside the frame loop, one step at a time. It does nothing until a dialog
+/// sets `s.run.active`; the only other writer is `adopt_accent` in `look_host.blood`.
+namespace dotf_studio
+
+struct Job {
+    child: std.sys.IoChild
+    log: str
+}
+
+/// Holds what runs beside the window apart from `State`, because each piece must be closed exactly once.
+struct Runner {
+    jobs: Vec<Job>
+    /// The repository read that a `SameRepo` step compares.
+    reads: Vec<std.sys.Thread<Repo>>
+    count: u64 = 0
+}
+
+const NOTE_LIMIT: u64 = 150
+/// How much of a log the window keeps; the file on disk keeps it all.
+const LOG_KEEP: u64 = 1_048_576
+
+fn Runner.new() -> Runner { Runner { jobs: Vec.new_linear<Job>(), reads: Vec.new_linear<std.sys.Thread<Repo>>() } }
+
+priv fn state_dir(s: State) -> str { std.path.join(s.places.state, "dotf-studio") }
+
+fn stamp() -> str needs { std.sys.Clock } {
+    let now = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => return "sin-fecha" }
+    std.time.format_civil(now, "%Y%m%d-%H%M%S")
+}
+
+/// The lines a command printed, as a terminal would leave them: no escape sequences, and only the
+/// last state of a line redrawn with `\r`.
+pub fn log_lines(raw: Vec<u8>) -> Vec<str> {
+    let plain = std.bytes.Bytes.new()
+    let pending: ansi.Pending = .None
+    ansi.strip_into(raw, mut pending, .All, mut plain)
+    let text = plain.into_str_lossy()
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let last = ""
+        for part in line.split("\r") {
+            if !part.is_empty() { last = part.clone() }
+        }
+        out.push(untab(last))
+    }
+    while !out.is_empty() && out[out.len() - 1].trim().is_empty() { let _ = out.pop() catch { NotFound => break } }
+    out
+}
+
+/// The last line with text, as a one-line summary of the step.
+pub fn last_line(lines: Vec<str>) -> str {
+    let found = ""
+    for line in lines {
+        let clean = line.trim()
+        if !clean.is_empty() { found = clean }
+    }
+    clip(found, NOTE_LIMIT)
+}
+
+pub fn clip(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    "${text[0..text.floor_char_boundary(limit)]}…"
+}
+
+pub fn unchanged(files: Vec<Reviewed>) -> bool needs { std.sys.Fs } {
+    for f in files {
+        let .Some(now) = read_bounded(f.path) else { return false }
+        if now != f.bytes { return false }
+    }
+    true
+}
+
+/// Copies each file to `dir`, keeping its path below `root` so it can be put back by hand.
+pub fn backup(paths: Vec<str>, root: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for p in paths {
+        let to = std.path.join(dir, std.path.relative(root, p))
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? dir)?
+        let _ = std.sys.Fs.copy_file(p, to)?
+    }
+}
+
+/// Moves an adopted palette to `adopted/`, beside where it was pending. Returns why it did not, or "".
+pub fn archive(file: Reviewed, saved: str, when: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(copy) = read_bounded(saved) else { return "La copia del repositorio no se puede leer; la paleta sigue pendiente." }
+    if copy != file.bytes { return "La copia del repositorio no coincide; la paleta sigue pendiente." }
+    // It may have been exported again meanwhile: that version was not reviewed.
+    if !unchanged([Reviewed { path: file.path.clone(), bytes: file.bytes.clone() }]) { return "La paleta cambió tras revisarla; la nueva versión sigue pendiente." }
+    let dir = std.path.join(std.path.parent(file.path) ?? "", "adopted")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.rename(file.path, std.path.join(dir, "$when-${base_name(file.path)}"))?
+    ""
+}
+
+priv fn settle(mut s: State, ix: u64, ok: bool, note: str) {
+    let soft = s.run.steps[ix].soft
+    s.run.steps[ix].state = if ok { .Ok } else if soft { .Warn } else { .Error }
+    s.run.steps[ix].note = note.clone()
+}
+
+/// Starts `argv` and returns the path of its log.
+priv fn spawn(mut q: Runner, state: str, root: str, argv: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.join(state, "logs")
+    std.sys.Fs.make_dir_all(dir)?
+    q.count += 1
+    let log = std.path.join(dir, "${stamp()}-${q.count}.log")
+    // A log file rather than a pipe: closing the window must not break `chezmoi apply` halfway.
+    let out = std.sys.Stream.File { path: log.clone() }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: out.clone(), stderr: out, detached: true, ..std.sys.SpawnOptions.piped() }
+    let full: Vec<str> = ["env", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true"]
+    for a in argv { full.push(a.clone()) }
+    let cmd = std.sys.argv_command(full)
+    cmd.cwd = root.clone()
+    let child = std.sys.spawn_io(cmd, options)?
+    q.jobs.push_linear(Job { child: move child, log: log.clone() })
+    log
+}
+
+/// `argv` with the user's own scripts found even when the compositor's `PATH` lacks `~/.local/bin`.
+priv fn located(argv: Vec<str>, home: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out = argv.clone()
+    if !out.is_empty() && cachy_kit.resolve_helper(argv[0], home) is .Some(path) { out[0] = path }
+    out
+}
+
+priv fn begin(mut s: State, mut q: Runner, ix: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let task = s.run.steps[ix].task.clone()
+    let root = s.repo.root.clone()
+    try {
+        match task {
+            .Exec { argv } => {
+                s.run.steps[ix].log_path = spawn(mut q, state_dir(s), root, located(argv, s.places.home))?
+                s.run.steps[ix].state = .Running
+            }
+            .Unchanged { files } => {
+                let same = unchanged(files)
+                settle(mut s, ix, same, if same { "" } else { "Un archivo cambió tras revisarlo. Refresca y vuelve a mirar el diff." })
+            }
+            .SameRepo { .. } => {
+                let started = std.sys.Thread.spawn(root.clone(), { move at => read_repo(at) })
+                match move started {
+                    .Ok(thread) => {
+                        q.reads.push_linear(move thread)
+                        s.run.steps[ix].state = .Running
+                    }
+                    .Err(_) => compare(mut s, ix, read_repo(root))
+                }
+            }
+            .Backup { paths } => {
+                let dir = std.path.join(std.path.join(state_dir(s), "backups"), stamp())
+                backup(paths, root, dir)?
+                settle(mut s, ix, true, dir)
+            }
+            .Save { file } => {
+                std.sys.Fs.write_atomic(file.path, file.bytes)?
+                settle(mut s, ix, true, "")
+            }
+            .Archive { file, saved } => {
+                let problem = archive(file, saved, stamp())?
+                settle(mut s, ix, problem.is_empty(), problem)
+            }
+        }
+    } catch {
+        std.sys.IoError { path, .. } => settle(mut s, ix, false, "No se pudo completar: $path")
+    }
+}
+
+priv fn compare(mut s: State, ix: u64, now: Repo) {
+    if s.run.steps[ix].task is .SameRepo { head, files } {
+        let same = now.error.is_empty() && now.head == head && now.files == files
+        settle(mut s, ix, same, if same { "" } else { "El repositorio cambió tras revisarlo. Refresca y repite." })
+    }
+}
+
+priv fn collect(mut s: State, mut q: Runner, ix: u64) needs { std.sys.Process, std.sys.Fs } {
+    if !q.reads.is_empty() {
+        if !q.reads[0].is_finished() { return }
+        let read = q.reads.remove(0) catch { NotFound => return }
+        compare(mut s, ix, std.sys.Thread.join(move read))
+        return
+    }
+    let exit = q.jobs[0].child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    let .Some(code) = exit else { return }
+    let job = q.jobs.remove(0) catch { NotFound => return }
+    let Job { child, log } = move job
+    child.close_exit() catch { std.sys.IoError { .. } => code }
+    let lines = read_log(log, LOG_KEEP)
+    let note = last_line(lines)
+    s.run.steps[ix].log = lines
+    let ok = code is .Code(0)
+    settle(mut s, ix, ok, if ok || !note.is_empty() { note } else { "Terminó con error. Registro: $log" })
+}
+
+/// The last `keep` bytes of a log, starting at a whole line and saying so when something is left out.
+pub fn read_log(path: str, keep: u64) -> Vec<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return ["No se pudo leer el registro."] }
+    let bytes = std.bytes.Bytes.new()
+    let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => 0 }
+    let from = size.saturating_sub(keep)
+    while bytes.len() < size - from {
+        let got = std.sys.Fs.read_at(fd, from + bytes.len(), size - from - bytes.len(), mut bytes) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { break }
+    }
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => return ["No se pudo leer el registro."] }
+    let out = log_lines(std.bytes.Bytes.into_vec(move bytes))
+    if from == 0 || out.is_empty() { return out }
+    out[0] = "[Faltan los primeros ${from / 1024} KiB: están en el archivo del registro]"
+    out
+}
+
+/// Moves the confirmed plan forward. Returns whether the window has something new to show.
+fn drive(mut s: State, mut q: Runner) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs,std.sys.Clock, std.sys.Threads } {
+    if !s.run.active { return false }
+    for i in 0..s.run.steps.len() {
+        match s.run.steps[i].state {
+            .Ok | .Warn => {}
+            .Running => {
+                collect(mut s, mut q, i)
+                return s.run.steps[i].state != .Running
+            }
+            .Waiting => {
+                begin(mut s, mut q, i)
+                return true
+            }
+            .Error => break
+        }
+    }
+    s.run.active = false
+    s.writes += 1
+    s.wants_refresh = true
+    // A finished commit takes its message with it; the next one starts from a new suggestion.
+    if s.committed() { s.message = .None }
+    true
+}
+
+/// Lets a running command finish on its own; the remaining steps are not started.
+fn Runner.close(move q: Runner) needs { std.sys.Process } {
+    let Runner { jobs, reads, .. } = move q
+    reads.drain_with { move read =>
+        let _ = std.sys.Thread.join(move read)
+    }
+    jobs.drain_with { move job =>
+        let Job { child, .. } = move job
+        match move child.detach() {
+            .Ok(_) => {}
+            // Only Windows refuses to detach, and it hands the child back.
+            .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
+        }
+    }
+}
+
+/// Reads snapshots on their own thread, so Git and chezmoi never hold up a frame.
+struct Loader {
+    reads: Vec<std.sys.Thread<Snapshot>>
+    /// `State.writes` when the read began: after a later write, what it read may no longer be true.
+    begun: u64 = 0
+}
+
+fn Loader.new() -> Loader { Loader { reads: Vec.new_linear<std.sys.Thread<Snapshot>>() } }
+
+/// Starts, waits for and shows snapshots. Returns whether the window has something new to show.
+fn Loader.poll(mut l: Loader, mut s: State) -> bool needs { std.sys.Threads, std.sys.Fs, std.sys.Process } {
+    if !l.reads.is_empty() {
+        // A dialog shows reviewed content, so the lists behind it stay still until it closes.
+        if s.modal != .None || !l.reads[0].is_finished() { return false }
+        let read = l.reads.remove(0) catch { NotFound => return false }
+        let next = std.sys.Thread.join(move read)
+        s.loading = false
+        if !s.run.active && l.begun == s.writes { s.apply(move next) }
+        return true
+    }
+    if !s.wants_refresh || s.run.active || s.modal != .None { return false }
+    s.wants_refresh = false
+    l.begun = s.writes
+    let started = std.sys.Thread.spawn(s.places.clone(), { move at => read_snapshot(at) })
+    match move started {
+        .Ok(thread) => {
+            l.reads.push_linear(move thread)
+            s.loading = true
+        }
+        .Err(_) => s.apply(read_snapshot(s.places))
+    }
+    true
+}
+
+/// A thread cannot be abandoned, so this waits for the commands it is reading; each has a time limit.
+fn Loader.close(move l: Loader) {
+    let Loader { reads, .. } = move l
+    reads.drain_with { move read =>
+        let _ = std.sys.Thread.join(move read)
+    }
+}
+
+/// Opens a log with the desktop's viewer for text files.
+fn open_file(path: str) needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(std.sys.argv_command(["xdg-open", path.clone()]), options) catch { std.sys.IoError { .. } => return }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
+    }
+}

@@ -1,0 +1,337 @@
+/// The state of the conversation and its transitions, and the messages of the whole window.
+/// Nothing here starts a process or reads a file: the event loop runs `wishes`.
+namespace agent_hub
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Ready, Listening, Transcribing, Thinking, Answered, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Voice, Trees }
+
+/// A scroll step in the transcript or the diff, whichever is on screen.
+@derive(Copy, Eq)
+pub enum Move {
+    Up
+    Down
+    HalfUp
+    HalfDown
+    Top
+    Bottom
+    /// Puts this line of the diff at the top.
+    Line(u64)
+    /// Brings the selected repository into view in the list.
+    Reveal
+}
+
+@derive(Eq)
+pub enum Msg {
+    Talk
+    /// The space bar. The event loop decides whether it was a real press (`press_space`).
+    Space
+    Submit
+    Draft(str)
+    Quick(u64)
+    PickModel(u64)
+    /// Whether whisper guesses the language instead of assuming Spanish.
+    AutoLanguage(bool)
+    CopyAnswer
+    Scroll(Move)
+    /// Puts the caret in the text field, or takes it out so letters are shortcuts again.
+    Write(bool)
+    ShowTab(Tab)
+    OtherTab
+    /// Moves the selection by visible repositories.
+    StepRepo(i64)
+    PickRepo(u64)
+    StepFile(i64)
+    PickFile(u64)
+    FoldClean
+    MarkReviewed
+    Reload
+    OpenTerminal
+    OpenEditor
+    LinkRepo
+    Unlink
+    Quit
+}
+
+@derive(Eq)
+pub enum Wish {
+    Record
+    StopRecording
+    Ask { text: str, linked: Option<Context> }
+    Cancel
+    Copy { text: str }
+    Scan
+    SaveReviewed
+    /// Opens `project-session <mode> <path>`.
+    Launch { mode: str, path: str }
+}
+
+pub struct Session {
+    pub tab: Tab = .Voice
+    pub phase: Phase = .Ready
+    pub palette: cachy_kit.Palette = cachy_kit.Palette {}
+    pub model: u64 = 0
+    pub draft: str = ""
+    pub auto_language: bool = false
+    /// The order in progress. Once answered it moves to `history`.
+    pub heard: str = ""
+    pub error: str = ""
+    /// Result of an action outside the conversation, such as copying.
+    pub notice: str = ""
+    /// Text `wl-copy` could not copy, for the window's own clipboard.
+    pub uncopied: Option<str> = .None
+    /// Turns already answered, oldest first.
+    pub history: Vec<Turn> = []
+    pub wishes: Vec<Wish> = []
+    /// The event loop's clock, and when the current phase began.
+    pub now_ns: u64 = 0
+    pub since_ns: u64 = 0
+    /// Space bar messages not yet checked by `press_space`.
+    pub spaces: u64 = 0
+    /// Scroll steps the event loop has not applied yet: they need the last frame's layout.
+    pub moves: Vec<Move> = []
+    /// Whether the icon font loaded. Without it the icons would be empty boxes, so none is drawn.
+    pub icons: bool = true
+    /// Asks the event loop to close the window, which holds the keyboard while it is open.
+    pub closing: bool = false
+    pub trees: Trees = Trees {}
+    /// The repository questions are about, until it is unlinked.
+    pub linked: Option<Context> = .None
+}
+
+/// The one notice that confirms something, so it gets a check mark.
+const COPIED: str = "Respuesta copiada"
+const HISTORY_LIMIT: u64 = 24
+const QUICK_LABELS: [str; 3] = ["Estado threads", "Resumen hoy", "Pendientes"]
+const QUICK_ORDERS: [str; 3] = [
+    "¿Cómo van los threads que están trabajando ahora mismo?"
+    "Resume lo que se ha hecho hoy en mis threads."
+    "¿Qué threads esperan una respuesta mía o han fallado?"
+]
+
+pub fn Phase.is_busy(p: Phase) -> bool { p == .Listening || p == .Transcribing || p == .Thinking }
+
+pub fn Phase.label(p: Phase) -> str {
+    match p {
+        .Ready | .Answered => ""
+        .Listening => "Grabando"
+        .Transcribing => "Transcribiendo"
+        .Thinking => "Consultando T3 Code"
+        .Failed => "Error"
+    }
+}
+
+priv fn Session.enter(mut s: Session, phase: Phase) {
+    s.phase = phase
+    s.since_ns = s.now_ns
+}
+
+pub fn Session.elapsed(s: Session) -> u64 { s.now_ns.saturating_sub(s.since_ns) }
+
+/// Whether there is nothing to show yet, so the transcript offers its suggestions.
+pub fn Session.is_blank(s: Session) -> bool { s.history.is_empty() && s.heard.is_empty() && s.error.is_empty() }
+
+/// Sends `text` to Jarvis, unless something is already in progress.
+pub fn Session.ask(mut s: Session, text: str) {
+    let order = text.trim()
+    if order.is_empty() || s.phase.is_busy() { return }
+    s.begin(order)
+}
+
+priv fn Session.begin(mut s: Session, text: str) {
+    s.heard = text.clone()
+    s.error = ""
+    s.notice = ""
+    s.enter(.Thinking)
+    s.wishes.push(.Ask { text: text.clone(), linked: s.linked.clone() })
+}
+
+/// The recording ended and whisper is reading it.
+pub fn Session.recorded(mut s: Session) {
+    if s.phase == .Listening { s.enter(.Transcribing) }
+}
+
+/// Takes whisper's cleaned text. `.None` means nobody spoke.
+pub fn Session.transcribed(mut s: Session, text: Option<str>) {
+    if s.phase != .Transcribing { return }
+    if text is .Some(words) {
+        s.begin(words)
+    } else {
+        s.broke("No te he oído. Acércate al micrófono o comprueba que no está silenciado.")
+    }
+}
+
+pub fn Session.replied(mut s: Session, text: str) {
+    if s.phase != .Thinking { return }
+    let clean = text.trim()
+    if clean.is_empty() {
+        s.broke("Claude no devolvió ninguna respuesta.")
+        return
+    }
+    if clean.contains(NO_ACCESS) {
+        s.broke("Claude no puede usar el MCP de T3 Code. Autorízalo una vez con los pasos del README.")
+        return
+    }
+    if s.history.len() >= HISTORY_LIMIT { s.history = s.history.slice(1, s.history.len()) }
+    s.history.push(Turn { user: std.mem.take(mut s.heard), answer: clean })
+    s.enter(.Answered)
+}
+
+pub fn Session.broke(mut s: Session, why: str) {
+    s.error = why.clone()
+    s.enter(.Failed)
+}
+
+priv fn Session.talk(mut s: Session) {
+    match s.phase {
+        .Listening => s.wishes.push(.StopRecording)
+        .Transcribing | .Thinking => {
+            s.wishes.push(.Cancel)
+            s.heard = ""
+            s.enter(.Ready)
+        }
+        .Ready | .Answered | .Failed => {
+            s.heard = ""
+            s.error = ""
+            s.notice = ""
+            s.enter(.Listening)
+            s.wishes.push(.Record)
+        }
+    }
+}
+
+/// How many of these window events press the space bar, leaving out the repeats of a held key.
+pub fn space_presses(events: [ui.engine.HostEvent]) -> u64 {
+    let n: u64 = 0
+    for e in events {
+        if e.kind == ui.engine.EV_KEY && e.a == 32 && (e.mods & ui.engine.MOD_REPEAT) == 0 { n += 1 }
+    }
+    n
+}
+
+/// Acts on the space bar messages of one batch of events, of which `presses` were real. A quick
+/// second press must stop at once, so time between presses says nothing about a held key.
+pub fn Session.press_space(mut s: Session, presses: u64) {
+    let hits = std.num.min(std.mem.take(mut s.spaces), presses)
+    for _ in 0..hits {
+        if s.tab == .Voice { s.talk() } else { s.link_repo() }
+    }
+}
+
+/// Brings `tab` to the front. The other one leaves the window, and its scroll offset with it, so
+/// the new one is scrolled again.
+pub fn Session.show_tab(mut s: Session, tab: Tab) {
+    if s.tab == tab { return }
+    s.tab = tab
+    s.notice = ""
+    s.moves = []
+    match tab {
+        .Voice => if !s.is_blank() { s.moves.push(.Bottom) }
+        .Trees => {
+            s.moves.push(.Reveal)
+            if s.trees.loaded { s.moves.push(.Line(s.trees.file_line())) } else { s.wish_once(.Scan) }
+        }
+    }
+}
+
+/// Adds `wish` unless it is already waiting: a held key repeats within one batch of events.
+priv fn Session.wish_once(mut s: Session, move wish: Wish) {
+    if !s.wishes.contains(wish) { s.wishes.push(move wish) }
+}
+
+/// Makes the selected repository the subject of the next questions and goes back to them.
+priv fn Session.link_repo(mut s: Session) {
+    let .Some(i) = s.trees.current() else { return }
+    if !s.trees.repos[i].open_error.is_empty() {
+        s.notice = "No se puede vincular un repositorio con error"
+        return
+    }
+    s.linked = .Some(s.trees.repos[i].context())
+    s.show_tab(.Voice)
+}
+
+/// Takes the repositories just read, keeping the selection and the linked repository's details.
+pub fn Session.scanned(mut s: Session, move repos: Vec<RepoEntry>, move store: ReviewedStore) {
+    let stay = s.trees.replace(move repos, move store)
+    if !stay && s.tab == .Trees { s.moves.push(.Line(s.trees.file_line())) }
+    let path = if s.linked is .Some(old) { old.path.clone() } else { return }
+    for i in 0..s.trees.repos.len() {
+        if s.trees.repos[i].path == path && s.trees.repos[i].open_error.is_empty() { s.linked = .Some(s.trees.repos[i].context()) }
+    }
+}
+
+priv fn Session.launch(mut s: Session, mode: str) {
+    let .Some(i) = s.trees.current() else { return }
+    for w in s.wishes { if w is .Launch { .. } { return } }
+    s.wishes.push(.Launch { mode: mode.clone(), path: s.trees.repos[i].path.clone() })
+}
+
+pub fn on(mut s: Session, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let tab = s.tab
+    match msg {
+        .Talk => s.talk()
+        .Space => s.spaces += 1
+        .Submit => {
+            if !s.phase.is_busy() {
+                let text = std.mem.take(mut s.draft)
+                s.ask(text)
+            }
+        }
+        .Draft(text) => s.draft = text.clone()
+        .Quick(i) => s.ask(QUICK_ORDERS[i])
+        .PickModel(i) => s.model = i
+        .AutoLanguage(auto) => s.auto_language = auto
+        .CopyAnswer => {
+            if s.history.len() > 0 { s.wishes.push(.Copy { text: s.history[s.history.len() - 1].answer.clone() }) }
+        }
+        .Scroll(step) => s.moves.push(step)
+        .Write(inside) => cmds.focus(if inside { draft_id() } else { ui.Id.none() })
+        .ShowTab(to) => s.show_tab(to)
+        .OtherTab => s.show_tab(if tab == .Voice { .Trees } else { .Voice })
+        .StepRepo(by) => {
+            if s.trees.step_repo(by) {
+                s.moves.push(.Reveal)
+                s.moves.push(.Line(0))
+            }
+        }
+        .PickRepo(i) => if s.trees.pick_repo(i) { s.moves.push(.Line(0)) }
+        .StepFile(by) => if s.trees.step_file(by) { s.moves.push(.Line(s.trees.file_line())) }
+        .PickFile(i) => if s.trees.pick_file(i) { s.moves.push(.Line(s.trees.file_line())) }
+        .FoldClean => {
+            if s.trees.fold_clean() { s.moves.push(.Line(0)) }
+            s.moves.push(.Reveal)
+        }
+        .MarkReviewed => if s.trees.mark_reviewed() { s.wish_once(.SaveReviewed) }
+        .Reload => {
+            s.notice = ""
+            s.wish_once(.Scan)
+        }
+        .OpenTerminal => s.launch("terminal")
+        .OpenEditor => s.launch("nvim")
+        .LinkRepo => s.link_repo()
+        .Unlink => s.linked = .None
+        .Quit => cmds.quit()
+    }
+    // A control of the tab that just left must not keep the keyboard.
+    if s.tab != tab { cmds.focus(ui.Id.none()) }
+    move cmds
+}
+
+/// The conversation shown by `--screenshot`.
+pub fn Session.demo() -> Session {
+    Session {
+        phase: .Answered
+        history: [
+            Turn {
+                user: "¿Cómo van los threads que dejé trabajando?"
+                answer: "Dos han terminado en verde: «Pulir Neon» y «Revisar dotfiles». «Widget de Blood» sigue con la verificación visual. Ninguno espera respuesta tuya."
+            }
+            Turn {
+                user: "Archiva los que ya han terminado."
+                answer: "Voy a archivar «Pulir Neon» y «Revisar dotfiles». «Widget de Blood» se queda abierto porque sigue trabajando. ¿Confirmas?"
+            }
+        ]
+    }
+}

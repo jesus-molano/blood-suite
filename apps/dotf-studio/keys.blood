@@ -1,0 +1,161 @@
+/// The keyboard contract: what each key does, and the scrolling it asks for.
+///
+/// A focused text field takes the characters typed into it before any `View.key`, and a full-window
+/// dialog blocks every binding declared outside it. So the page binds bare letters freely, and a
+/// dialog declares its own keys in `dialog_keys`.
+namespace dotf_studio
+
+/// Points one `j` or `k` scrolls: three rows of text.
+const LINE_STEP: f32 = 57.0
+/// Rows `d` and `u` skip in a list.
+const LIST_STEP: i64 = 5
+/// Further than any content reaches; the scene stops at the end.
+const FAR: f32 = 1_000_000.0
+
+fn plain_key(mut v: ui.View<Msg>, ch: u32, msg: Msg) { v.key(.Char { ch }, ui.Mods {}, msg.clone()) }
+
+/// `j`, `k` and the arrows.
+fn line_keys(mut v: ui.View<Msg>, down: Msg, up: Msg) {
+    plain_key(mut v, 'j', down)
+    v.key(.Down, ui.Mods {}, down.clone())
+    plain_key(mut v, 'k', up)
+    v.key(.Up, ui.Mods {}, up.clone())
+}
+
+/// Half pages and both ends.
+priv fn leap_keys(mut v: ui.View<Msg>, down: Msg, up: Msg, first: Msg, last: Msg) {
+    plain_key(mut v, 'd', down)
+    noctalia_ui.bind_ctrl(mut v, 'd', down)
+    plain_key(mut v, 'u', up)
+    noctalia_ui.bind_ctrl(mut v, 'u', up)
+    plain_key(mut v, 'g', first)
+    // Shift is already applied to the character, and still reported as held.
+    v.key(.Char { ch: 'G' }, ui.Mods { shift: true }, last.clone())
+    plain_key(mut v, 'G', last)
+}
+
+/// Keys that scroll the text on screen. `lines` is false where `j` and `k` move a selection instead.
+fn scroll_keys(mut v: ui.View<Msg>, page: u64, pages: u64, lines: bool) {
+    if lines { line_keys(mut v, .Scroll(Glide { reach: .Lines(1), page, pages }), .Scroll(Glide { reach: .Lines(-1), page, pages })) }
+    leap_keys(
+        mut v,
+        .Scroll(Glide { reach: .Half(1), page, pages }),
+        .Scroll(Glide { reach: .Half(-1), page, pages }),
+        .Scroll(Glide { reach: .Start, page, pages }),
+        .Scroll(Glide { reach: .End, page, pages }),
+    )
+}
+
+fn page_keys(mut v: ui.View<Msg>, s: State) {
+    for i in 0..TABS.len() { plain_key(mut v, '1' + i.to_u32(), .Tab(i)) }
+    plain_key(mut v, 'r', .Refresh)
+    v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
+    plain_key(mut v, 'q', .Quit)
+    v.key(.Escape, ui.Mods {}, .Close)
+    if s.tab == TAB_BUNDLES { scroll_keys(mut v, 0, 1, true) }
+    if s.tab == TAB_LOOK { look_keys(mut v, s.look) }
+    // `c` and `h` mean something else in the appearance tab, so these stay with the dotfiles tabs.
+    if s.tab != TAB_CENTER && s.tab != TAB_DIFF { return }
+    plain_key(mut v, 'a', .Ask(.Update))
+    plain_key(mut v, 't', .Ask(.Adopt))
+    plain_key(mut v, 's', .Ask(.Ship))
+    plain_key(mut v, 'h', .RunDoctor)
+    plain_key(mut v, 'c', .RunCheck)
+    if s.list_len() > 0 {
+        line_keys(mut v, .Move(.By(1)), .Move(.By(-1)))
+        v.key(.Space, ui.Mods {}, .PickSelected)
+        v.key(.Enter, ui.Mods {}, .OpenSelected)
+        if s.tab == TAB_CENTER { leap_keys(mut v, .Move(.By(LIST_STEP)), .Move(.By(-LIST_STEP)), .Move(.First), .Move(.Last)) }
+    }
+}
+
+/// Call it inside the dialog. `confirm` is `.None` while its main button is disabled.
+fn dialog_keys(mut v: ui.View<Msg>, confirm: Option<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Close)
+    scroll_keys(mut v, 0, 1, true)
+    if confirm is .Some(msg) {
+        v.key(.Enter, ui.Mods {}, msg.clone())
+        // `bind_ctrl` only takes characters; Linux reports the physical Ctrl as `cmd`.
+        v.key(.Enter, ui.Mods { cmd: true }, msg.clone())
+        v.key(.Enter, ui.Mods { ctrl: true }, msg.clone())
+    }
+}
+
+/// Lets a focused control act on its own Enter and Space, which the window's bindings would take.
+fn own_press(mut v: ui.View<Msg>, msg: Msg) {
+    v.on_key(.Enter, ui.Mods {}, msg.clone())
+    v.on_key(.Space, ui.Mods {}, msg.clone())
+}
+
+// ---- Scrolling ----
+
+fn page_id() -> ui.Id { ui.key("window").child("page") }
+
+fn panel_id() -> ui.Id { ui.key("window").child("dialog").child("center").child("panel") }
+
+/// The scrolling areas on screen; `page` picks the page of a log or a diff.
+priv fn State.areas(s: State, page: u64) -> Vec<ui.Id> {
+    if s.modal != .None { return [panel_id().child("rows").child("scroll")] }
+    let root = page_id()
+    if s.tab == TAB_CENTER { return [root.child("log").child("lines${page * PAGE_ROWS}")] }
+    if s.tab == TAB_DIFF { return [root.child("compare").child("diff").child("lines${s.selected}_${page * PAGE_ROWS}")] }
+    [root.child("tables").child("bundles").child("list"), root.child("tables").child("plugins").child("list")]
+}
+
+/// Scrolls `id` by `dy`, or returns `.None` while it is not on screen. The scene only scrolls from
+/// input, so this sends a wheel turn over the area and then takes the pointer away from it.
+priv fn wheel(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id, dy: f32) -> Option<bool> {
+    let r = w.rect_of(id)?
+    let before = w.scroll_of(id)
+    w.input_with(mut s, .Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy, precise: true }, draw, on)
+    w.input_with(mut s, .Move { x: -1.0, y: -1.0 }, draw, on)
+    .Some(w.scroll_of(id) != before)
+}
+
+priv fn reveal(mut w: ui.Scene<Msg>, mut s: State) {
+    let list = if s.tab == TAB_CENTER { page_id().child("lower").child("incoming").child("list") } else { page_id().child("compare").child("files") }
+    let row = if s.tab == TAB_CENTER { list.index(s.selected) } else { list.child("file").index(s.selected) }
+    let .Some(area) = w.rect_of(list) else { return }
+    let .Some(r) = w.rect_of(row) else { return }
+    s.reveal = false
+    // The first row brings the heading above it along.
+    let dy = if s.selected == 0 { -FAR } else if r.y < area.y { r.y - area.y } else { std.num.max(r.y + r.h - area.y - area.h, 0.0) }
+    if dy != 0.0 { let _ = wheel(mut w, mut s, list, dy) }
+}
+
+/// Carries out the scrolling the last keys asked for. Call it before drawing a frame; a request for
+/// something not drawn yet stays pending. Returns whether the state changed.
+fn run_scroll(mut w: ui.Scene<Msg>, mut s: State) -> bool {
+    if s.reveal { reveal(mut w, mut s) }
+    let .Some(g) = s.glide else { return false }
+    let moved = false
+    for id in s.areas(g.page) {
+        let .Some(area) = w.rect_of(id) else { return false }
+        let dy = match g.reach {
+            .Lines(n) => n.to_f32() * LINE_STEP
+            .Half(n) => n.to_f32() * area.h / 2.0
+            .Start => -FAR
+            .End => FAR
+        }
+        if wheel(mut w, mut s, id, dy) == .Some(true) { moved = true }
+    }
+    s.glide = .None
+    if moved { return false }
+    // Already at the edge of this page: go on with the next one.
+    match g.reach {
+        .Lines(n) | .Half(n) => {
+            if n > 0 && g.page + 1 < g.pages {
+                s.turn_to(g.page + 1)
+                s.glide = .Some(Glide { reach: .Start, page: g.page + 1, pages: g.pages })
+                return true
+            }
+            if n < 0 && g.page > 0 {
+                s.turn_to(g.page - 1)
+                s.glide = .Some(Glide { reach: .End, page: g.page - 1, pages: g.pages })
+                return true
+            }
+        }
+        _ => {}
+    }
+    false
+}

@@ -1,0 +1,432 @@
+/// Pure rules: `chezmoi status`, bundles and plugins, diffs and commit messages. No file or process access.
+namespace dotf_studio
+
+/// One `chezmoi status` row. `local` is what changed since chezmoi last wrote the file and
+/// `apply` is what `chezmoi apply` would do to it.
+@derive(Eq, Show)
+pub struct StatusEntry {
+    pub local: u8
+    pub apply: u8
+    pub path: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Origin { Palette, Local, Template, Special, Removed, Incoming }
+
+pub fn Origin.label(o: Origin) -> str {
+    match o {
+        .Palette => "Paleta pendiente"
+        .Local => "Cambio local"
+        .Template => "Plantilla, solo lectura"
+        .Special => "Fuente especial, solo lectura"
+        .Removed => "Borrado en tu equipo"
+        .Incoming => "Se aplicará al actualizar"
+    }
+}
+
+/// Only these can be brought into the repository; `chezmoi re-add` would break or skip the rest.
+pub fn Origin.can_adopt(o: Origin) -> bool { o == .Palette || o == .Local }
+
+pub fn parse_status(text: str) -> Vec<StatusEntry> {
+    let out: Vec<StatusEntry> = []
+    for line in text.lines() {
+        if line.len() < 4 || line.byte(2) != ' ' { continue }
+        out.push(StatusEntry { local: line.byte(0), apply: line.byte(1), path: line[3..line.len()].clone() })
+    }
+    out
+}
+
+pub fn StatusEntry.is_script(e: StatusEntry) -> bool { e.apply == 'R' }
+
+pub fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn is_template(source: str) -> bool { source.ends_with(".tmpl") }
+
+pub fn classify(e: StatusEntry, source: str) -> Origin {
+    if is_template(source) { return .Template }
+    let name = base_name(source)
+    for prefix in ["modify_", "encrypted_", "symlink_", "create_"] {
+        if name.starts_with(prefix) { return .Special }
+    }
+    if e.local == ' ' { return .Incoming }
+    if e.local == 'D' { return .Removed }
+    .Local
+}
+
+/// The source file chezmoi keeps for a target, read from `chezmoi managed --path-style=all --format=json`.
+pub fn source_of(managed: str, target: str) -> Option<str> {
+    try {
+        let bytes = std.bytes.of_str(managed)
+        .Some(std.json.Cursor.new(bytes).field(target)?.field("sourceAbsolute")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+// ---- Palettes ----
+
+/// Letters, digits, `-` and `_`: the name becomes a file name inside the repository.
+pub fn is_safe_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// noctalia-studio exported `<id>-custom.json`; the catalog maps that id to the palette file it tunes.
+/// An id outside the catalog keeps its own name and becomes a new palette.
+pub fn palette_target(file: str, catalog: str) -> Option<str> {
+    if !file.ends_with(".json") { return .None }
+    let stem = file[0..file.len() - 5].clone()
+    if stem.ends_with("-custom") { stem = stem[0..stem.len() - 7].clone() }
+    if !is_safe_name(stem) { return .None }
+    for line in catalog.lines() {
+        if line.starts_with("#") { continue }
+        let cols = line.split("\t")
+        if cols.len() > 3 && cols[0].trim() == stem && is_safe_name(cols[3]) { return .Some("${cols[3]}.json") }
+    }
+    .Some("$stem.json")
+}
+
+// ---- Bundles and plugins ----
+
+@derive(Eq, Show)
+pub struct Bundle {
+    pub name: str
+    pub modules: u64
+    pub paths: u64
+    pub active: bool
+}
+
+@derive(Eq, Show)
+pub struct Plugin {
+    pub id: str
+    pub label: str
+    pub source: str
+    pub policy: str
+    pub version: str
+}
+
+priv fn count_of(v: toml.Value, key: str) -> u64 {
+    if v.get_array(key) is .Some(items) { items.len() } else { 0 }
+}
+
+/// Bundles of `dotfiles.toml`, in file order, marked active when `host.toml` lists them.
+pub fn parse_bundles(repo_toml: str, host_toml: str) -> Vec<Bundle> fails { toml.Error } {
+    let enabled: Vec<str> = []
+    if toml.parse(host_toml)?.get_array("bundles") is .Some(items) {
+        for item in items {
+            if item is .Str { v } { enabled.push(v.clone()) }
+        }
+    }
+    let out: Vec<Bundle> = []
+    let .Some(table) = toml.parse(repo_toml)?.get_table("bundles") else { return out }
+    if table is .Table { entries } {
+        for e in entries {
+            out.push(Bundle {
+                name: e.key.clone()
+                modules: count_of(e.value, "modules")
+                paths: count_of(e.value, "managed_paths")
+                active: enabled.contains(e.key)
+            })
+        }
+    }
+    out
+}
+
+pub fn parse_plugins(repo_toml: str) -> Vec<Plugin> fails { toml.Error } {
+    let out: Vec<Plugin> = []
+    let .Some(compat) = toml.parse(repo_toml)?.get_table("compatibility") else { return out }
+    let .Some(table) = compat.get_table("noctalia_plugins") else { return out }
+    if table is .Table { entries } {
+        for e in entries {
+            let policy = e.value.get_str("policy") ?? "?"
+            let floor = e.value.get_str("minimum") ?? ""
+            let version = match policy {
+                "local" => e.value.get_str("version") ?? "sin versión"
+                "review" => "≥ $floor, revisada ${e.value.get_str("reviewed") ?? "?"}"
+                _ => "≥ $floor"
+            }
+            out.push(Plugin {
+                id: e.key.clone()
+                label: e.value.get_str("label") ?? e.key.clone()
+                source: e.value.get_str("source") ?? "?"
+                policy
+                version
+            })
+        }
+    }
+    out
+}
+
+// ---- Diff ----
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Hunk, Same, Add, Del, Note }
+
+@derive(Eq, Show)
+pub struct DiffLine {
+    pub kind: LineKind
+    /// 1-based line numbers; 0 where that side has no line.
+    pub old_no: u64 = 0
+    pub new_no: u64 = 0
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct FileDiff {
+    pub lines: Vec<DiffLine> = []
+    pub added: u64 = 0
+    pub deleted: u64 = 0
+}
+
+pub fn FileDiff.note(text: str) -> FileDiff {
+    FileDiff { lines: [DiffLine { kind: .Note, text: text.clone() }] }
+}
+
+/// `pkg/ui` gives a tab no width of its own.
+fn untab(text: str) -> str { text.replace("\t", "    ") }
+
+pub fn build_diff(old: [u8], new: [u8]) -> FileDiff {
+    let a = std.text.from_utf8_slice(old) catch { std.Malformed { .. } => return FileDiff.note("Archivo binario: sin vista previa.") }
+    let b = std.text.from_utf8_slice(new) catch { std.Malformed { .. } => return FileDiff.note("Archivo binario: sin vista previa.") }
+    let edits = diff.diff_lines(old, new)
+    let stats = diff.stats(edits)
+    if stats.added == 0 && stats.deleted == 0 { return FileDiff.note("Mismo contenido: solo cambian permisos o atributos.") }
+    let left = a.lines()
+    let right = b.lines()
+    let out: Vec<DiffLine> = []
+    for h in diff.group_hunks(edits, 3) {
+        out.push(DiffLine { kind: .Hunk, text: "@@ -${h.a_start},${h.a_count} +${h.b_start},${h.b_count} @@" })
+        for e in h.edits {
+            let n = if e.op is .Insert { e.b_len } else { e.a_len }
+            for i in 0..n {
+                let ai = e.a_start + i
+                let bi = e.b_start + i
+                match e.op {
+                    .Equal => out.push(DiffLine { kind: .Same, old_no: ai + 1, new_no: bi + 1, text: untab(left.get_cloned(ai) ?? "") })
+                    .Delete => out.push(DiffLine { kind: .Del, old_no: ai + 1, text: untab(left.get_cloned(ai) ?? "") })
+                    .Insert => out.push(DiffLine { kind: .Add, new_no: bi + 1, text: untab(right.get_cloned(bi) ?? "") })
+                }
+            }
+        }
+    }
+    FileDiff { lines: out, added: stats.added, deleted: stats.deleted }
+}
+
+// ---- Wrapping and pages ----
+
+/// One visual row of a longer text line.
+@derive(Eq, Show)
+pub struct Piece {
+    pub line: u64
+    pub text: str
+    /// Whether it continues the row above.
+    pub cont: bool = false
+}
+
+/// The rows of one page of a diff or a log. `pkg/ui` cannot scroll sideways on Linux, so long lines
+/// wrap, and long texts are paged so that no part of them has to be dropped.
+@derive(Eq, Show)
+pub struct Page {
+    pub cols: u64
+    pub from: u64
+    pub rows: Vec<Piece> = []
+    /// Rows of the whole text, on this page or not.
+    pub total: u64 = 0
+}
+
+const PAGE_ROWS: u64 = 400
+
+pub fn Page.at(cols: u64, index: u64) -> Page { Page { cols: std.num.max(cols, 8), from: index * PAGE_ROWS } }
+
+pub fn Page.count(p: Page) -> u64 { std.num.max((p.total + PAGE_ROWS - 1) / PAGE_ROWS, 1) }
+
+priv fn Page.push(mut p: Page, line: u64, text: str, from: u64, to: u64) {
+    if p.total >= p.from && p.total < p.from + PAGE_ROWS {
+        p.rows.push(Piece { line, text: text[from..to].clone(), cont: from > 0 })
+    }
+    p.total += 1
+}
+
+/// Breaks at the exact column and keeps every space: here the spacing is content.
+pub fn Page.add(mut p: Page, line: u64, text: str) {
+    let from: u64 = 0
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let len: u64 = 1
+        let width: u64 = 1
+        if text.byte(at) >= 128 {
+            len = std.text.decode_char(text, at).len
+            width = std.text.str_width_range(text, at, at + len)
+        }
+        if used + width > p.cols && at > from {
+            p.push(line, text, from, at)
+            from = at
+            used = 0
+        }
+        used += width
+        at += len
+    }
+    p.push(line, text, from, text.len())
+}
+
+pub fn wrap(text: str, cols: u64) -> Vec<str> {
+    let page = Page.at(cols, 0)
+    page.add(0, text)
+    page.rows.map { r => r.text.clone() }
+}
+
+// ---- Commit message and branch ----
+
+/// A changed file of the dotfiles repository, as `pkg/git` reports it.
+@derive(Eq, Show)
+pub struct RepoFile {
+    pub path: str
+    pub xy: str = " M"
+    pub added: bool = false
+    pub deleted: bool = false
+    /// Whether the worktree differs from the index, so `git add` has something to do.
+    pub unstaged: bool = true
+    /// Detects edits made between reviewing the list and confirming it.
+    pub mtime_ns: i64 = 0
+}
+
+const COMMIT_TYPES: [str; 11] = ["feat", "fix", "docs", "refactor", "perf", "test", "build", "ci", "chore", "style", "revert"]
+const SUBJECT_LIMIT: u64 = 72
+
+/// Undoes chezmoi's source attributes: `private_dot_bashrc.tmpl` reads `.bashrc`.
+pub fn plain_name(path: str) -> str {
+    let name = base_name(path)
+    if name.ends_with(".tmpl") { name = name[0..name.len() - 5].clone() }
+    for prefix in ["private_", "readonly_", "executable_"] {
+        if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
+    }
+    if name.starts_with("dot_") { name = ".${name[4..name.len()]}" }
+    name
+}
+
+priv fn stem_of(name: str) -> str {
+    let clean = if name.starts_with(".") { name[1..name.len()].clone() } else { name.clone() }
+    let at = clean.find(".") catch { NotFound => return clean }
+    clean[0..at].clone()
+}
+
+/// The Conventional Commits scope of one path: the app under `dot_config`, or the top folder.
+pub fn scope_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() > 2 && parts[0] == "home" && parts[1] == "dot_config" {
+        return stem_of(plain_name(parts[2])).replace("_", "-")
+    }
+    if parts.len() > 2 && parts[0] == "home" && parts[1] == "dot_local" { return parts[2].clone() }
+    if parts.len() > 1 && parts[0] != "home" && !parts[0].starts_with(".") { return parts[0].clone() }
+    stem_of(plain_name(path))
+}
+
+priv fn is_doc(path: str) -> bool { path.ends_with(".md") || path.starts_with("docs/") }
+
+priv fn is_palette(path: str) -> bool { path.contains("/noctalia/palettes/") }
+
+priv fn type_of(files: Vec<RepoFile>) -> str {
+    let docs: u64 = 0
+    let ci: u64 = 0
+    let feature = false
+    for f in files {
+        if is_doc(f.path) { docs += 1 }
+        if f.path.starts_with(".github/") { ci += 1 }
+        if f.added || is_palette(f.path) { feature = true }
+    }
+    if docs == files.len() { return "docs" }
+    if ci == files.len() { return "ci" }
+    if feature { "feat" } else { "chore" }
+}
+
+/// Suggests a commit subject. It is in English because that is the repository's convention.
+pub fn suggest_commit(files: Vec<RepoFile>) -> str {
+    if files.is_empty() { return "" }
+    let scope = scope_of(files[0].path)
+    let palettes: u64 = 0
+    for f in files {
+        if scope_of(f.path) != scope { scope = "" }
+        if is_palette(f.path) { palettes += 1 }
+    }
+    let head = if scope.is_empty() { type_of(files) } else { "${type_of(files)}($scope)" }
+    let first = files[0]
+    let verb = if first.added { "add" } else if first.deleted { "remove" } else { "update" }
+    let noun = if palettes == files.len() { "palettes" } else { "desktop files" }
+    let what = if files.len() == 1 && palettes == 1 {
+        "$verb ${stem_of(plain_name(first.path))} palette"
+    } else if files.len() == 1 {
+        "$verb ${plain_name(first.path)}"
+    } else {
+        "sync ${files.len()} $noun"
+    }
+    let subject = "$head: $what"
+    if subject.len() > SUBJECT_LIMIT { subject[0..subject.floor_char_boundary(SUBJECT_LIMIT)].trim() } else { subject }
+}
+
+priv fn is_commit_type(kind: str) -> bool {
+    for known in COMMIT_TYPES {
+        if known == kind { return true }
+    }
+    false
+}
+
+/// Why a subject is not a valid Conventional Commit, or "" when it is.
+pub fn commit_problem(subject: str) -> str {
+    if subject.trim().is_empty() { return "Escribe un mensaje de commit." }
+    let at = subject.find(": ") catch { NotFound => return "Falta «tipo(ámbito): resumen»." }
+    if subject[at + 2..subject.len()].trim().is_empty() { return "Falta el resumen tras los dos puntos." }
+    let head = subject[0..at].clone()
+    if head.ends_with("!") { head = head[0..head.len() - 1].clone() }
+    let kind = head.clone()
+    if head.ends_with(")") {
+        let open = head.find("(") catch { NotFound => return "Ámbito mal formado." }
+        if open + 2 >= head.len() { return "El ámbito está vacío." }
+        kind = head[0..open].clone()
+    }
+    if !is_commit_type(kind) { return "«$kind» no es un tipo válido." }
+    ""
+}
+
+/// Branches the global pre-push hook refuses, and where no work is committed directly.
+pub fn is_protected(branch: str) -> bool { branch == "main" || branch == "master" || branch == "development" }
+
+const ACCENTS: [(str, str); 14] = [("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u"), ("ü", "u"), ("ñ", "n"), ("Á", "a"), ("É", "e"), ("Í", "i"), ("Ó", "o"), ("Ú", "u"), ("Ü", "u"), ("Ñ", "n")]
+
+/// Spanish letters without their marks, so a branch reads `anadir` and not `a-adir`.
+priv fn unaccent(text: str) -> str {
+    let out = text.clone()
+    for pair in ACCENTS { out = out.replace(pair.0, pair.1) }
+    out
+}
+
+/// `fix(noctalia): repair bar` becomes `fix/noctalia-repair-bar`; any other type becomes `feat/...`.
+pub fn branch_for(subject: str) -> str {
+    let kind = if subject.starts_with("fix") { "fix" } else { "feat" }
+    let at = subject.find(":") catch { NotFound => 0 }
+    let head = subject[0..at].clone()
+    let open = head.find("(") catch { NotFound => at }
+    let slug = ""
+    let text = std.text.ascii_lower_str(unaccent("${head[open..at]} ${subject[at..subject.len()]}"))
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            slug.push(text[i..i + 1])
+        } else if !slug.is_empty() && !slug.ends_with("-") && text.is_char_boundary(i) {
+            slug.push("-")
+        }
+    }
+    if slug.len() > 48 { slug = slug[0..48].clone() }
+    while slug.ends_with("-") { slug = slug[0..slug.len() - 1].clone() }
+    if slug.is_empty() { slug = "dotfiles" }
+    "$kind/$slug"
+}
