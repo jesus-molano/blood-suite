@@ -6,7 +6,6 @@ const PANEL_W: f32 = 880.0
 const PANEL_H: f32 = 660.0
 const NODE_CAP: u64 = 2048
 
-const LEFT_W: f32 = 500.0
 const PAD_X: f32 = 14.0
 const HEADER_H: f32 = 42.0
 const FOOTER_H: f32 = 34.0
@@ -22,8 +21,6 @@ const SMALL_H: f32 = 30.0
 const PORT_H: f32 = 32.0
 const DEVICE_H: f32 = 28.0
 const PROVIDER_H: f32 = 24.0
-/// Devices that fit beside the other sections; the list slides with the selection.
-const DEVICES_SHOWN: u64 = 4
 
 /// Remaining quota, in percent, at which a meter turns amber and then red.
 const QUOTA_LOW: u64 = 25
@@ -129,24 +126,9 @@ priv fn output_row(mut v: ui.View<Msg>, s: Snapshot, row: u64, o: Output) {
     }
 }
 
-priv fn audio_height(s: Snapshot) -> f32 {
-    let sum = TITLE_H
-    if s.outputs.is_empty() && !(s.audio_load is .Ready) { return sum + 28.0 }
-    if s.audio_load is .Failed(_) { sum += 28.0 }
-    for row in s.audio_rows() {
-        sum += match row {
-            .Output(i) => output_height(s.outputs[i])
-            .HeadsetUse => AUDIO_H
-            .Unused => SMALL_H
-            .Input(_) => AUDIO_H
-        }
-    }
-    if s.inputs.is_empty() { sum + 28.0 } else { sum }
-}
-
 priv fn audio_section(mut v: ui.View<Msg>, s: Snapshot) {
     let p = s.palette
-    v.col("audio", ui.Box { h: .Fixed(audio_height(s)) }) { mut v =>
+    v.col("audio", ui.Box {}) { mut v =>
         section_title(mut v, p, .Audio, s.section == .Audio, "")
         if !(s.audio_load is .Ready) {
             let _ = load_note(mut v, p, s.audio_load)
@@ -189,21 +171,6 @@ priv fn audio_section(mut v: ui.View<Msg>, s: Snapshot) {
 
 // ---- Local Ports ----
 
-/// First visible row of a list that shows `cap` of its `n` rows and keeps `at` in sight.
-pub fn window_start(at: u64, n: u64, cap: u64) -> u64 {
-    if n <= cap || cap == 0 { return 0 }
-    let start = if at >= cap { at + 1 - cap } else { 0 }
-    std.num.min(start, n - cap)
-}
-
-/// Rows that fit under the Audio section.
-priv fn ports_capacity(s: Snapshot) -> u64 {
-    let free = PANEL_H - 4.0 - HEADER_H - FOOTER_H - attention_height(s) - COLUMN_PAD * 2.0 - audio_height(s) - RULE_GAP - TITLE_H
-    // The last line belongs to the note, or to the button that shows the rest.
-    let rows = std.f32.floor((free - SMALL_H) / PORT_H)
-    if rows > 1.0 { rows.to_u64() } else { 1 }
-}
-
 priv fn port_row(mut v: ui.View<Msg>, s: Snapshot, row: u64, port: Port) {
     let p = s.palette
     let asking = s.confirm == .Some(.StopPort { port: port.number, pid: port.pid }) && row < s.dev_ports.len()
@@ -244,7 +211,7 @@ priv fn port_row(mut v: ui.View<Msg>, s: Snapshot, row: u64, port: Port) {
 
 priv fn ports_section(mut v: ui.View<Msg>, s: Snapshot) {
     let p = s.palette
-    v.col("ports", ui.Box { h: .Fill }) { mut v =>
+    v.col("ports", ui.Box {}) { mut v =>
         v.row("head", ui.Box { h: .Fixed(TITLE_H), align: .Center, pad: ui.Insets { right: 6.0 } }) { mut v =>
             section_title(mut v, p, .Ports, s.section == .Ports, "")
             let toggle = if s.show_system {
@@ -265,22 +232,8 @@ priv fn ports_section(mut v: ui.View<Msg>, s: Snapshot) {
             }
         }
         let list = s.ports()
-        let cap = ports_capacity(s)
-        if list.len() > 0 && s.dev_ports.is_empty() && cap > 1 { cap -= 1 }
-        let from = window_start(s.row(.Ports), list.len(), cap)
-        let to = std.num.min(from + cap, list.len())
-        for i in from..to {
+        for i in 0..list.len() {
             v.col_at("slot", i, ui.Box {}) { mut v => port_row(mut v, s, i, list[i]) }
-        }
-        if list.len() > cap {
-            let below = list.len() - to
-            let st = v.style(ui.Style { hover_bg: .Some(wash(p.surface, p.hover, 0.45)), radius: 6.0, focus_for: v.scope_id().child("more"), pad: ui.Insets { left: RAIL_W + ROW_GAP } })
-            v.row("more", ui.Box { h: .Fixed(24.0), gap: ROW_GAP, align: .Center, style: st }) { mut v =>
-                v.on_click(.MorePorts(if below > 0 { cap.to_i64() } else { -cap.to_i64() }))
-                v.describe_label("Show more ports")
-                icon(mut v, "icon", if below > 0 { noctalia_ui.ICON_CHEVRON_DOWN } else { noctalia_ui.ICON_ARROW_UP }, 12.0, p.on_surface_variant)
-                write(mut v, "text", if below > 0 { "$below more" } else { "Back to the top" }, 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
-            }
         }
     }
 }
@@ -395,14 +348,13 @@ priv fn bluetooth_section(mut v: ui.View<Msg>, s: Snapshot) {
     let p = s.palette
     let n = s.devices.len()
     v.col("bluetooth", ui.Box {}) { mut v =>
-        section_title(mut v, p, .Bluetooth, s.section == .Bluetooth, if n > DEVICES_SHOWN { "${s.row(.Bluetooth) + 1} of $n" } else { "" })
+        section_title(mut v, p, .Bluetooth, s.section == .Bluetooth, if n > 0 { "${s.row(.Bluetooth) + 1} of $n" } else { "" })
         if !(s.devices_load is .Ready) {
             let _ = load_note(mut v, p, s.devices_load)
         } else if n == 0 {
             note(mut v, p, "none", noctalia_ui.ICON_BLUETOOTH, "No paired devices", false)
         }
-        let from = window_start(s.row(.Bluetooth), n, DEVICES_SHOWN)
-        for i in from..std.num.min(from + DEVICES_SHOWN, n) {
+        for i in 0..n {
             v.col_at("slot", i, ui.Box {}) { mut v => device_row(mut v, s, i, s.devices[i]) }
         }
     }
@@ -623,8 +575,61 @@ priv fn bind_keys(mut v: ui.View<Msg>) {
     v.key(.Escape, plain, .Back)
 }
 
+/// Scrolls the left or right column just enough so the active row stays visible.
+fn reveal_selected(mut w: ui.Scene<Msg>, mut s: Snapshot) -> bool {
+    if !s.reveal_needed { return false }
+    let body = ui.key("root").child("body")
+    let target: Option<(ui.Id, ui.Id)> = match s.section {
+        .Attention => .None
+        .Audio => {
+            let col = body.child("left")
+            .Some((col, col.child("audio").child("slot").index(s.row(.Audio))))
+        }
+        .Ports => {
+            let col = body.child("left")
+            .Some((col, col.child("ports").child("slot").index(s.row(.Ports))))
+        }
+        .Desktop => {
+            let col = body.child("right")
+            let key = match s.row(.Desktop) {
+                0 => "mode"
+                1 => "caffeine"
+                2 => "dnd"
+                3 => "power"
+                _ => "scanout"
+            }
+            .Some((col, col.child("desktop").child(key)))
+        }
+        .Bluetooth => {
+            let col = body.child("right")
+            .Some((col, col.child("bluetooth").child("slot").index(s.row(.Bluetooth))))
+        }
+        .Ai => {
+            let col = body.child("right")
+            let r = s.row(.Ai)
+            let row_id = if r == 0 { col.child("ai").child("default") } else { col.child("ai").child("slot").index(r - 1) }
+            .Some((col, row_id))
+        }
+    }
+    let .Some((col_id, row_id)) = target else {
+        s.reveal_needed = false
+        return false
+    }
+    match noctalia_ui.reveal_child(mut w, mut s, col_id, row_id, 8.0, draw, on) {
+        .Some(moved) => {
+            s.reveal_needed = false
+            moved
+        }
+        .None => {
+            s.reveal_needed = false
+            false
+        }
+    }
+}
+
 pub fn draw(s: Snapshot, mut v: ui.View<Msg>) {
     let p = s.palette
+    let left_w = std.num.clamp(v.width() * 0.56, 360.0, 620.0)
     let root = v.style(ui.Style { bg: .Some(ink(p.surface)), border: .Some(wash(p.surface, p.outline, 0.6)), border_w: 1.0, pad: ui.Insets.all(1.0) })
     let line = v.style(ui.Style.plain().with_bg(wash(p.surface, p.outline, 0.38)).with_corners(.Sharp))
     v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
@@ -632,14 +637,14 @@ pub fn draw(s: Snapshot, mut v: ui.View<Msg>) {
         hairline(mut v, p, "header_rule")
         if alert_cells(s) > 0 { attention_strip(mut v, s) }
         v.row("body", ui.Box { h: .Fill }) { mut v =>
-            v.col("left", ui.Box { w: .Fixed(LEFT_W), h: .Fill, pad: ui.Insets.xy(PAD_X, COLUMN_PAD) }) { mut v =>
+            v.scroll("left", ui.Box { w: .Fixed(left_w), h: .Fill, pad: ui.Insets.xy(PAD_X, COLUMN_PAD) }) { mut v =>
                 audio_section(mut v, s)
                 section_rule(mut v, p, "rule")
                 ports_section(mut v, s)
             }
             v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
             v.decorative()
-            v.col("right", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD_X, COLUMN_PAD) }) { mut v =>
+            v.scroll("right", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD_X, COLUMN_PAD) }) { mut v =>
                 desktop_section(mut v, s)
                 section_rule(mut v, p, "rule_bluetooth")
                 bluetooth_section(mut v, s)

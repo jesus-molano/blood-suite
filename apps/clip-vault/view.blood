@@ -61,6 +61,8 @@ priv fn bind_shortcuts(s: AppState, mut v: ui.View<Msg>) {
     noctalia_ui.bind_ctrl(mut v, 'k', .Move { delta: -1 })
     noctalia_ui.bind_ctrl(mut v, 'n', .Move { delta: 1 })
     noctalia_ui.bind_ctrl(mut v, 'p', .Move { delta: -1 })
+    noctalia_ui.bind_ctrl(mut v, 'd', .ScrollPreview { delta: 240 })
+    noctalia_ui.bind_ctrl(mut v, 'u', .ScrollPreview { delta: -240 })
     noctalia_ui.bind_slash(mut v, .FocusSearch)
 
     // Single-key navigation and actions (yield to the focused search field automatically).
@@ -68,6 +70,10 @@ priv fn bind_shortcuts(s: AppState, mut v: ui.View<Msg>) {
     v.key(.Char { ch: '2' }, ui.Mods {}, .SwitchTab { tab: .Transform })
     v.key(.Char { ch: 'j' }, ui.Mods {}, .Move { delta: 1 })
     v.key(.Char { ch: 'k' }, ui.Mods {}, .Move { delta: -1 })
+    v.key(.Char { ch: 'J' }, ui.Mods { shift: true }, .ScrollPreview { delta: 120 })
+    v.key(.Char { ch: 'J' }, ui.Mods {}, .ScrollPreview { delta: 120 })
+    v.key(.Char { ch: 'K' }, ui.Mods { shift: true }, .ScrollPreview { delta: -120 })
+    v.key(.Char { ch: 'K' }, ui.Mods {}, .ScrollPreview { delta: -120 })
     v.key(.Char { ch: 'd' }, ui.Mods {}, .Move { delta: PAGE_JUMP.to_i64() })
     v.key(.Char { ch: 'u' }, ui.Mods {}, .Move { delta: -(PAGE_JUMP.to_i64()) })
     v.key(.Char { ch: 'g' }, ui.Mods {}, .JumpTop)
@@ -226,8 +232,12 @@ priv fn draw_snippets_tab(s: AppState, mut v: ui.View<Msg>) {
         }
 
         // Asymmetric two-pane split: flat hairline list left | full monospace preview right.
+        let left_w = std.num.clamp(v.width() * 0.38, 220.0, 360.0)
+        let title_max = std.num.max(((left_w - 86.0) / 7.2).to_u64(), 14u64)
+        let prev_max = std.num.max(((left_w - 30.0) / 6.8).to_u64(), 18u64)
+        let p_title_max = std.num.max(((v.width() - left_w - 110.0) / 7.8).to_u64(), 20u64)
         v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scroll("snip_list", ui.Box { w: .Fixed(298.0), h: .Fill }) { mut v =>
+            v.scroll("snip_list", ui.Box { w: .Fixed(left_w), h: .Fill }) { mut v =>
                 if s.filtered.is_empty() {
                     let empty_st = v.style(ui.Style {
                         pad: ui.Insets.all(16.0)
@@ -269,10 +279,10 @@ priv fn draw_snippets_tab(s: AppState, mut v: ui.View<Msg>) {
                                     pad: ui.Insets { left: 12.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
                                 }) { mut v =>
                                     v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                        v.text("t", truncate_chars(sn.title, 28), if active { title_on } else { title_off })
+                                        v.text("t", truncate_chars(sn.title, title_max), if active { title_on } else { title_off })
                                         v.text("g", sn.group, if active { group_st } else { group_dim })
                                     }
-                                    v.text("p", snippet_preview_line(sn.body, 36), sub_st)
+                                    v.text("p", snippet_preview_line(sn.body, prev_max), sub_st)
                                 }
                             }
                             v.rect("hr", ui.Box { style: hr_st, w: .Fill, h: .Fixed(1.0) })
@@ -293,7 +303,7 @@ priv fn draw_snippets_tab(s: AppState, mut v: ui.View<Msg>) {
                 if s.selected_snippet() is .Some(sn) {
                     v.col("p_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                         v.row("p_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                            label_text(mut v, "p_title", truncate_chars(sn.title, 44), 14.5, noctalia_ui.FACE_TITLE, rgb(p.on_surface))
+                            label_text(mut v, "p_title", truncate_chars(sn.title, p_title_max), 14.5, noctalia_ui.FACE_TITLE, rgb(p.on_surface))
                             label_text(mut v, "p_grp", sn.group, 11.0, noctalia_ui.FACE_DIGITS, rgb(p.primary))
                         }
                         if !sn.note.is_empty() {
@@ -313,7 +323,7 @@ priv fn draw_snippets_tab(s: AppState, mut v: ui.View<Msg>) {
                         pad: ui.Insets.all(12.0)
                     })
                     v.scroll("p_code", ui.Box { style: well_st, w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
-                        draw_code_lines(mut v, p, sn.body, 40)
+                        draw_code_lines(mut v, p, sn.body, 200)
                     }
                     v.row("p_actions", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
                         v.row("a_copy", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
@@ -388,6 +398,10 @@ priv fn draw_transform_tab(s: AppState, mut v: ui.View<Msg>) {
             bg: .Some(subtle_surface(p))
             pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
         })
+        let raw_max = std.num.max(((v.width() - 210.0) / 7.0).to_u64(), 24u64)
+        let left_w = std.num.clamp(v.width() * 0.36, 210.0, 340.0)
+        let lbl_max = std.num.max(((left_w - 58.0) / 7.2).to_u64(), 14u64)
+        let hint_max = std.num.max(((left_w - 30.0) / 6.6).to_u64(), 18u64)
         v.row("src_bar", ui.Box { style: src_st, w: .Fill, h: .Fixed(38.0), gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.row("src_left", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
                 let tag_bg = mix(p.surface, p.primary, 0.16)
@@ -406,7 +420,7 @@ priv fn draw_transform_tab(s: AppState, mut v: ui.View<Msg>) {
                 } else if s.clipboard_raw.trim().is_empty() {
                     "No text in the clipboard · press r to reload"
                 } else {
-                    truncate_chars(to_single_line(s.clipboard_raw), 62)
+                    truncate_chars(to_single_line(s.clipboard_raw), raw_max)
                 }
                 let raw_col = if !s.clipboard_err.is_empty() { rgb(p.error) } else { rgb(p.on_surface_variant) }
                 label_text(mut v, "raw_sample", raw_line, 11.5, noctalia_ui.FACE_DIGITS, raw_col)
@@ -427,7 +441,7 @@ priv fn draw_transform_tab(s: AppState, mut v: ui.View<Msg>) {
 
         // Asymmetric two-pane split: transforms left | live preview right
         v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scroll("tx_list", ui.Box { w: .Fixed(266.0), h: .Fill }) { mut v =>
+            v.scroll("tx_list", ui.Box { w: .Fixed(left_w), h: .Fill }) { mut v =>
                 if s.analysis.items.is_empty() {
                     v.col("empty_tx", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.all(16.0) }) { mut v =>
                         label_text(mut v, "et1", "Clipboard is empty", 13.0, noctalia_ui.FACE_STRONG, rgb(p.on_surface))
@@ -464,10 +478,10 @@ priv fn draw_transform_tab(s: AppState, mut v: ui.View<Msg>) {
                                     pad: ui.Insets { left: 12.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
                                 }) { mut v =>
                                     v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                        v.text("l", truncate_chars(tx.label, 28), if active { lbl_on } else { lbl_off })
+                                        v.text("l", truncate_chars(tx.label, lbl_max), if active { lbl_on } else { lbl_off })
                                         if tx.recommended { v.text("rec", "auto", rec_st) }
                                     }
-                                    v.text("h", truncate_chars(tx.hint, 34), hint_st)
+                                    v.text("h", truncate_chars(tx.hint, hint_max), hint_st)
                                 }
                             }
                             v.rect("hr", ui.Box { style: hr_st, w: .Fill, h: .Fixed(1.0) })
@@ -521,7 +535,7 @@ priv fn draw_transform_tab(s: AppState, mut v: ui.View<Msg>) {
                         pad: ui.Insets.all(12.0)
                     })
                     v.scroll("tp_code", ui.Box { style: well_st, w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
-                        draw_code_lines(mut v, p, tx.output, 44)
+                        draw_code_lines(mut v, p, tx.output, 200)
                     }
                     v.row("tp_actions", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
                         v.row("ta_copy", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
@@ -549,8 +563,8 @@ priv fn draw_footer(s: AppState, mut v: ui.View<Msg>) {
     })
     v.row("footer", ui.Box { style: ft_st, w: .Fill, h: .Fixed(30.0), gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
         let keys = match s.tab {
-            .Snippets => "1/2 tabs · / search · j/k move · Enter copy · y stay · x share · Esc/q"
-            .Transform => "1/2 tabs · j/k move · Enter copy · y stay · r reload · x share · Esc/q"
+            .Snippets => "1/2 tabs · / search · j/k move · J/K preview · Enter copy · y stay · x share · Esc/q"
+            .Transform => "1/2 tabs · j/k move · J/K preview · Enter copy · y stay · r reload · x share · Esc/q"
         }
         label_text(mut v, "keys", keys, 10.5, noctalia_ui.FACE_DIGITS, rgb(p.on_surface_variant))
         if !s.toast.is_empty() {

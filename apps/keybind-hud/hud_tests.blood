@@ -163,12 +163,12 @@ test "Run only chooses entries that have an action" {
     assert s.chosen == "hl.dsp.focus({direction = \"left\"})"
 }
 
-test "scroll_for keeps the selection inside the list" {
-    assert scroll_for(0, 0.0) == 0.0
-    assert scroll_for(2, 300.0) == 2.0 * ROW_PITCH
-    let y = scroll_for(20, 0.0)
+test "scroll_for_height keeps the selection inside the list" {
+    assert scroll_for_height(0, 0.0, LIST_H) == 0.0
+    assert scroll_for_height(2, 300.0, LIST_H) == 2.0 * ROW_PITCH
+    let y = scroll_for_height(20, 0.0, LIST_H)
     assert 20.0 * ROW_PITCH + ROW_H == y + LIST_H
-    assert scroll_for(20, y) == y
+    assert scroll_for_height(20, y, LIST_H) == y
 }
 
 priv fn palette_json(root: str, surface: str) -> str {
@@ -345,7 +345,7 @@ test "typing, arrows, Tab and Enter work while the search field has the focus" {
     assert s.selected == 20
     assert sync_scroll(mut w, mut s)
     let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
-    assert w.scroll_of(list_id()) == scroll_for(20, 0.0)
+    assert w.scroll_of(list_id()) == scroll_for_height(20, 0.0, LIST_H)
     w.input_with(mut s, .Commit { text: "Row 7" }, draw, on)
     assert s.query == "Row 7"
     assert s.entries[s.shown[0]].description == "Row 7"
@@ -545,21 +545,60 @@ test "navigation mode handles j/k/d/u/g/G/h/l/arrows/1-6, slash and q" {
     assert w.quit
 }
 
-test "parse_cli handles toggle, window, list, screenshot, help and invalid flags" {
-    assert parse_cli([]) == .Ok(.Panel { standard: false, toggle: false })
-    assert parse_cli(["--window"]) == .Ok(.Panel { standard: true, toggle: false })
-    assert parse_cli(["--toggle"]) == .Ok(.Panel { standard: false, toggle: true })
-    assert parse_cli(["--window", "--toggle"]) == .Ok(.Panel { standard: true, toggle: true })
-    assert parse_cli(["--toggle", "--window"]) == .Ok(.Panel { standard: true, toggle: true })
+test "parse_cli handles toggle, window, overlay, list, screenshot, help and invalid flags" {
+    assert parse_cli([]) == .Ok(.Panel { overlay: false, toggle: false })
+    assert parse_cli(["--window"]) == .Ok(.Panel { overlay: false, toggle: false })
+    assert parse_cli(["--overlay"]) == .Ok(.Panel { overlay: true, toggle: false })
+    assert parse_cli(["--toggle"]) == .Ok(.Panel { overlay: false, toggle: true })
+    assert parse_cli(["--window", "--toggle"]) == .Ok(.Panel { overlay: false, toggle: true })
+    assert parse_cli(["--overlay", "--toggle"]) == .Ok(.Panel { overlay: true, toggle: true })
+    assert parse_cli(["--toggle", "--window"]) == .Ok(.Panel { overlay: false, toggle: true })
     assert parse_cli(["--list"]) == .Ok(.List)
     assert parse_cli(["--screenshot", "out.png"]) == .Ok(.Screenshot { path: "out.png", query: DEMO_QUERY })
     assert parse_cli(["--screenshot", "out.png", "ghostty"]) == .Ok(.Screenshot { path: "out.png", query: "ghostty" })
     assert parse_cli(["--help"]) == .Ok(.Help)
     assert parse_cli(["--toggle", "--toggle"]).is_err()
+    assert parse_cli(["--window", "--overlay"]).is_err()
     assert parse_cli(["--toggle", "--list"]).is_err()
     assert parse_cli(["--screenshot"]).is_err()
     assert parse_cli(["--screenshot", "a.png", "q", "extra"]).is_err()
-    assert parse_cli(["--nope"]) == .Err("Usage: keybind-hud [--window] [--toggle] | --list | --screenshot PATH.png [FILTER] | --help")
+    assert parse_cli(["--nope"]) == .Err("Usage: keybind-hud [--window] [--overlay] [--toggle] | --list | --screenshot PATH.png [FILTER] | --help")
+}
+
+test "sync_scroll preserves user wheel scroll and adapts keyboard reveal to resized viewport" {
+    let entries: Vec<Entry> = []
+    for i in 0..40 { entries.push(Entry { chips: ["Alt"], description: "Row $i", category: .Windows, action: "hl.dsp.n$i()" }) }
+    let s = State.new(entries, .Live, cachy_kit.Palette {})
+    let shell = ui.FakeShell {}
+    let w = open_scene(s, mut shell)
+    let .Some(area) = w.rect_of(list_id()) else { fail NotFound {} }
+    assert area.h == LIST_H
+    // Direct wheel scrolling must not be reverted by sync_scroll.
+    w.input_with(mut s, .Wheel { x: area.x + area.w * 0.5, y: area.y + area.h * 0.5, dy: 120.0, precise: true }, draw, on)
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.scroll_of(list_id()) == 120.0
+    assert !sync_scroll(mut w, mut s)
+    assert w.scroll_of(list_id()) == 120.0
+
+    // Resizing smaller and larger updates list height and keeps footer inside bounds.
+    let sizes: [(f32, f32); 2] = [(640.0, 420.0), (1100.0, 760.0)]
+    for (vw, vh) in sizes {
+        w.input_with(mut s, .Resize { width: vw, height: vh }, draw, on)
+        let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+        let .Some(list_r) = w.rect_of(list_id()) else { fail NotFound {} }
+        let .Some(foot_r) = w.rect_of(ui.key("root").child("footer")) else { fail NotFound {} }
+        assert foot_r.y + foot_r.h <= vh + 0.5
+        assert list_r.y + list_r.h <= foot_r.y + 0.5
+    }
+    // Keyboard reveal uses the actual resized height.
+    w.input_with(mut s, .Resize { width: 640.0, height: 420.0 }, draw, on)
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(small_area) = w.rect_of(list_id()) else { fail NotFound {} }
+    assert small_area.h < LIST_H
+    s.selected = 0
+    for _ in 0..10 { w.input_with(mut s, .Key { key: .Down }, draw, on) }
+    let _ = sync_scroll(mut w, mut s)
+    assert w.scroll_of(list_id()) == scroll_for_height(10, 120.0, small_area.h)
 }
 
 test "english key labels, categories and tabs" {

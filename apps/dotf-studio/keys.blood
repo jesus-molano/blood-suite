@@ -102,17 +102,20 @@ priv fn State.areas(s: State, page: u64) -> Vec<ui.Id> {
     [root.child("tables").child("bundles").child("list"), root.child("tables").child("plugins").child("list")]
 }
 
-/// Scrolls `id` by `dy`, or returns `.None` while it is not on screen. The scene only scrolls from
-/// input, so this sends a wheel turn over the area and then takes the pointer away from it.
+/// Scrolls `id` by `dy`, or returns `.None` while it is not on screen.
 priv fn wheel(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id, dy: f32) -> Option<bool> {
-    let r = w.rect_of(id)?
-    let before = w.scroll_of(id)
-    w.input_with(mut s, .Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy, precise: true }, draw, on)
-    w.input_with(mut s, .Move { x: -1.0, y: -1.0 }, draw, on)
-    .Some(w.scroll_of(id) != before)
+    noctalia_ui.scroll_by(mut w, mut s, id, dy, draw, on)
 }
 
 priv fn reveal(mut w: ui.Scene<Msg>, mut s: State) {
+    if s.tab == TAB_LOOK {
+        let list = look_id().child("themes")
+        let row = theme_row_id(s.look.selected)
+        if noctalia_ui.reveal_child(mut w, mut s, list, row, 4.0, draw, on).is_some() {
+            s.reveal = false
+        }
+        return
+    }
     let list = if s.tab == TAB_CENTER { page_id().child("lower").child("incoming").child("list") } else { page_id().child("compare").child("files") }
     let row = if s.tab == TAB_CENTER { list.index(s.selected) } else { list.child("file").index(s.selected) }
     let .Some(area) = w.rect_of(list) else { return }

@@ -569,7 +569,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.glide = .Some(Glide { page, ..glide })
         }
         .LeaveField => cmds.focus(ui.Id.none())
-        .Look(m) => update_look(mut s.look, m, mut cmds)
+        .Look(m) => {
+            update_look(mut s.look, m, mut cmds)
+            if m is .Next || m is .Prev || m is .Jump(_) { s.reveal = true }
+        }
         .Do(errand) => s.errand = .Some(errand)
         .Ignore => {}
         .Quit => cmds.quit()

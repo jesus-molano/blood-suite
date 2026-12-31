@@ -19,10 +19,10 @@ pub fn counter(ns: u64) -> str {
 
 /// The tape scale. It lies still at rest; recording fills it up to the real elapsed time, and a
 /// step of unknown length only sends a short mark along its base line.
-priv fn paint_scale(mut c: ui.canvas.Ctx, p: cachy_kit.Palette, phase: Phase, elapsed: u64) {
+priv fn paint_scale(mut c: ui.canvas.Ctx, p: cachy_kit.Palette, phase: Phase, elapsed: u64, inner_w: f32) {
     let base = SCALE_H - 3.0
     let faint = wash(p.surface, p.on_surface_variant, 0.45)
-    let span = INNER_W - 2.0
+    let span = std.num.max(inner_w - 2.0, 1.0)
     let done = std.num.min(elapsed, TAPE_NS).to_f32() / TAPE_NS.to_f32()
     for i in 0..=TICKS {
         let at = i.to_f32() / TICKS.to_f32()
@@ -73,6 +73,7 @@ priv fn band(mut v: ui.View<Msg>, s: Session) {
     } else {
         Option<str>.None
     }
+    let inner_w = std.num.max(v.width() - 32.0, 200.0)
     v.col("band", ui.Box { h: .Fixed(52.0), gap: 4.0 }) { mut v =>
         v.row("status", ui.Box { h: .Fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
             if mark is .Some(glyph) { icon(mut v, glyph, 14.0, loud) }
@@ -80,7 +81,7 @@ priv fn band(mut v: ui.View<Msg>, s: Session) {
             v.space()
             write(mut v, "time", right, 12.0, noctalia_ui.FACE_BODY, if busy { p.on_surface } else { p.on_surface_variant })
         }
-        v.canvas("scale", ui.Size { w: INNER_W, h: SCALE_H }) { mut c, _ => paint_scale(mut c, p, s.phase, elapsed) }
+        v.canvas("scale", ui.Size { w: inner_w, h: SCALE_H }) { mut c, _ => paint_scale(mut c, p, s.phase, elapsed, inner_w) }
     }
 }
 

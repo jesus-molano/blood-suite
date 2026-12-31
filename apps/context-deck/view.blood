@@ -3,8 +3,8 @@
 /// theme and system font rather than live Noctalia palette tokens and shared `noctalia_ui` faces.
 namespace context_deck
 
-pub const PANEL_W: f32 = 540.0
-pub const PANEL_H: f32 = 740.0
+pub const PANEL_W: f32 = 560.0
+pub const PANEL_H: f32 = 680.0
 
 /// Stable `ui.Id` of the note text field for initial focus and keyboard routing.
 pub fn note_field_id() -> ui.Id {
@@ -221,7 +221,7 @@ priv fn header(mut v: ui.View<Msg>, s: DeckState) {
     }
 }
 
-priv fn shot_card(mut v: ui.View<Msg>, s: DeckState, ix: u64) {
+priv fn shot_card(mut v: ui.View<Msg>, s: DeckState, ix: u64, thumb_w: f32) {
     let p = s.palette
     let shot = s.shots[ix]
     let nav_focused = !s.editing_note && s.nav_target == .Some(.Shot(ix))
@@ -257,7 +257,7 @@ priv fn shot_card(mut v: ui.View<Msg>, s: DeckState, ix: u64) {
         })
         v.row("well", ui.Box { w: .Fill, h: .Fixed(THUMB_BOX_H_PT), align: .Center, justify: .Center, style: well_st }) { mut v =>
             if !shot.image_id.is_none() {
-                let pt = fit_thumb_pt(shot.thumb_w, shot.thumb_h, THUMB_BOX_W_PT, THUMB_BOX_H_PT)
+                let pt = fit_thumb_pt(shot.thumb_w, shot.thumb_h, thumb_w, THUMB_BOX_H_PT)
                 let img_st = v.style(ui.Style { radius: 4.0 })
                 v.image_styled("thumb", pt, shot.image_id, img_st)
             } else {
@@ -294,10 +294,11 @@ priv fn shots_section(mut v: ui.View<Msg>, s: DeckState) {
                 write(mut v, "empty", "No PNG screenshots in ~/Pictures/Screenshots.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
             }
         } else {
+            let thumb_w = std.num.max((v.width() - 32.0 - 10.0) / 2.0 - 14.0, 160.0)
             let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
             v.grid("grid", ui.Box { gap: 10.0 }, cols) { mut v =>
                 for i in 0..s.shots.len() {
-                    shot_card(mut v, s, i)
+                    shot_card(mut v, s, i, thumb_w)
                 }
             }
             if !s.shot_warning.is_empty() {
@@ -447,7 +448,8 @@ priv fn markdown_section(mut v: ui.View<Msg>, s: DeckState, md: str, pieces: u64
                 if md.is_empty() {
                     write(mut v, "empty", "Select screenshots, add snippets, or write a note to generate Markdown.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
                 } else {
-                    let pv = preview_lines(md, 8, 72)
+                    let preview_cols = std.num.max(((v.width() - 56.0) / 6.3).to_u64(), 40u64)
+                    let pv = preview_lines(md, 16, preview_cols)
                     for i in 0..pv.lines.len() {
                         let line = pv.lines[i]
                         let rgb = preview_line_color(p, line)

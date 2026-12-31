@@ -1,0 +1,56 @@
+/// Shared scroll helpers over `ui.Scene` layout rects and precise wheel input.
+namespace noctalia_ui
+
+/// Scrolls `scroll_id` by `dy` logical points using the center of its last laid-out rect.
+/// Returns `.None` when `scroll_id` is not currently laid out, otherwise whether the offset moved.
+@inline
+pub fn scroll_by<S, Msg: std.Clone + std.Storable>(
+    mut w: ui.Scene<Msg>,
+    mut s: S,
+    scroll_id: ui.Id,
+    dy: f32,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> Option<bool> {
+    let .Some(area) = w.rect_of(scroll_id) else { return .None }
+    if dy == 0.0 { return .Some(false) }
+    let before = w.scroll_of(scroll_id)
+    w.input_with(mut s, .Wheel { x: area.x + area.w * 0.5, y: area.y + area.h * 0.5, dy, precise: true }, draw, on)
+    // Clear the synthetic pointer position so wheel scrolling never leaves a ghost hover highlight.
+    w.input_with(mut s, .Move { x: -1.0, y: -1.0 }, draw, on)
+    .Some(w.scroll_of(scroll_id) != before)
+}
+
+/// Scrolls `scroll_id` just enough so `child_id` sits inside it with `pad_pt` breathing room.
+/// Returns `.None` when either node is not laid out, otherwise whether the offset moved.
+@inline
+pub fn reveal_child<S, Msg: std.Clone + std.Storable>(
+    mut w: ui.Scene<Msg>,
+    mut s: S,
+    scroll_id: ui.Id,
+    child_id: ui.Id,
+    pad_pt: f32,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> Option<bool> {
+    let .Some(area) = w.rect_of(scroll_id) else { return .None }
+    let .Some(row) = w.rect_of(child_id) else { return .None }
+    let above = row.y - (area.y + pad_pt)
+    let below = (row.y + row.h) - (area.y + area.h - pad_pt)
+    let dy = if above < 0.0 { above } else if below > 0.0 { below } else { return .Some(false) }
+    scroll_by(mut w, mut s, scroll_id, dy, draw, on)
+}
+
+/// Scrolls `scroll_id` to `target_y` logical points relative to its current offset.
+@inline
+pub fn scroll_to<S, Msg: std.Clone + std.Storable>(
+    mut w: ui.Scene<Msg>,
+    mut s: S,
+    scroll_id: ui.Id,
+    target_y: f32,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> Option<bool> {
+    let dy = target_y - w.scroll_of(scroll_id)
+    scroll_by(mut w, mut s, scroll_id, dy, draw, on)
+}

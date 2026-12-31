@@ -46,6 +46,7 @@ pub struct State {
     pub dirty: bool = false
     pub notice: str = ""
     pub pending_copy: Option<str> = .None
+    pub reveal_active: bool = false
     pub quit_requested: bool = false
     pub icons_ok: bool = true
     pub screenshot_mode: bool = false
@@ -153,6 +154,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.active = index
                 s.editing = edit
                 s.notice = ""
+                s.reveal_active = true
                 focus_active(s, mut cmds)
             }
         }
@@ -160,6 +162,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if s.active > 0 {
                 s.active -= 1
                 s.notice = ""
+                s.reveal_active = true
                 focus_active(s, mut cmds)
             }
         }
@@ -167,18 +170,21 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if s.active + 1 < s.lines.len() {
                 s.active += 1
                 s.notice = ""
+                s.reveal_active = true
                 focus_active(s, mut cmds)
             }
         }
         .GoTop => {
             s.active = 0
             s.notice = ""
+            s.reveal_active = true
             focus_active(s, mut cmds)
         }
         .GoBottom => {
             if !s.lines.is_empty() {
                 s.active = s.lines.len() - 1
                 s.notice = ""
+                s.reveal_active = true
                 focus_active(s, mut cmds)
             }
         }
@@ -208,6 +214,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.editing = true
             s.dirty = true
             s.notice = ""
+            s.reveal_active = true
             s.recompute()
             focus_active(s, mut cmds)
         }
@@ -236,6 +243,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.recompute()
             }
             s.notice = ""
+            s.reveal_active = true
             focus_active(s, mut cmds)
         }
         .UndoDelete => {
@@ -260,6 +268,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
             s.dirty = true
             s.notice = "Line restored"
+            s.reveal_active = true
             s.recompute()
             focus_active(s, mut cmds)
             cmds.after(std.time.millis(1800), .ClearNotice)

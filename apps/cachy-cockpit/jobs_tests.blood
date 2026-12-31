@@ -158,7 +158,6 @@ test "wishes report commands that cannot start" {
         assert q.lane[0].argv == ["pactl", "set-sink-volume", "hdmi1", "40%"]
         assert q.lane[1].argv == ["pactl", "set-source-mute", "mic", "1"]
         q.lane = []
-        assert !copy_detached("text")
         q.close()
     }
 }

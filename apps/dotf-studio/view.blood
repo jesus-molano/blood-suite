@@ -157,10 +157,10 @@ priv fn step_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, step: Step)
     }
 }
 
-priv fn progress(mut v: ui.View<Msg>, s: State) {
+priv fn progress(mut v: ui.View<Msg>, s: State, width: f32) {
     let p = s.palette
     let empty = s.run.steps.is_empty()
-    v.col("progress", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 6.0 }) { mut v =>
+    v.col("progress", ui.Box { w: .Fixed(width), h: .Fill, gap: 6.0 }) { mut v =>
         v.row("head", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
             write(mut v, "title", if empty { "Checks" } else { clip(s.run.title, 22) }, 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
             v.space()
@@ -246,10 +246,11 @@ priv fn center_tab(mut v: ui.View<Msg>, s: State) {
     actions(mut v, s)
     let notice = s.ahead_notice()
     if !notice.is_empty() { write(mut v, "ahead", notice, 12.0, noctalia_ui.FACE_BODY, p.tertiary) }
+    let progress_w = std.num.clamp(v.width() * 0.33, 250.0, 360.0)
     v.row("lower", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
         incoming(mut v, s)
         divider(mut v, p, "split")
-        progress(mut v, s)
+        progress(mut v, s, progress_w)
     }
 }
 
@@ -258,7 +259,10 @@ priv fn center_tab(mut v: ui.View<Msg>, s: State) {
 const MONO: f32 = 12.0
 /// Width of the diff's line numbers and mark, gaps and padding included.
 const GUTTER: f32 = 104.0
-const FILES_W: f32 = 270.0
+
+priv fn files_w(width: f32) -> f32 {
+    std.num.clamp(width * 0.25, 200.0, 280.0)
+}
 
 /// How many monospace columns fit in `width` points.
 priv fn columns(mut v: ui.View<Msg>, width: f32) -> u64 {
@@ -357,7 +361,8 @@ priv fn git_label(f: RepoFile) -> str {
 
 priv fn file_list(mut v: ui.View<Msg>, s: State) {
     let p = s.palette
-    v.scroll("files", ui.Box { w: .Fixed(FILES_W), h: .Fill, gap: 3.0 }) { mut v =>
+    let list_w = files_w(v.width())
+    v.scroll("files", ui.Box { w: .Fixed(list_w), h: .Fill, gap: 3.0 }) { mut v =>
         write(mut v, "live", "On this machine", 13.0, noctalia_ui.FACE_TITLE, p.on_surface)
         for i in 0..s.changes.len() {
             let c = s.changes[i]
@@ -408,7 +413,7 @@ priv fn diff_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, line: DiffL
 
 priv fn diff_body(mut v: ui.View<Msg>, s: State, title: str, about: str, d: FileDiff) {
     let p = s.palette
-    let cols = columns(mut v, v.width() - 2.0 * SIDE - FILES_W - 41.0 - GUTTER)
+    let cols = columns(mut v, v.width() - 2.0 * SIDE - files_w(v.width()) - 41.0 - GUTTER)
     v.row("head", ui.Box { gap: 12.0 }) { mut v =>
         v.col("names", ui.Box { gap: 3.0 }) { mut v =>
             let name = wrap(title, 64)
@@ -504,8 +509,9 @@ priv fn config_tab(mut v: ui.View<Msg>, s: State) {
         return
     }
     write(mut v, "about", "Configuration declared in dotfiles.toml and host.toml. Read-only: it does not check what is installed.", 12.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+    let bundles_w = std.num.clamp(v.width() * 0.28, 210.0, 300.0)
     v.row("tables", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
-        v.col("bundles", ui.Box { w: .Fixed(300.0), h: .Fill, gap: 8.0 }) { mut v =>
+        v.col("bundles", ui.Box { w: .Fixed(bundles_w), h: .Fill, gap: 8.0 }) { mut v =>
             write(mut v, "title", "Bundles", 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
             hairline(mut v, p, "rule")
             v.scroll("list", ui.Box { h: .Fill }) { mut v =>
@@ -552,7 +558,8 @@ priv fn message_field(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, subje
 
 /// Everything the plan will touch. Long paths wrap: nothing is cut before confirming.
 priv fn dialog_list(mut v: ui.View<Msg>, p: cachy_kit.Palette, rows: Vec<str>) {
-    let cols = columns(mut v, 536.0 - 22.0)
+    let panel_w = std.num.min(580.0, std.num.max(v.width() - 48.0, 320.0))
+    let cols = columns(mut v, panel_w - 66.0)
     let lines: Vec<(str, bool)> = []
     for row in rows {
         let parts = wrap(row, cols)
@@ -595,7 +602,8 @@ priv fn dialog(mut v: ui.View<Msg>, p: cachy_kit.Palette, title: str, about: str
                 overlay: true, bg: .Some(ink(p.surface_variant)), border: .Some(ink(p.outline)), border_w: 1.0
                 radius: 14.0, pad: ui.Insets.all(22.0)
             })
-            v.col("panel", ui.Box { w: .Fixed(580.0), gap: 13.0, style: st }) { mut v =>
+            let panel_w = std.num.min(580.0, std.num.max(v.width() - 48.0, 320.0))
+            v.col("panel", ui.Box { w: .Fixed(panel_w), gap: 13.0, style: st }) { mut v =>
                 write(mut v, "title", title, 17.0, noctalia_ui.FACE_TITLE, p.on_surface)
                 write(mut v, "about", about, 13.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
                 body(mut v)

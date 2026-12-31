@@ -245,9 +245,11 @@ test "fuzzy filter matches multi-token queries across title, group, tags, and bo
 // --- CLI parsing ---
 
 test "parse_cli handles run flags, screenshot tabs, help, and rejects bad args" {
-    assert (parse_cli([]) catch { CliError { .. } => .Help }) == .Run { standard: false, toggle: false }
-    assert (parse_cli(["--window", "--toggle"]) catch { CliError { .. } => .Help }) == .Run { standard: true, toggle: true }
-    assert (parse_cli(["--help"]) catch { CliError { .. } => .Run { standard: false, toggle: false } }) == .Help
+    assert (parse_cli([]) catch { CliError { .. } => .Help }) == .Run { overlay: false, toggle: false }
+    assert (parse_cli(["--window", "--toggle"]) catch { CliError { .. } => .Help }) == .Run { overlay: false, toggle: true }
+    assert (parse_cli(["--overlay", "--toggle"]) catch { CliError { .. } => .Help }) == .Run { overlay: true, toggle: true }
+    assert (parse_cli(["--help"]) catch { CliError { .. } => .Run { overlay: false, toggle: false } }) == .Help
+    assert cli_error(["--window", "--overlay"]) == "Cannot combine --window and --overlay"
     assert (parse_cli(["--screenshot", "/tmp/a.png"]) catch { CliError { .. } => .Help })
         == .Screenshot { path: "/tmp/a.png", tab: .Transform }
     assert (parse_cli(["--screenshot", "/tmp/b.png", "snippets"]) catch { CliError { .. } => .Help })
@@ -378,4 +380,42 @@ test "color swatch, JWT warning, and light theme draw cleanly in ui.Scene" {
     let s_jwt = test_state("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig", .Transform)
     step_scene(mut w, s_jwt)
     assert s_jwt.analysis.kind == .Jwt
+}
+
+test "switching to Transform queues reload, list auto-scrolls, preview scrolls, and panes resize" {
+    let s = test_state("line1\nline2\nline3\nline4", .Snippets)
+    let w = ui.Scene.new<Msg>(WIN_W, WIN_H)
+    step_scene(mut w, s)
+
+    send_char(mut w, mut s, 'G')
+    assert s.reveal_list
+    let split = ui.key("root").child("body").child("split")
+    let list_id = split.child("snip_list")
+    let last_row = list_id.child("srow_${s.snippet_sel}")
+    assert noctalia_ui.reveal_child(mut w, mut s, list_id, last_row, 6.0, draw, on) == .Some(true)
+    assert w.scroll_of(list_id) > 0.0
+
+    // Preview scroll binds J/K and Ctrl+D/U.
+    send_key(mut w, mut s, .Char { ch: 'J' }, ui.Mods { shift: true })
+    assert s.preview_scroll == 120
+    send_key(mut w, mut s, .Char { ch: 'K' }, ui.Mods { shift: true })
+    assert s.preview_scroll == 0
+    send_key(mut w, mut s, .Char { ch: 'd' }, ui.Mods { cmd: true })
+    assert s.preview_scroll == 240
+    send_key(mut w, mut s, .Char { ch: 'u' }, ui.Mods { cmd: true })
+    assert s.preview_scroll == 0
+
+    // Switching to Transform queues a fresh clipboard reload.
+    send_char(mut w, mut s, '2')
+    assert s.tab == .Transform
+    assert !s.pending.is_empty() && s.pending[0] == .ReloadClipboard
+
+    // Minimum and expanded viewport sizes lay out both panes without panic.
+    let sizes: [(f32, f32); 2] = [(580.0, 420.0), (1100.0, 760.0)]
+    for (vw, vh) in sizes {
+        let rw = ui.Scene.new<Msg>(vw, vh)
+        step_scene(mut rw, s)
+        assert rw.rect_of(split.child("tx_list")).is_some()
+        assert rw.rect_of(split.child("tx_preview")).is_some()
+    }
 }

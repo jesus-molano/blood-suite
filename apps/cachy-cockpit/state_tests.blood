@@ -1,17 +1,21 @@
 /// What probes do to the state. Key handling is in `view_tests`.
 namespace cachy_cockpit
 
-test "parse_cli handles --window, --toggle, --screenshot, --help and rejects bad args" {
-    assert parse_cli([]) == Cli.Panel { standard: false, toggle: false }
-    assert parse_cli(["--window"]) == Cli.Panel { standard: true, toggle: false }
-    assert parse_cli(["--toggle"]) == Cli.Panel { standard: false, toggle: true }
-    assert parse_cli(["--window", "--toggle"]) == Cli.Panel { standard: true, toggle: true }
-    assert parse_cli(["--toggle", "--window"]) == Cli.Panel { standard: true, toggle: true }
+test "parse_cli handles --window, --overlay, --toggle, --screenshot, --help and rejects bad args" {
+    assert parse_cli([]) == Cli.Panel { overlay: false, toggle: false }
+    assert parse_cli(["--window"]) == Cli.Panel { overlay: false, toggle: false }
+    assert parse_cli(["--overlay"]) == Cli.Panel { overlay: true, toggle: false }
+    assert parse_cli(["--toggle"]) == Cli.Panel { overlay: false, toggle: true }
+    assert parse_cli(["--window", "--toggle"]) == Cli.Panel { overlay: false, toggle: true }
+    assert parse_cli(["--overlay", "--toggle"]) == Cli.Panel { overlay: true, toggle: true }
+    assert parse_cli(["--toggle", "--window"]) == Cli.Panel { overlay: false, toggle: true }
     assert parse_cli(["--screenshot", "/tmp/out.png"]) == Cli.Screenshot("/tmp/out.png")
     assert parse_cli(["--help"]) == Cli.Help
     assert parse_cli(["-h"]) == Cli.Help
     assert parse_cli(["--toggle", "--toggle"]) == Cli.Bad
     assert parse_cli(["--window", "--window"]) == Cli.Bad
+    assert parse_cli(["--window", "--overlay"]) == Cli.Bad
+    assert parse_cli(["--overlay", "--overlay"]) == Cli.Bad
     assert parse_cli(["--screenshot"]) == Cli.Bad
     assert parse_cli(["--screenshot", ""]) == Cli.Bad
     assert parse_cli(["--screenshot", "--toggle"]) == Cli.Bad

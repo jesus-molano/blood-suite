@@ -27,6 +27,7 @@ pub enum Msg {
     SelectSnippet { idx: u64 }
     SelectTransform { idx: u64 }
     Move { delta: i64 }
+    ScrollPreview { delta: i64 }
     JumpTop
     JumpBottom
     CopyAndClose
@@ -60,6 +61,8 @@ pub struct AppState {
     pub toast_is_err: bool = false
     pub toast_gen: u64 = 0
     pub pending: Vec<Action> = []
+    pub reveal_list: bool = false
+    pub preview_scroll: i64 = 0
     pub wants_quit: bool = false
 }
 
@@ -180,6 +183,11 @@ pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     match move msg {
         .SwitchTab { tab } => {
             s.tab = tab
+            s.reveal_list = true
+            s.preview_scroll = 0
+            if tab is .Transform {
+                s.pending.push(.ReloadClipboard)
+            }
             if s.search_focused {
                 s.search_focused = false
                 cmds.focus(ui.Id.none())
@@ -194,25 +202,44 @@ pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
             s.query = text
             s.search_focused = true
             s.snippet_sel = 0
+            s.reveal_list = true
             refilter(mut s)
         }
         .SelectSnippet { idx } => {
-            if idx < s.filtered.len() { s.snippet_sel = idx }
+            if idx < s.filtered.len() {
+                s.snippet_sel = idx
+                s.reveal_list = true
+            }
         }
         .SelectTransform { idx } => {
-            if idx < s.analysis.items.len() { s.transform_sel = idx }
+            if idx < s.analysis.items.len() {
+                s.transform_sel = idx
+                s.reveal_list = true
+            }
         }
-        .Move { delta } => match s.tab {
-            .Snippets => s.snippet_sel = step_index(s.snippet_sel, s.filtered.len(), delta)
-            .Transform => s.transform_sel = step_index(s.transform_sel, s.analysis.items.len(), delta)
+        .Move { delta } => {
+            match s.tab {
+                .Snippets => s.snippet_sel = step_index(s.snippet_sel, s.filtered.len(), delta)
+                .Transform => s.transform_sel = step_index(s.transform_sel, s.analysis.items.len(), delta)
+            }
+            s.reveal_list = true
         }
-        .JumpTop => match s.tab {
-            .Snippets => s.snippet_sel = 0
-            .Transform => s.transform_sel = 0
+        .ScrollPreview { delta } => {
+            s.preview_scroll += delta
         }
-        .JumpBottom => match s.tab {
-            .Snippets => if !s.filtered.is_empty() { s.snippet_sel = s.filtered.len() - 1 }
-            .Transform => if !s.analysis.items.is_empty() { s.transform_sel = s.analysis.items.len() - 1 }
+        .JumpTop => {
+            match s.tab {
+                .Snippets => s.snippet_sel = 0
+                .Transform => s.transform_sel = 0
+            }
+            s.reveal_list = true
+        }
+        .JumpBottom => {
+            match s.tab {
+                .Snippets => if !s.filtered.is_empty() { s.snippet_sel = s.filtered.len() - 1 }
+                .Transform => if !s.analysis.items.is_empty() { s.transform_sel = s.analysis.items.len() - 1 }
+            }
+            s.reveal_list = true
         }
         .CopyAndClose => {
             if s.active_payload() is .Some((text, _)) {

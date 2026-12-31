@@ -1,16 +1,10 @@
 /// The worktrees tab: repositories on the left, and the selected one's files and diff on the right.
 namespace agent_hub
 
-const LIST_W: f32 = 272.0
-/// The right panel, after the list, the vertical rule and the gaps around it.
-const DETAIL_W: f32 = 543.0
 const MONO: f32 = 11.5
 const DIFF_LINE_H: f32 = 17.0
 /// Rows of the file strip; it follows the selected file.
 const STRIP_ROWS: u64 = 4
-/// Characters of `MONO` text that fit in a diff line, and in the path of a file row.
-const DIFF_COLS: u64 = 76
-const PATH_COLS: u64 = 68
 
 /// A row that can be selected, across its whole width.
 priv fn row_style(mut v: ui.View<Msg>, key: str, p: cachy_kit.Palette, on: bool) -> ui.StyleId {
@@ -85,8 +79,8 @@ priv fn repo_group(mut v: ui.View<Msg>, s: Session, worktrees: bool) {
     }
 }
 
-priv fn repo_list(mut v: ui.View<Msg>, s: Session) {
-    v.scroll("repos", ui.Box { w: .Fixed(LIST_W), h: .Fill, gap: 12.0 }) { mut v =>
+priv fn repo_list(mut v: ui.View<Msg>, s: Session, list_w: f32) {
+    v.scroll("repos", ui.Box { w: .Fixed(list_w), h: .Fill, gap: 12.0 }) { mut v =>
         repo_group(mut v, s, true)
         repo_group(mut v, s, false)
     }
@@ -111,7 +105,7 @@ priv fn file_tint(f: ChangedFile, p: cachy_kit.Palette) -> u32 {
 }
 
 /// The files around the selected one.
-priv fn file_strip(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
+priv fn file_strip(mut v: ui.View<Msg>, s: Session, e: RepoEntry, path_cols: u64) {
     let p = s.palette
     let n = e.files.len()
     let rows = std.num.min(n, STRIP_ROWS)
@@ -134,7 +128,7 @@ priv fn file_strip(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
                 v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if shown { "" } else { "No diff" })
                 v.describe_label("${f.xy} ${f.path}")
                 v.row("mark", ui.Box { w: .Fixed(20.0) }) { mut v => write(mut v, "xy", f.xy.trim(), MONO, noctalia_ui.FACE_DIGITS, file_tint(f, p)) }
-                write(mut v, "path", ui.tokens.fit(one_line(f.path), PATH_COLS, .Middle), MONO, noctalia_ui.FACE_DIGITS, if shown { p.on_surface } else { p.on_surface_variant })
+                write(mut v, "path", ui.tokens.fit(one_line(f.path), path_cols, .Middle), MONO, noctalia_ui.FACE_DIGITS, if shown { p.on_surface } else { p.on_surface_variant })
             }
         }
     }
@@ -151,7 +145,7 @@ priv fn DiffLineKind.tint(kind: DiffLineKind, p: cachy_kit.Palette) -> u32 {
     }
 }
 
-priv fn diff_page(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
+priv fn diff_page(mut v: ui.View<Msg>, s: Session, e: RepoEntry, diff_cols: u64) {
     let p = s.palette
     v.scroll("diff", ui.Box { h: .Fill }) { mut v =>
         for i in 0..e.diff_lines.len() {
@@ -161,7 +155,7 @@ priv fn diff_page(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
             // Text paints no background of its own, so each line is a row.
             let st = v.style(ui.Style { bg: if plain { .None } else { .Some(wash(p.surface, fg, 0.10)) } })
             v.row_ix(i, ui.Box { h: .Fixed(DIFF_LINE_H), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
-                write(mut v, "text", ui.tokens.fit(one_line(line.text), DIFF_COLS, .Right), MONO, noctalia_ui.FACE_DIGITS, fg)
+                write(mut v, "text", ui.tokens.fit(one_line(line.text), diff_cols, .Right), MONO, noctalia_ui.FACE_DIGITS, fg)
             }
         }
     }
@@ -182,9 +176,11 @@ priv fn warning(mut v: ui.View<Msg>, s: Session, key: str, text: str, glyph: str
     }
 }
 
-priv fn detail(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
+priv fn detail(mut v: ui.View<Msg>, s: Session, e: RepoEntry, detail_w: f32) {
     let p = s.palette
-    v.col("detail", ui.Box { w: .Fixed(DETAIL_W), h: .Fill, gap: 10.0 }) { mut v =>
+    let diff_cols = std.num.max(((detail_w - 16.0) / 7.0).to_u64(), 36)
+    let path_cols = std.num.max(((detail_w - 40.0) / 7.0).to_u64(), 32)
+    v.col("detail", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
         repo_head(mut v, s, e)
         hairline(mut v, "rule", p)
         if !e.open_error.is_empty() {
@@ -201,10 +197,10 @@ priv fn detail(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
             }, p)
             return
         }
-        file_strip(mut v, s, e)
+        file_strip(mut v, s, e, path_cols)
         let cut = e.cut_notice()
         if !cut.is_empty() { warning(mut v, s, "cut", cut, noctalia_ui.ICON_WARNING, p.tertiary) }
-        diff_page(mut v, s, e)
+        diff_page(mut v, s, e, diff_cols)
     }
 }
 
@@ -234,11 +230,13 @@ fn draw_trees(mut v: ui.View<Msg>, s: Session) {
         return
     }
     let e = s.trees.repos[i]
+    let list_w = std.num.clamp(v.width() * 0.30, 210.0, 320.0)
+    let detail_w = std.num.max(v.width() - 32.0 - list_w - 33.0, 260.0)
     v.row("trees", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
-        repo_list(mut v, s)
+        repo_list(mut v, s, list_w)
         let st = v.style(ui.Style { bg: .Some(ink(p.outline)) })
         v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: st })
-        detail(mut v, s, e)
+        detail(mut v, s, e, detail_w)
     }
     actions(mut v, s, e)
 }

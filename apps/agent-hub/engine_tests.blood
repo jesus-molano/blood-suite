@@ -68,7 +68,7 @@ priv fn settle_chimes(mut q: Engine, mut s: Session, path: str) needs { std.sys.
     }
 }
 
-priv fn run_wishes(mut q: Engine, mut s: Session) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn run_wishes(mut q: Engine, mut s: Session) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let wishes = std.mem.take(mut s.wishes)
     for wish in wishes { q.run(mut s, wish) }
 }
@@ -258,7 +258,7 @@ test "copying and opening a repository leave the conversation alone" {
         assert !s.closing
         assert refused == "Could not run project-session"
         assert copied == "Reply copied"
-        assert std.sys.Fs.read_text("$base/copied")? == "--sensitive:$answer"
+        assert std.sys.Fs.read_text("$base/copied")? == "--type:text/plain;charset=utf-8:--sensitive:$answer"
         assert opened
         assert std.sys.Fs.read_text("$base/opened")? == "$base nvim $base\n"
         assert s.phase == .Answered
@@ -359,5 +359,71 @@ test "chimes are off by default and run only when enabled" {
                 assert !present("$base/played")
             }
         }
+    }
+}
+
+test "resolve_whisper_model respects env override, preferred turbo, active-model, and fallbacks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jarvis-model")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        let data = "$base/data"
+        let state = "$base/state"
+        std.sys.Fs.make_dir_all("$data/whisper.cpp")?
+        std.sys.Fs.make_dir_all("$state/local-dictation")?
+        // Fallback default when nothing exists.
+        assert resolve_whisper_model(base, .Some(data.clone()), .Some(state.clone()), .None) == "$data/whisper.cpp/ggml-large-v3-turbo-q8_0.bin"
+        // Fallback to ggml-base.bin when present.
+        std.sys.Fs.write("$data/whisper.cpp/ggml-base.bin", std.bytes.of_str("b"))?
+        assert resolve_whisper_model(base, .Some(data.clone()), .Some(state.clone()), .None) == "$data/whisper.cpp/ggml-base.bin"
+        // local-dictation active-model selects small over base.
+        std.sys.Fs.write("$data/whisper.cpp/ggml-small.bin", std.bytes.of_str("s"))?
+        std.sys.Fs.write("$state/local-dictation/active-model", std.bytes.of_str("small\n"))?
+        assert resolve_whisper_model(base, .Some(data.clone()), .Some(state.clone()), .None) == "$data/whisper.cpp/ggml-small.bin"
+        // Preferred turbo beats active-model.
+        std.sys.Fs.write("$data/whisper.cpp/ggml-large-v3-turbo-q8_0.bin", std.bytes.of_str("t"))?
+        assert resolve_whisper_model(base, .Some(data.clone()), .Some(state.clone()), .None) == "$data/whisper.cpp/ggml-large-v3-turbo-q8_0.bin"
+        // Explicit env model wins over everything.
+        let custom = "$base/custom.bin"
+        std.sys.Fs.write(custom, std.bytes.of_str("c"))?
+        assert resolve_whisper_model(base, .Some(data.clone()), .Some(state.clone()), .Some(custom.clone())) == custom
+    }
+}
+
+test "recording preflight reports missing recorder, whisper, or absolute model clearly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jarvis-preflight")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$base/r1")?
+        std.sys.Fs.make_dir_all("$base/r2")?
+        std.sys.Fs.make_dir_all("$base/r3")?
+
+        let tools = stand_ins("$base/r1", "exit 0")?
+        tools.recorder = "$base/r1/missing-pw-record"
+        let q = Engine.open(tools, "$base/r1")?
+        let s = Session {}
+        s.phase = .Listening
+        q.run(mut s, .Record)
+        assert s.phase == .Failed && s.error.contains("pipewire-audio")
+        q.close()
+
+        let tools2 = stand_ins("$base/r2", "exit 0")?
+        tools2.whisper = "$base/r2/missing-whisper"
+        let q2 = Engine.open(tools2, "$base/r2")?
+        let s2 = Session {}
+        s2.phase = .Listening
+        q2.run(mut s2, .Record)
+        assert s2.phase == .Failed && s2.error.contains("whisper-cpp")
+        q2.close()
+
+        let tools3 = stand_ins("$base/r3", "exit 0")?
+        tools3.whisper_model = "$base/r3/missing-model.bin"
+        let q3 = Engine.open(tools3, "$base/r3")?
+        let s3 = Session {}
+        s3.phase = .Listening
+        q3.run(mut s3, .Record)
+        assert s3.phase == .Failed && s3.error.contains("local-dictation setup base")
+        q3.close()
     }
 }

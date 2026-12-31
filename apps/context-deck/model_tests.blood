@@ -17,13 +17,20 @@ priv fn sample_shot(name: str, w: u32, h: u32, bytes: u64, selected: bool) -> Sh
     }
 }
 
-test "cli parser handles --window, --toggle, --screenshot, --screenshot-empty, --help and invalid flags" {
+test "cli parser handles --window, --overlay, --toggle, --screenshot, --screenshot-empty, --help and invalid flags" {
     let empty_args: [str; 0] = []
     assert parse_cli(empty_args)? == CliArgs {}
-    assert parse_cli(["--window"])? == CliArgs { standard_window: true }
+    assert parse_cli(["--window"])? == CliArgs { standard_window: true, overlay: false }
+    assert parse_cli(["--overlay"])? == CliArgs { standard_window: false, overlay: true }
     assert parse_cli(["--toggle"])? == CliArgs { toggle: true }
-    assert parse_cli(["--window", "--toggle"])? == CliArgs { standard_window: true, toggle: true }
-    assert parse_cli(["--toggle", "--window"])? == CliArgs { standard_window: true, toggle: true }
+    assert parse_cli(["--window", "--toggle"])? == CliArgs { standard_window: true, overlay: false, toggle: true }
+    assert parse_cli(["--overlay", "--toggle"])? == CliArgs { standard_window: false, overlay: true, toggle: true }
+    assert parse_cli(["--toggle", "--window"])? == CliArgs { standard_window: true, overlay: false, toggle: true }
+    let rejected_win_overlay = try parse_cli(["--window", "--overlay"])
+    assert rejected_win_overlay.is_err()
+    if rejected_win_overlay is .Err(BadCliArg { msg }) {
+        assert msg.contains("Cannot combine --window and --overlay")
+    }
     assert parse_cli(["--screenshot", "/tmp/deck.png"])?
         == CliArgs { screenshot_path: .Some("/tmp/deck.png"), screenshot_empty: false }
     assert parse_cli(["--screenshot-empty", "/tmp/empty.png"])?
@@ -327,12 +334,7 @@ test "load_recent_shots distinguishes missing dir, empty dir and corrupt PNG dec
     }
 }
 
-test "clipboard MIME classification and default client parsing" {
-    assert classify_clipboard_types("text/plain;charset=utf-8\nUTF8_STRING\n") == ClipboardKind.Text
-    assert classify_clipboard_types("image/png\n") == ClipboardKind.ImagePng
-    assert classify_clipboard_types("text/html\nimage/png\n") == ClipboardKind.ImagePng
-    assert classify_clipboard_types("") == ClipboardKind.Empty
-
+test "default client parsing" {
     assert parse_client_index("t3code\n") == .Some(0)
     assert parse_client_index("claude") == .Some(1)
     assert parse_client_index("ANTIGRAVITY ") == .Some(2)
@@ -567,4 +569,47 @@ test "navigation mode routes hjkl, arrows, Space, Enter, x, u, c, p, m, 1-4, r, 
     w.input_with(mut s, .Key { key: .Char { ch: 'q' } }, draw, on)
     assert w.quit
     assert s.wishes == [Wish.Quit]
+}
+
+test "navigation auto-scrolls body and view resizes cleanly from min to wide" {
+    let s = DeckState {
+        shots: [
+            sample_shot("a.png", 1920, 1080, 120_000, false)
+            sample_shot("b.png", 1920, 1080, 120_000, false)
+            sample_shot("c.png", 1920, 1080, 120_000, false)
+            sample_shot("d.png", 1920, 1080, 120_000, false)
+        ]
+    }
+    for i in 1u64..11u64 {
+        assert s.add_snippet("snippet line $i\nsecond line")
+    }
+    let w = ui.Scene.open<Msg>(512, 440.0, 460.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: note_field_id() }, draw, on)
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    for _ in 0..12 {
+        w.input_with(mut s, .Key { key: .Char { ch: 'j' } }, draw, on)
+    }
+    assert s.reveal_target == .Some(RevealTarget.Nav)
+    let body_id = ui.key("root").child("body")
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+    assert noctalia_ui.reveal_child(mut w, mut s, body_id, nav_focus_id(s), 8.0, draw, on) == .Some(true)
+    assert w.scroll_of(body_id) > 0.0
+
+    // Opening Markdown targets the Markdown section, and closing leaves reveal_target cleared.
+    s.reveal_target = .None
+    w.input_with(mut s, .Key { key: .Char { ch: 'm' } }, draw, on)
+    assert s.show_markdown && s.reveal_target == .Some(RevealTarget.Markdown)
+    s.reveal_target = .None
+    w.input_with(mut s, .Key { key: .Char { ch: 'm' } }, draw, on)
+    assert !s.show_markdown && s.reveal_target.is_none()
+
+    let sizes: [(f32, f32); 2] = [(440.0, 460.0), (920.0, 760.0)]
+    for (vw, vh) in sizes {
+        let rw = ui.Scene.open<Msg>(512, vw, vh)
+        let _ = rw.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+        assert rw.rect_of(body_id).is_some()
+        assert rw.rect_of(ui.key("root").child("actions")).is_some()
+    }
 }

@@ -99,3 +99,43 @@ test "every icon is one distinct private-use glyph" {
         assert seen.insert(icon.clone())
     }
 }
+
+test "classify_mime_types and best_text_mime distinguish text, PNG, and empty clipboards" {
+    assert classify_mime_types("") is .Empty
+    assert classify_mime_types("application/x-custom\n") is .Empty
+    assert classify_mime_types("image/png\n") is .ImagePng
+    assert classify_mime_types("image/png\ntext/plain;charset=utf-8\n") is .Text
+    assert classify_mime_types("UTF8_STRING\n") is .Text
+    assert best_text_mime("text/plain\nUTF8_STRING\ntext/plain;charset=utf-8\n") == .Some("text/plain;charset=utf-8")
+    assert best_text_mime("UTF8_STRING\ntext/plain;charset=iso-8859-1\n") == .Some("text/plain;charset=iso-8859-1")
+    assert best_text_mime("UTF8_STRING\nSTRING\n") == .Some("UTF8_STRING")
+    assert best_text_mime("image/png\n").is_none()
+    assert has_self_clipboard_marker("text/plain\napplication/x-blood-ui-clip-1234abcd\n")
+    assert !has_self_clipboard_marker("text/plain;charset=utf-8\nUTF8_STRING\n")
+    assert !has_self_clipboard_marker("")
+}
+
+priv fn draw_scroll(_s: Log, mut v: ui.View<Msg>) {
+    v.scroll("list", ui.Box { w: .Fixed(120.0), h: .Fixed(100.0) }) { mut v =>
+        for i in 0..10 {
+            v.row_at("item", i, ui.Box { w: .Fill, h: .Fixed(40.0) }) { mut _v => () }
+        }
+    }
+}
+
+test "scroll_by, scroll_to, and reveal_child move the laid-out scroll container" {
+    let s = Log {}
+    let w = ui.Scene.new<Msg>(120.0, 100.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw_scroll)
+    let list_id = ui.key("list")
+    let row8 = list_id.child("item").index(8)
+    assert scroll_by(mut w, mut s, ui.key("missing"), 20.0, draw_scroll, on).is_none()
+    assert scroll_by(mut w, mut s, list_id, 60.0, draw_scroll, on) == .Some(true)
+    assert w.scroll_of(list_id) == 60.0
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw_scroll)
+    assert reveal_child(mut w, mut s, list_id, row8, 4.0, draw_scroll, on) == .Some(true)
+    assert w.scroll_of(list_id) == 264.0
+    assert scroll_to(mut w, mut s, list_id, 0.0, draw_scroll, on) == .Some(true)
+    assert w.scroll_of(list_id) == 0.0
+}

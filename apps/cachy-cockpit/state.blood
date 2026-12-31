@@ -125,8 +125,6 @@ pub enum Msg {
     RemoveAt { section: Section, row: u64 }
     ConfirmNow
     ToggleSystemPorts
-    /// Moves the ports window without the keyboard.
-    MorePorts(i64)
 }
 
 pub struct Snapshot {
@@ -192,6 +190,8 @@ pub struct Snapshot {
     pub refreshing: bool = false
     /// Set once something that needs the keyboard was launched and the panel must go away.
     pub leave: bool = false
+    /// Requests scrolling the active column to keep the keyboard-selected row visible.
+    pub reveal_needed: bool = false
     /// Clocks of the current frame: monotonic nanoseconds and Unix seconds.
     pub now_ns: u64 = 0
     pub wall_s: u64 = 0
@@ -945,9 +945,18 @@ pub fn on(mut s: Snapshot, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     match msg {
         .Close | .Back => cmds.quit()
         .Refresh => s.wishes.push(.Refresh)
-        .Jump(digit) => if digit < SECTIONS.len() { s.go(SECTIONS[digit]) }
-        .CycleSection(delta) => s.cycle(delta)
-        .MoveRow(delta) => s.move_row(delta)
+        .Jump(digit) => if digit < SECTIONS.len() {
+            s.go(SECTIONS[digit])
+            s.reveal_needed = true
+        }
+        .CycleSection(delta) => {
+            s.cycle(delta)
+            s.reveal_needed = true
+        }
+        .MoveRow(delta) => {
+            s.move_row(delta)
+            s.reveal_needed = true
+        }
         .Adjust(delta) => s.adjust(delta)
         .Activate => s.activate()
         .Pick { section, row } => s.select(section, row)
@@ -988,11 +997,8 @@ pub fn on(mut s: Snapshot, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
         .ToggleSystemPorts => {
             s.show_system = !s.show_system
             s.go(.Ports)
+            s.reveal_needed = true
             if s.show_system { s.wishes.push(.ShowSockets) }
-        }
-        .MorePorts(delta) => {
-            s.go(.Ports)
-            s.move_row(delta)
         }
     }
     move cmds

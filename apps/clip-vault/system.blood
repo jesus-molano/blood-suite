@@ -5,54 +5,20 @@ pub struct SysError {
     pub message: str
 }
 
-/// Reads the current Wayland clipboard text via `wl-paste --no-newline`, falling back to window clipboard.
-pub fn read_clipboard_live(sh: ui.Window) -> str needs { std.sys.Process, ui.WindowHost } fails { SysError } {
-    let cmd = std.sys.command("wl-paste")
-    cmd.args.push("--no-newline")
-    cmd.timeout_ns = 800_000_000
-    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if ran is .Some(out) { return out.stdout }
-    if sh.clipboard_read() is .Some(fallback) { return fallback }
-    fail SysError { message: "Clipboard read failed (wl-paste)" }
+/// Reads the current Wayland clipboard text via `noctalia_ui.clipboard_read`.
+pub fn read_clipboard_live(sh: ui.Window) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } fails { SysError } {
+    match noctalia_ui.clipboard_read(sh) {
+        .Text(text) => text
+        .Empty => ""
+        .ImagePng => fail SysError { message: "Clipboard contains an image (PNG)" }
+        .Error(msg) => fail SysError { message: msg }
+    }
 }
 
-/// Writes `text` via `wl-copy` (optionally `--sensitive`), falling back to `sh.clipboard_write`.
+/// Writes `text` via `noctalia_ui.clipboard_copy` (optionally `--sensitive`), falling back to `sh.clipboard_write`.
 pub fn copy_clipboard_live(text: str, sensitive: bool, sh: ui.Window) -> bool
-    needs { std.sys.Process, ui.WindowHost } {
-    let cmd = std.sys.command("wl-copy")
-    if sensitive { cmd.args.push("--sensitive") }
-    let opts = std.sys.SpawnOptions {
-        stdin: .Pipe
-        stdout: .Null
-        stderr: .Null
-        own_group: false
-        reset_sigpipe: false
-        detached: true
-    }
-    let spawned = try std.sys.spawn_io(cmd, opts)
-    match move spawned {
-        .Ok(child) => {
-            let write_res = try child.write_all(std.bytes.of_str(text))
-            child.close_stdin()
-            if write_res.is_ok() {
-                // `wl-copy` forks to serve Wayland selection; wait briefly, then detach so we never hang.
-                let exited = child.wait_within(250_000_000) catch { std.sys.IoError { .. } => .None }
-                let ok = match exited {
-                    .Some(exit) => exit is std.sys.Exit.Code { code: 0 }
-                    .None => true
-                }
-                match move child.detach() {
-                    .Ok(_) => ()
-                    .Err(std.sys.IoDetachError { child: rem, .. }) => rem.abort()
-                }
-                if ok { return true }
-            } else {
-                child.abort()
-            }
-        }
-        .Err(_) => ()
-    }
-    sh.clipboard_write(text)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    noctalia_ui.clipboard_copy(text, sensitive, sh)
 }
 
 /// Stages `text` on the clipboard (without the sensitive hint that `local-share` rejects) and

@@ -147,3 +147,31 @@ test "counter reads like a recorder" {
     assert counter(67_900_000_000) == "1:07"
     assert counter(TAPE_NS) == "2:00"
 }
+
+test "reveal still scrolls the repo list when the selected repo has no diff" {
+    let s = Session { tab: .Trees, trees: Trees { loaded: true } }
+    for i in 0..20 { s.trees.repos.push(sample_repo("clean$i", 0)) }
+    let w = panel(s)
+    assert w.rect_of(diff_id()).is_none()
+    s.trees.repo = 19
+    s.moves.push(.Reveal)
+    assert apply_moves(mut w, mut s)
+    assert w.scroll_of(repos_id()) > 0.0
+    assert s.moves.is_empty()
+}
+
+test "voice and worktrees tabs fit across resized bounds" {
+    let sizes: [(f32, f32); 2] = [(640.0, 460.0), (1200.0, 800.0)]
+    for (vw, vh) in sizes {
+        let vs = Session.demo()
+        let vw_scene = ui.Scene.new<Msg>(vw, vh)
+        redraw(mut vw_scene, vs)
+        let .Some(scale_r) = vw_scene.rect_of(root().child("band").child("scale")) else { fail NotFound {} }
+        assert scale_r.w <= vw - 30.0
+        let ts = with_repos()
+        let tw_scene = ui.Scene.new<Msg>(vw, vh)
+        redraw(mut tw_scene, ts)
+        let .Some(det) = tw_scene.rect_of(root().child("trees").child("detail")) else { fail NotFound {} }
+        assert det.x + det.w <= vw - 15.0
+    }
+}
