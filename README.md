@@ -44,6 +44,7 @@ blood-suite/
 ```sh
 blood check && blood test && blood lint
 blood build <package>.main -o apps/<app>/<app>
+./scripts/install.sh    # builds and installs all 9 binaries to ~/.local/bin (override with BINDIR)
 ```
 
 `workspace.blood` pins compiler `0.0.28`; `blood` switches to that version automatically when it is
