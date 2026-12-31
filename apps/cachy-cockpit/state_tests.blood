@@ -1,18 +1,5 @@
+/// What probes do to the state. Key handling is in `view_tests`.
 namespace cachy_cockpit
-
-priv fn opened(s: Snapshot) -> ui.Scene<Msg> {
-    let w = ui.Scene.open<Msg>(256, PANEL_W, PANEL_H)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    w
-}
-
-/// Creates a dummy executable file inside a temporary test directory. Nothing runs it.
-priv fn put_helper(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
-    std.sys.Fs.close(move fd)?
-}
 
 test "parse_cli handles --window, --toggle, --screenshot, --help and rejects bad args" {
     assert parse_cli([]) == Cli.Panel { standard: false, toggle: false }
@@ -23,7 +10,6 @@ test "parse_cli handles --window, --toggle, --screenshot, --help and rejects bad
     assert parse_cli(["--screenshot", "/tmp/out.png"]) == Cli.Screenshot("/tmp/out.png")
     assert parse_cli(["--help"]) == Cli.Help
     assert parse_cli(["-h"]) == Cli.Help
-
     assert parse_cli(["--toggle", "--toggle"]) == Cli.Bad
     assert parse_cli(["--window", "--window"]) == Cli.Bad
     assert parse_cli(["--screenshot"]) == Cli.Bad
@@ -34,18 +20,10 @@ test "parse_cli handles --window, --toggle, --screenshot, --help and rejects bad
     assert parse_cli(["--unknown"]) == Cli.Bad
 }
 
-test "an empty dev-ports list falls through to the sockets" {
-    let s = Snapshot {}
-    assert s.accept(.Ports, "") == Option<Probe>.Some(.Sockets)
-    assert s.ports_load is .Pending
-    assert s.accept(.Sockets, "") == Option<Probe>.None
-    assert s.ports_load is .Ready
-}
-
 test "bad hub output is reported and keeps the last quotas" {
     let s = Snapshot { quotas: [Quota { id: "codex", label: "Codex", enabled: true, windows: [], error: "" }] }
     let _ = s.accept(.Quotas, "Traceback")
-    assert s.quotas_load is .Failed(why) && why == "ai-hub-status returned invalid data"
+    assert s.quotas_load is .Failed(why) && why == "Could not read AI quotas"
     assert s.quotas.len() == 1
 }
 
@@ -56,245 +34,78 @@ test "the provider command wins over the hub's older copy" {
     assert s.provider == "codex"
 }
 
-test "clicking a provider asks for that provider and nothing else" {
-    let s = Snapshot { provider: "t3code" }
-    let w = opened(s)
-    let id = ui.key("root").child("cards").child("provider").child("pick").child("claude")
-    w.input_with(mut s, .Activate { id }, draw, on)
-    assert s.wishes == [Msg.SetProvider(1)]
-}
-
-test "r, R, Shift+R and Ctrl+R refresh and q or Escape quits" {
+test "a control that cannot be read stops showing its old value" {
     let s = Snapshot {}
-    let w = opened(s)
-    w.input_with(mut s, .Key { key: .Char { ch: 'r' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 'R' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 'R' }, mods: ui.Mods { shift: true } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 'r' }, mods: ui.Mods { ctrl: true } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 'r' }, mods: ui.Mods { cmd: true } }, draw, on)
-    assert s.wishes == [Msg.Refresh, Msg.Refresh, Msg.Refresh, Msg.Refresh, Msg.Refresh]
-    w.input_with(mut s, .Key { key: .Escape }, draw, on)
-    assert w.quit
-    assert s.wishes.len() == 5
-
-    let s2 = Snapshot {}
-    let w2 = opened(s2)
-    w2.input_with(mut s2, .Key { key: .Char { ch: 'q' } }, draw, on)
-    assert w2.quit
-    assert s2.wishes.is_empty()
+    let _ = s.accept(.Dnd, "on\n")
+    assert s.dnd == Option<bool>.Some(true)
+    let _ = s.accept(.Dnd, "error: noctalia is not running")
+    assert s.dnd.is_none()
+    assert s.dnd_load is .Failed(_)
 }
 
-test "1-4 select AI providers in order" {
+test "listing the devices asks for the details of each and keeps what is known" {
     let s = Snapshot {}
-    let w = opened(s)
-    w.input_with(mut s, .Key { key: .Char { ch: '1' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: '2' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: '3' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: '4' } }, draw, on)
-    assert s.wishes == [Msg.SetProvider(0), Msg.SetProvider(1), Msg.SetProvider(2), Msg.SetProvider(3)]
+    let text = "Device AA:BB:CC:DD:EE:02 M720 Triathlon\nDevice AA:BB:CC:DD:EE:01 HS70 BLUETOOTH Headset\n"
+    assert s.accept(.Devices, text) == [Probe.Device(0), Probe.Device(1)]
+    let _ = s.accept(.Device(0), "Device AA:BB:CC:DD:EE:02 (random)\n\tIcon: input-mouse\n\tConnected: yes\n")
+    assert s.devices[0].connected
+    let _ = s.accept(.Devices, text)
+    assert s.devices[0].connected
+    // An answer about another device is ignored.
+    let _ = s.accept(.Device(1), "Device AA:BB:CC:DD:EE:02 (random)\n\tConnected: yes\n")
+    assert !s.devices[1].known
 }
 
-test "f, d, n select desktop modes and s/a toggle scanout and audio" {
+test "the audio selection follows the output in use until the user moves" {
+    let s = sample_state(cachy_kit.Palette {})
+    assert s.audio_row() == Option<AudioRow>.Some(.Output(2))
+    s.defaults.sink = "hdmi1"
+    s.rebuild_audio()
+    assert s.audio_row() == Option<AudioRow>.Some(.Output(0))
+    s.rows[1] = 2
+    s.audio_moved = true
+    // The headset goes away and its row stays selected, now offering to connect.
+    s.sinks = s.sinks.slice(0, 1)
+    s.cards = []
+    s.rebuild_audio()
+    assert s.audio_row() is .Some(.Output(i)) && s.outputs[i].label == "HS70" && s.outputs[i].state is .Offline
+}
+
+test "critical programs in a worktree are not development servers" {
     let s = Snapshot {}
-    let w = opened(s)
-    w.input_with(mut s, .Key { key: .Char { ch: 'f' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 'd' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 'n' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 's' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 'a' } }, draw, on)
-    assert s.wishes == [
-        Msg.SetFocus(0),
-        Msg.SetFocus(1),
-        Msg.SetFocus(2),
-        Msg.ToggleScanout,
-        Msg.CycleAudio
-    ]
+    let claude = Port { number: 9000, pid: 5, process: "claude", address: "127.0.0.1", guard: .Critical }
+    let node = Port { number: 3000, pid: 6, process: "node", address: "127.0.0.1", guard: .Allowed }
+    s.set_ports([node.clone(), claude.clone()], false)
+    assert s.dev_ports == [node.clone()]
+    s.set_ports([node.clone(), claude.clone()], true)
+    assert s.system_ports == [claude]
+    assert s.ports().len() == 1
+    s.show_system = true
+    assert s.ports().len() == 2
 }
 
-test "j/k and arrow keys navigate ports and Enter or o opens the selected port" {
-    let s = Snapshot {
-        ports: [
-            Port { number: 3000, process: "bun" },
-            Port { number: 3773, process: "t3" },
-            Port { number: 5173, process: "vite" }
-        ]
-        ports_load: .Ready
-    }
-    let w = opened(s)
-    assert s.selected_port == 0
-
-    // Moving past the top stays clamped at 0.
-    w.input_with(mut s, .Key { key: .Char { ch: 'k' } }, draw, on)
-    assert s.selected_port == 0
-
-    // Move down with j and Down arrow, clamping at the last port.
-    w.input_with(mut s, .Key { key: .Char { ch: 'j' } }, draw, on)
-    assert s.selected_port == 1
-    w.input_with(mut s, .Key { key: .Enter }, draw, on)
-    w.input_with(mut s, .Key { key: .Down }, draw, on)
-    assert s.selected_port == 2
-    w.input_with(mut s, .Key { key: .Char { ch: 'j' } }, draw, on)
-    assert s.selected_port == 2
-    w.input_with(mut s, .Key { key: .Char { ch: 'o' } }, draw, on)
-
-    // Move back up with Up arrow and k.
-    w.input_with(mut s, .Key { key: .Up }, draw, on)
-    assert s.selected_port == 1
-    w.input_with(mut s, .Key { key: .Char { ch: 'k' } }, draw, on)
-    assert s.selected_port == 0
-    w.input_with(mut s, .Key { key: .Char { ch: 'o' } }, draw, on)
-
-    assert s.wishes == [Msg.OpenPort(3773), Msg.OpenPort(5173), Msg.OpenPort(3000)]
+test "a port that goes away takes its question and leaves the selection where it was" {
+    let s = Snapshot { section: .Ports }
+    let a = Port { number: 3000, pid: 6, process: "node", address: "::1", guard: .Allowed }
+    let b = Port { number: 5173, pid: 7, process: "node", address: "::1", guard: .Allowed }
+    s.set_ports([a, b.clone()], false)
+    s.rows[2] = 1
+    s.confirm = .Some(.StopPort { port: 3000, pid: 6 })
+    s.set_ports([b], false)
+    assert s.confirm.is_none()
+    assert s.row(.Ports) == 0
+    assert s.ports()[0].number == 5173
 }
 
-test "port shortcuts are safe when there are no ports and selection clamps on refresh" {
-    let s = Snapshot { ports_load: .Ready }
-    let w = opened(s)
-    w.input_with(mut s, .Key { key: .Char { ch: 'j' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 'k' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Char { ch: 'o' } }, draw, on)
-    w.input_with(mut s, .Key { key: .Enter }, draw, on)
-    assert s.selected_port == 0
-    assert s.wishes.is_empty()
-
-    // Populate two ports, select the second, then shrink list to one: selection clamps safely.
-    let _ = s.accept(.Ports, "p1\tPort 3000 (127.0.0.1) - bun\np2\tPort 5173 (127.0.0.1) - vite\n")
-    s.selected_port = 1
-    let _ = s.accept(.Ports, "p2\tPort 5173 (127.0.0.1) - vite\n")
-    assert s.selected_port == 0
-    assert s.ports[s.selected_port].number == 5173
-}
-
-test "clicking an icon ghost_action activates its message" {
-    let s = Snapshot {}
-    let w = opened(s)
-    let id = ui.key("root").child("header").child("refresh")
-    w.input_with(mut s, .Activate { id }, draw, on)
-    assert s.wishes == [Msg.Refresh]
-}
-
-test "scanout distinguishes pending, ready and failed states" {
-    let s = Snapshot {}
-    assert s.scanout.is_none()
-    assert s.scanout_load is .Pending
-
-    let _ = s.accept(.Scanout, "off\n")
-    assert s.scanout == Option<ScanoutMode>.Some(.Off)
-    assert s.scanout_load is .Ready
-
-    let _ = s.accept(.Scanout, "on")
-    assert s.scanout == Option<ScanoutMode>.Some(.On)
-    assert s.scanout_load is .Ready
-
-    let _ = s.accept(.Scanout, "unknown")
-    assert s.scanout == Option<ScanoutMode>.Some(.On)
-    assert s.scanout_load is .Failed(why) && why == "direct-scanout-toggle returned an unknown status"
-
-    let fresh = Snapshot {}
-    fresh.miss(.Scanout, "hyprctl is unavailable")
-    assert fresh.scanout.is_none()
-    assert fresh.scanout_load is .Failed(_)
-}
-
-test "English labels, usage text and probe error messages are used" {
-    assert USAGE == "Usage: cachy-cockpit [--window] [--toggle] | --screenshot PATH.png | --help"
-    assert FOCUS_LABELS == ["Focus", "Demo", "Normal"]
-    assert scanout_value(.Auto) == "Auto"
-    assert scanout_value(.On) == "On"
-    assert scanout_value(.Off) == "Off"
-
-    let s = Snapshot {}
-    let _ = s.accept(.Focus, "unknown")
-    assert s.focus_load is .Failed(why) && why == "desktop-focus-mode returned an unknown status"
-    let _ = s.accept(.Audio, "Object not found")
-    assert s.audio_load is .Failed(why) && why == "No default audio output"
-}
-
-test "resolve_command uses cachy_kit.resolve_helper and falls back for audio cycle" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("cachy-cockpit-helpers-")?
-        defer dir.close_quiet()
-        let root = std.sys.Fs.resolve(dir.path())?
-        let home = "$root/home"
-        let bin = "$root/path-bin"
-        put_helper("$home/.local/bin/ai-provider")?
-        put_helper("$home/.local/bin/cycle-audio-output")?
-        put_helper("$bin/wpctl")?
-
-        provide { std.sys.Env.Test } {
-            std.sys.Env.Test.set("HOME", home)
-            std.sys.Env.Test.set("PATH", bin)
-
-            assert resolve_command("ai-provider") == "$home/.local/bin/ai-provider"
-            assert resolve_command("wpctl") == "$bin/wpctl"
-            assert resolve_command("missing-tool") == "missing-tool"
-            assert resolve_argv(["ai-provider", "get"]) == ["$home/.local/bin/ai-provider", "get"]
-            // Falls back to cycle-audio-output when cycle-desktop-audio-output is absent.
-            assert resolve_audio_cycle_helper() == "$home/.local/bin/cycle-audio-output"
-
-            // Prefers cycle-desktop-audio-output once installed and executable in ~/.local/bin.
-            put_helper("$home/.local/bin/cycle-desktop-audio-output")?
-            assert resolve_audio_cycle_helper() == "$home/.local/bin/cycle-desktop-audio-output"
-        }
-    }
-}
-
-test "job_timed_out handles Act limit and clock moving backwards safely" {
-    let act = Task.Act { label: "Demo mode", then: .Some(.Focus) }
-    assert !job_timed_out(act, 1_000_000, 500_000)
-    assert !job_timed_out(act, 1_000, 1_000 + ACT_LIMIT_NS)
-    assert job_timed_out(act, 1_000, 1_000 + ACT_LIMIT_NS + 1)
-
-    let read = Task.Read(.Quotas)
-    assert !job_timed_out(read, 5_000, 0)
-    assert !job_timed_out(read, 0, PROBE_LIMIT_NS)
-    assert job_timed_out(read, 0, PROBE_LIMIT_NS + 1)
-}
-
-test "Act jobs time out and handle backwards clocks without locking the panel" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Fs.Empty } {
-        std.sys.Clock.Test.advance(std.time.millis(10_000))
-        let s = Snapshot {}
-        let q = Jobs.new()
-        q.act(mut s, ["sleep", "60"], "Slow action", .None)
-        assert q.acting()
-        assert !q.is_idle()
-
-        // Clock moves backwards (`now < started`): must not underflow or abort early.
-        std.sys.Clock.Test.reset()
-        assert q.poll(mut s)
-        assert q.acting()
-
-        // Advance past started (10s) + ACT_LIMIT_NS (30s): job times out and frees panel.
-        std.sys.Clock.Test.advance(std.time.millis(41_000))
-        assert !q.poll(mut s)
-        assert q.is_idle()
-        assert !q.acting()
-        assert s.notice_bad
-        assert s.notice == "Slow action: timed out"
-        q.close()
-    }
-}
-
-test "OpenPort detaches immediately and never stays in Jobs.list" {
-    // Route check under Process.Test so xdg-open is never launched on the host.
-    provide { std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Fs.Empty } {
-        let s = Snapshot {}
-        let q = Jobs.new()
-        run_wish(mut s, mut q, .OpenPort(5173))
-        assert q.is_idle()
-        assert q.list.len() == 0
-        q.close()
-    }
-    // Live detach check with a benign immediate-exit command.
-    provide { std.sys.SystemProcess, std.sys.Env.Test, std.sys.Fs.Empty } {
-        let s = Snapshot {}
-        let q = Jobs.new()
-        q.launch_detached(mut s, ["true"], "Open port 5173")
-        assert q.is_idle()
-        assert q.list.len() == 0
-        assert !s.notice_bad
-        assert s.notice == "Open port 5173: opened"
-        q.close()
-    }
+test "the strip gives way to a count when alerts do not fit, and closes when they end" {
+    let s = Snapshot { section: .Attention }
+    let _ = s.accept(.Units, "a.service loaded failed\nb.service loaded failed\nc.service loaded failed\nd.service loaded failed\n")
+    assert s.alerts_shown() == 4
+    let _ = s.accept(.Backup, "LoadState=loaded\nActiveState=failed\nResult=exit-code\n")
+    assert s.alerts().len() == 5
+    assert s.alerts_shown() == 3
+    assert s.alerts()[0] is .BackupFailed
+    let _ = s.accept(.Backup, "LoadState=loaded\nActiveState=inactive\nResult=success\n")
+    let _ = s.accept(.Units, "")
+    assert s.section == .Audio
 }

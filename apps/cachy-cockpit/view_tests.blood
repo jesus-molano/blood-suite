@@ -1,0 +1,411 @@
+namespace cachy_cockpit
+
+/// A busy desk: headset connected, microphone plugged in, servers running and one alert.
+pub fn sample_state(palette: cachy_kit.Palette) -> Snapshot {
+    let prefix = "bluez_output.AA_BB_CC_DD_EE_01."
+    let s = Snapshot {
+        palette
+        sinks: [
+            Node { name: "hdmi1", nick: "PHL 273V7", description: "", port: "HDMI", volume: 75 },
+            Node { name: "${prefix}1", nick: "", description: "HS70", port: "", volume: 40 },
+            Node { name: "spdif", nick: "ALCS1200A Digital", description: "", port: "Digital Output (S/PDIF)", plugged: .Unknown, volume: 11 }
+        ]
+        sources: [Node { name: "mic", nick: "", description: "Built-in", port: "Front Microphone", volume: 100 }]
+        cards: [
+            Card {
+                name: "card"
+                active_profile: "p1"
+                profiles: [CardProfile { name: "p1", available: true }, CardProfile { name: "p2", available: true }]
+                ports: [CardPort { product: "PHL 273V7", profiles: ["p1"] }]
+            },
+            Card {
+                name: "bluez_card.AA_BB_CC_DD_EE_01"
+                active_profile: "a2dp-sink"
+                profiles: [CardProfile { name: "a2dp-sink", available: true, priority: 9 }, CardProfile { name: "headset-head-unit", available: true, priority: 2 }]
+                ports: []
+            }
+        ]
+        audio_conf: AudioConf { card: "card", base_profile: "p1", base_sink: "hdmi1", second_profile: "p2", second_sink: "hdmi2", preferred_prefix: prefix.clone() }
+        defaults: Defaults { sink: "${prefix}1", source: "mic" }
+        audio_load: .Ready
+        devices: [
+            Device { mac: "DC:2C:26:32:E9:43", name: "Keychron K2", kind: .Keyboard, known: true },
+            Device { mac: "AA:BB:CC:DD:EE:02", name: "M720 Triathlon", kind: .Mouse, connected: true, battery: .Some(18), known: true },
+            Device { mac: "44:46:48:29:53:88", name: "DualSense Wireless Controller", kind: .Gamepad, known: true },
+            Device { mac: "AA:BB:CC:DD:EE:01", name: "HS70 BLUETOOTH Headset", kind: .Headset, connected: true, known: true }
+        ]
+        devices_load: .Ready
+        ports_load: .Ready
+        sockets_load: .Ready
+        dev_ports: [
+            Port { number: 3000, pid: 812, process: "next-server", project: "storefront", address: "0.0.0.0", guard: .Allowed, start: 7 },
+            Port { number: 5173, pid: 901, process: "node", project: "blood-suite", address: "::1", more: 1, guard: .Allowed, start: 8 },
+            Port { number: 6006, pid: 77, process: "node", project: "t3", address: "127.0.0.1", guard: .T3Service, start: 9 }
+        ]
+        system_ports: [
+            Port { number: 53, pid: 0, process: "", address: "127.0.0.53", more: 1, guard: .OtherUser },
+            Port { number: 3773, pid: 909, process: "t3", address: "127.0.0.1", more: 1, guard: .Critical },
+            Port { number: 24800, pid: 910, process: "deskflow-core", address: "0.0.0.0", guard: .Critical },
+            Port { number: 53317, pid: 911, process: "localsend-contr", address: "0.0.0.0", more: 1, guard: .Critical }
+        ]
+        mode_load: .Ready
+        caffeine: .Some(false)
+        dnd: .Some(true)
+        power: .Some(1)
+        scanout_load: .Failed("Could not read direct scanout")
+        failed_units: ["app-org.deskflow.deskflow@cd2b.service"]
+        units_load: .Ready
+        provider: "claude"
+        quotas: [
+            Quota { id: "antigravity", label: "Antigravity", enabled: true, windows: [], error: "Antigravity CLI is signed out. Run agy login in a terminal, then refresh." },
+            Quota { id: "claude", label: "Claude", enabled: true, windows: [QuotaWindow { name: "5h", remaining: .Some(8), reset: "in 1h 53m" }, QuotaWindow { name: "7d", remaining: .Some(96), reset: "in 6d 6h" }], error: "" },
+            Quota { id: "codex", label: "Codex", enabled: true, windows: [QuotaWindow { name: "30d", remaining: .Some(22), reset: "in 17d 19h" }], error: "" }
+        ]
+        quotas_at: 1_000_000
+        wall_s: 1_000_720
+        section: .Ports
+        confirm: .Some(.StopPort { port: 3000, pid: 812 })
+    }
+    s.rebuild_audio()
+    s
+}
+
+priv fn opened(s: Snapshot) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(NODE_CAP, PANEL_W, PANEL_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn press(mut w: ui.Scene<Msg>, mut s: Snapshot, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+}
+
+priv fn letter(mut w: ui.Scene<Msg>, mut s: Snapshot, ch: u32) { press(mut w, mut s, .Char { ch }) }
+
+priv fn calm() -> Snapshot {
+    let s = sample_state(cachy_kit.Palette {})
+    s.confirm = .None
+    s.section = .Audio
+    s
+}
+
+test "every key does what the footer says it does" {
+    let s = calm()
+    let w = opened(s)
+    // The selection starts on the output in use, the headset.
+    assert s.audio_row() == Option<AudioRow>.Some(.Output(2))
+    letter(mut w, mut s, 'l')
+    press(mut w, mut s, .Left)
+    press(mut w, mut s, .Left)
+    let node = "bluez_output.AA_BB_CC_DD_EE_01.1"
+    assert s.wishes == [
+        Wish.SetVolume { output: true, node: node.clone(), percent: 45 },
+        Wish.SetVolume { output: true, node: node.clone(), percent: 40 },
+        Wish.SetVolume { output: true, node: node.clone(), percent: 35 }
+    ]
+    s.wishes = []
+    letter(mut w, mut s, 'm')
+    letter(mut w, mut s, 'M')
+    press(mut w, mut s, .Char { ch: 'M' }, ui.Mods { shift: true })
+    assert s.wishes == [
+        Wish.SetMute { output: true, node, muted: true },
+        Wish.SetMute { output: false, node: "mic", muted: true },
+        Wish.SetMute { output: false, node: "mic", muted: false }
+    ]
+    s.wishes = []
+    letter(mut w, mut s, 'k')
+    press(mut w, mut s, .Enter)
+    assert s.wishes == [Wish.UseScreen { sink: "hdmi2", profile: "p2", label: "Right monitor · HDMI 2" }]
+}
+
+test "digits, Tab and arrows move between and inside sections" {
+    let s = calm()
+    let w = opened(s)
+    let order: [(u32, Section); 6] = [('2', .Ports), ('3', .Desktop), ('4', .Bluetooth), ('5', .Ai), ('0', .Attention), ('1', .Audio)]
+    for (ch, want) in order {
+        letter(mut w, mut s, ch)
+        assert s.section == want
+    }
+    press(mut w, mut s, .Tab)
+    assert s.section == .Ports
+    press(mut w, mut s, .Tab, ui.Mods { shift: true })
+    press(mut w, mut s, .Tab, ui.Mods { shift: true })
+    assert s.section == .Attention
+    // Without alerts there is no strip to go to.
+    s.failed_units = []
+    s.section = .Audio
+    letter(mut w, mut s, '0')
+    assert s.section == .Audio
+    press(mut w, mut s, .Tab, ui.Mods { shift: true })
+    assert s.section == .Ai
+    letter(mut w, mut s, '2')
+    press(mut w, mut s, .Down)
+    letter(mut w, mut s, 'j')
+    letter(mut w, mut s, 'j')
+    assert s.row(.Ports) == 2
+    press(mut w, mut s, .Up)
+    assert s.row(.Ports) == 1
+}
+
+test "ports open, copy and ask before stopping" {
+    let s = calm()
+    let w = opened(s)
+    letter(mut w, mut s, '2')
+    letter(mut w, mut s, 'j')
+    letter(mut w, mut s, 'o')
+    letter(mut w, mut s, 'y')
+    assert s.wishes == [Wish.Open("http://[::1]:5173"), Wish.Copy { text: "http://[::1]:5173", what: "URL" }]
+    s.wishes = []
+    letter(mut w, mut s, 'x')
+    assert s.confirm == Option<Confirm>.Some(.StopPort { port: 5173, pid: 901 })
+    assert s.wishes.is_empty()
+    // Escape answers no and leaves the panel open.
+    press(mut w, mut s, .Escape)
+    assert s.confirm.is_none() && !w.quit
+    letter(mut w, mut s, 'x')
+    letter(mut w, mut s, 'k')
+    assert s.confirm.is_none()
+    letter(mut w, mut s, 'j')
+    letter(mut w, mut s, 'x')
+    press(mut w, mut s, .Enter)
+    assert s.wishes.len() == 1
+    assert s.wishes[0] is .StopPort(p) && p.pid == 901
+    assert s.confirm.is_none()
+}
+
+test "guarded and system ports never ask to be stopped" {
+    let s = calm()
+    let w = opened(s)
+    letter(mut w, mut s, '2')
+    letter(mut w, mut s, 'j')
+    letter(mut w, mut s, 'j')
+    letter(mut w, mut s, 'x')
+    assert s.confirm.is_none()
+    assert s.notice == "Part of T3 Code"
+    letter(mut w, mut s, 't')
+    assert s.show_system
+    assert s.wishes == [Wish.ShowSockets]
+    // Not even a listener that would be allowed: only `dev-ports` says what a server is.
+    s.system_ports[0].guard = .Allowed
+    for i in 3..7 {
+        s.rows[2] = i
+        letter(mut w, mut s, 'x')
+        assert s.confirm.is_none()
+        assert s.notice_bad
+    }
+    assert !s.can_stop(s.system_ports[0])
+}
+
+test "disconnecting a mouse asks first and a held Enter does not answer" {
+    let s = calm()
+    let w = opened(s)
+    s.now_ns = 5_000_000_000
+    letter(mut w, mut s, '4')
+    letter(mut w, mut s, 'j')
+    press(mut w, mut s, .Enter)
+    press(mut w, mut s, .Enter)
+    assert s.confirm == Option<Confirm>.Some(.Disconnect(1))
+    assert s.wishes.is_empty()
+    s.now_ns += CONFIRM_HOLD_NS
+    press(mut w, mut s, .Enter)
+    assert s.wishes == [Wish.Disconnect { mac: "AA:BB:CC:DD:EE:02", name: "M720 Triathlon" }]
+    s.wishes = []
+    // A headset can always be connected again, so it goes at once.
+    letter(mut w, mut s, 'j')
+    letter(mut w, mut s, 'j')
+    press(mut w, mut s, .Enter)
+    assert s.wishes == [Wish.Disconnect { mac: "AA:BB:CC:DD:EE:01", name: "HS70 BLUETOOTH Headset" }]
+}
+
+test "selectors only apply on Enter" {
+    let s = calm()
+    let w = opened(s)
+    letter(mut w, mut s, '3')
+    letter(mut w, mut s, 'l')
+    letter(mut w, mut s, 'l')
+    assert s.cursor == Option<u64>.Some(2)
+    assert s.wishes.is_empty()
+    letter(mut w, mut s, 'h')
+    press(mut w, mut s, .Space)
+    assert s.wishes == [Wish.SetMode { from: .Normal, to: .Focus }]
+    assert s.cursor.is_none()
+    s.wishes = []
+    letter(mut w, mut s, '5')
+    letter(mut w, mut s, 'l')
+    press(mut w, mut s, .Enter)
+    // Enter with nothing highlighted changes nothing.
+    press(mut w, mut s, .Enter)
+    assert s.wishes == [Wish.SetProvider(2)]
+}
+
+test "Focus and Demo lock what they control" {
+    let s = calm()
+    s.set_mode(.Demo, "Dec 25")
+    let w = opened(s)
+    for row in [ROW_CAFFEINE, ROW_DND, ROW_POWER] {
+        s.section = .Desktop
+        s.rows[3] = row
+        assert s.locked(row)
+        press(mut w, mut s, .Enter)
+        letter(mut w, mut s, 'l')
+        assert s.wishes.is_empty()
+        assert s.cursor.is_none()
+    }
+    assert s.notice == "Demo controls this. Switch to Normal first"
+    assert !s.locked(ROW_SCANOUT)
+    // The alert takes the desktop back to Normal.
+    letter(mut w, mut s, '0')
+    press(mut w, mut s, .Enter)
+    assert s.wishes == [Wish.SetMode { from: .Demo, to: .Normal }]
+}
+
+test "alerts copy their logs and dismiss, and the AI section copies its sign-in" {
+    let s = calm()
+    let w = opened(s)
+    letter(mut w, mut s, '0')
+    letter(mut w, mut s, 'y')
+    letter(mut w, mut s, 'x')
+    letter(mut w, mut s, '5')
+    letter(mut w, mut s, 'y')
+    let unit = "app-org.deskflow.deskflow@cd2b.service"
+    assert s.wishes == [
+        Wish.Copy { text: "journalctl --user -u $unit -n 40", what: "Log command" },
+        Wish.DismissUnit(unit),
+        Wish.Copy { text: "agy login", what: "“agy login”" }
+    ]
+}
+
+test "r refreshes in every form, and q and Escape close" {
+    let s = calm()
+    let w = opened(s)
+    letter(mut w, mut s, 'r')
+    press(mut w, mut s, .Char { ch: 'r' }, ui.Mods { ctrl: true })
+    press(mut w, mut s, .Char { ch: 'r' }, ui.Mods { cmd: true })
+    assert s.wishes == [Wish.Refresh, Wish.Refresh, Wish.Refresh]
+    letter(mut w, mut s, 'q')
+    assert w.quit
+    let other = opened(s)
+    press(mut other, mut s, .Escape)
+    assert other.quit
+}
+
+test "Hyprland, Zellij and clipboard chords are left alone" {
+    let s = calm()
+    let w = opened(s)
+    for i in 0..w.slab.v.decl.keys.len() {
+        let k = w.slab.v.decl.keys[i]
+        assert !k.mods.opt
+        if k.mods.ctrl || k.mods.cmd { assert k.key == .Char { ch: 'r' } }
+    }
+}
+
+test "dragging a slider sets the level under the pointer" {
+    let s = calm()
+    let w = opened(s)
+    let id = ui.key("root").child("body").child("left").child("audio").child("slot").index(0).child("output").child("slider").child("action")
+    let .Some(r) = w.rect_of(id) else { fail NotFound {} }
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Down { x: r.x + r.w * 0.5, y }, draw, on)
+    w.input_with(mut s, .Move { x: r.x + r.w * 0.25, y }, draw, on)
+    // The pointer may leave the slider without losing it.
+    w.input_with(mut s, .Move { x: r.x + r.w + 400.0, y: y + 90.0 }, draw, on)
+    w.input_with(mut s, .Up { x: r.x + r.w + 400.0, y: y + 90.0 }, draw, on)
+    let levels: Vec<u64> = []
+    for wish in s.wishes {
+        // A drag never switches the output as a click on its row would.
+        assert wish is .SetVolume { .. }
+        if wish is .SetVolume { percent, .. } { levels.push(percent) }
+    }
+    assert levels == [50, 25, 100]
+    assert s.outputs[0].volume == 100
+    assert !s.outputs[0].active
+}
+
+test "a click on a row acts and a click on its button does not reach the row" {
+    let s = calm()
+    let w = opened(s)
+    let slot = ui.key("root").child("body").child("left").child("audio").child("slot").index(0)
+    w.input_with(mut s, .Activate { id: slot.child("output").child("mute") }, draw, on)
+    assert s.wishes == [Wish.SetMute { output: true, node: "hdmi1", muted: true }]
+    s.wishes = []
+    w.input_with(mut s, .Activate { id: slot.child("output") }, draw, on)
+    assert s.wishes == [Wish.UseOutput { sink: "hdmi1", label: "PHL 273V7 · HDMI 1" }]
+    assert s.outputs[0].active
+}
+
+priv fn keys(s: Snapshot) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, _) in hints(s) { out.push(k.clone()) }
+    out
+}
+
+test "the footer only lists keys that work here" {
+    let s = calm()
+    assert keys(s) == ["j/k", "h/l", "m", "M", "Tab", "Esc"]
+    s.section = .Ports
+    assert keys(s) == ["j/k", "o", "y", "x", "t", "Tab", "Esc"]
+    s.rows[2] = 2
+    assert !keys(s).contains("x")
+    s.section = .Desktop
+    assert keys(s) == ["j/k", "h/l", "Enter", "Tab", "Esc"]
+    s.set_mode(.Focus, "")
+    s.rows[3] = ROW_POWER
+    assert keys(s) == ["j/k", "Tab", "Esc"]
+    s.confirm = .Some(.Disconnect(1))
+    assert keys(s) == ["Enter", "Esc"]
+}
+
+test "window_start keeps the selection in sight" {
+    assert window_start(0, 3, 4) == 0
+    assert window_start(3, 10, 4) == 0
+    assert window_start(4, 10, 4) == 1
+    assert window_start(9, 10, 4) == 6
+    assert window_start(0, 0, 0) == 0
+}
+
+/// Everything at once: the tallest version of each section.
+priv fn crowded() -> Snapshot {
+    let s = sample_state(cachy_kit.Palette {})
+    s.set_mode(.Demo, "Dec 25")
+    s.failed_units = ["one.service", "a-really-long-unit-name-that-goes-on-forever.service", "three.service", "four.service"]
+    s.show_system = true
+    s.show_unused = true
+    s.say("Still listening: something started again on :5173", true)
+    s
+}
+
+test "nothing leaves its place, empty, busy or crowded" {
+    let loading = Snapshot { audio_load: .Pending }
+    let failed = Snapshot {}
+    for p in [Probe.Sinks, .DevPorts, .Devices, .Quotas, .Caffeine, .Dnd, .Power, .Scanout] { failed.miss(p) }
+    for s in [loading, failed, calm(), sample_state(cachy_kit.Palette {}), crowded()] {
+        let w = opened(s)
+        let root = ui.key("root")
+        let .Some(foot) = w.rect_of(root.child("footer")) else { fail NotFound {} }
+        assert foot.y + foot.h <= PANEL_H
+        for (column, last) in [("left", "ports"), ("right", "ai")] {
+            let id = root.child("body").child(column).child(last)
+            let .Some(r) = w.rect_of(id) else { fail NotFound {} }
+            assert r.y + r.h <= foot.y
+        }
+        for i in 0..s.ports().len() {
+            if w.rect_of(root.child("body").child("left").child("ports").child("slot").index(i)) is .Some(r) { assert r.y + r.h <= foot.y }
+        }
+        assert w.a11y_count() > 0
+    }
+}
+
+test "an empty desk says so instead of looking broken" {
+    let s = Snapshot { ports_load: .Ready, audio_load: .Ready, devices_load: .Ready }
+    let w = opened(s)
+    let left = ui.key("root").child("body").child("left")
+    assert w.rect_of(left.child("ports").child("none")).is_some()
+    assert w.rect_of(left.child("audio").child("no_mic")).is_some()
+    assert w.rect_of(ui.key("root").child("attention")).is_none()
+    // A failed read is not an empty list.
+    s.miss(.DevPorts)
+    let w2 = opened(s)
+    assert w2.rect_of(left.child("ports").child("none")).is_none()
+    assert w2.rect_of(left.child("ports").child("load")).is_some()
+}

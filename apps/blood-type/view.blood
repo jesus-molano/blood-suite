@@ -1,4 +1,4 @@
-/// The window: header, figures, the sheet being typed, ANSI US keyboard and coach.
+/// The window: header, figures, the sheet being typed, ANSI/ISO keyboard, and Finger Coach.
 namespace blood_type
 
 /// Regular-weight monospace for the text being typed. `noctalia_ui` owns slots 16 to 20 and its
@@ -6,6 +6,8 @@ namespace blood_type
 pub const FACE_CODE: u8 = 21
 pub const WIDTH: f32 = 1020.0
 pub const HEIGHT: f32 = 700.0
+/// Node budget for `ui.Scene` (room for 49 ISO keys with AltGr legends, 3 wrapped lines, and coach).
+pub const SCENE_NODES: u64 = 2048
 
 priv const MAIN_W: f32 = 716.0
 priv const SIDE_W: f32 = 236.0
@@ -135,12 +137,44 @@ priv fn action(mut v: ui.View<Msg>, l: Look, key: str, icon: str, label: str, w:
     v.describe_label(label)
 }
 
+priv struct Chip {
+    key: str
+    icon: str
+    label: str
+    a11y: str
+    w: ui.Sizing
+    msg: Msg
+}
+
+/// Quiet chip for keyboard input settings (layout and physical shape) in the top bar.
+priv fn config_chip(mut v: ui.View<Msg>, l: Look, c: Chip) {
+    let base = l.fill(rgb(l.p.surface_variant), 6.0)
+        .with_border(1.0, rgb(l.p.outline).with_alpha(0.55))
+        .with_hover_bg(rgb(l.p.hover))
+        .with_pressed_bg(rgb(l.p.hover))
+        .with_pad_xy(8.0 * l.k, 0.0)
+    let ink = rgb(l.p.on_surface)
+    let icon_ink = rgb(l.p.on_surface_variant)
+    let box_st = v.style(base)
+    let icon_st = v.style(l.ink(13.0, noctalia_ui.FACE_ICON, icon_ink))
+    let text_st = v.style(l.ink(12.0, noctalia_ui.FACE_STRONG, ink))
+    v.row(c.key, ui.Box { w: c.w, h: l.pt(28.0), gap: 5.0 * l.k, align: .Center, justify: .Center, style: box_st }) { mut v =>
+        if !c.icon.is_empty() {
+            v.text("ico", c.icon, icon_st)
+            v.decorative()
+        }
+        v.text("label", c.label, text_st)
+    }
+    v.on_click(c.msg)
+    v.describe_label(c.a11y)
+}
+
 priv fn mode_width(m: Mode) -> f32 {
     match m {
-        .Spanish => 94.0
-        .Code => 76.0
-        .Shell => 116.0
-        .Weak => 108.0
+        .Spanish => 86.0
+        .Code => 70.0
+        .Shell => 106.0
+        .Weak => 100.0
     }
 }
 
@@ -148,7 +182,9 @@ priv fn header(mut v: ui.View<Msg>, l: Look, a: App) {
     let title = v.style(l.ink(17.0, noctalia_ui.FACE_TITLE, rgb(l.p.on_surface)))
     let modes: [Mode; 4] = [.Spanish, .Code, .Shell, .Weak]
     let goals: [Goal; 3] = [.Seconds15, .Seconds30, .Phrase]
-    v.row("header", ui.Box { h: l.pt(36.0), gap: 14.0 * l.k, align: .Center }) { mut v =>
+    let layout_label = a.layout_chip_label()
+    let shape_label = a.shape().label()
+    v.row("header", ui.Box { h: l.pt(36.0), gap: 10.0 * l.k, align: .Center }) { mut v =>
         v.text("title", "blood-type", title)
         v.space()
         v.row("modes", ui.Box { w: .Hug, gap: 4.0 * l.k }) { mut v =>
@@ -157,9 +193,13 @@ priv fn header(mut v: ui.View<Msg>, l: Look, a: App) {
             }
         }
         v.row("goals", ui.Box { w: .Hug, gap: 4.0 * l.k }) { mut v =>
-            for g in goals { tab(mut v, l, g.label(), "", g.label(), if g is .Phrase { 62.0 } else { 46.0 }, a.goal == g, .SetGoal(g)) }
+            for g in goals { tab(mut v, l, g.label(), "", g.label(), if g is .Phrase { 58.0 } else { 42.0 }, a.goal == g, .SetGoal(g)) }
         }
-        action(mut v, l, "restart", noctalia_ui.ICON_DEBUG_RESTART, "Restart (Tab)", l.pt(136.0), .Outlined, .Restart)
+        v.row("input", ui.Box { w: .Hug, gap: 4.0 * l.k }) { mut v =>
+            config_chip(mut v, l, Chip { key: "layout", icon: noctalia_ui.ICON_KEYBOARD, label: layout_label, a11y: "Layout: $layout_label", w: .Hug, msg: .CycleLayout })
+            config_chip(mut v, l, Chip { key: "shape", icon: "", label: shape_label, a11y: "Shape: $shape_label", w: l.pt(48.0), msg: .ToggleShape })
+        }
+        action(mut v, l, "restart", noctalia_ui.ICON_DEBUG_RESTART, "Restart", l.pt(88.0), .Outlined, .Restart)
     }
 }
 
@@ -321,11 +361,21 @@ priv fn scale(mut v: ui.View<Msg>, l: Look, ratio: f32) {
 }
 
 priv fn hint_text(a: App) -> str {
+    let layout = a.active_layout()
     if a.mode is .Weak { return "Match each key to its finger and take your time" }
     if a.mode is .Shell { return "Esc is on Caps Lock: press it with your left pinky" }
-    if a.mode is .Code { return "The keyboard shows the finger and Shift for each symbol" }
-    if a.accents is .Base { "Base mode ignores accents: type á as a and ñ as n" }
-        else { "Strict mode: accents, ñ, and opening marks must match the text" }
+    if a.mode is .Code {
+        if layout is .ES && a.shape() is .ANSI && a.next_stroke().is_none() {
+            return "Switch shape to ISO (Ctrl+K) or layout to US (Ctrl+L) for < and >"
+        }
+        return "The keyboard shows the finger and Shift for each symbol"
+    }
+    if a.accents is .Base { return "Base mode ignores accents: type á as a and ñ as n" }
+    match layout {
+        .US => "Switch layout to ES or US Intl for strict accents"
+        .USIntl => "Strict mode: accents, ñ, and opening marks must match the text"
+        .ES => "Strict mode: use Ñ, ¡/¿, and dead key ´ (Shift for ¨) before vowels"
+    }
 }
 
 priv fn sheet(mut v: ui.View<Msg>, l: Look, a: App) {
@@ -371,8 +421,53 @@ priv fn special_key(mut v: ui.View<Msg>, l: Look, id: str, label: str, units: f3
     }
 }
 
+/// Inverted-L two-row ISO Enter overlay spanning Rows 1 and 2 on the right edge.
+priv fn iso_enter(mut v: ui.View<Msg>, l: Look) {
+    let bg = rgb(l.p.surface)
+    let edge = rgb(l.p.outline).with_alpha(0.3)
+    let r = 7.0 * l.k
+    let ri = 6.0 * l.k
+    let top_w = key_width(1.5)
+    let stem_w = key_width(1.25)
+    let full_h = 2.0 * KEY_H + KEY_GAP
+    let top_border = v.style(ui.Style {
+        radii: .Some(ui.CornerRadii.new(r, r, 0.0, r))
+        ..ui.Style.plain().with_bg(bg).with_border(1.0, edge)
+    })
+    let stem_border = v.style(ui.Style {
+        radii: .Some(ui.CornerRadii.new(0.0, r, r, r))
+        ..ui.Style.plain().with_bg(bg).with_border(1.0, edge)
+    })
+    let inset = v.style(ui.Style.plain().with_pad_all(1.0))
+    let stem_in = v.style(ui.Style {
+        radii: .Some(ui.CornerRadii.new(0.0, ri, ri, ri))
+        ..ui.Style.plain().with_bg(bg)
+    })
+    let top_in = v.style(ui.Style {
+        radii: .Some(ui.CornerRadii.new(ri, ri, 0.0, ri))
+        ..ui.Style.plain().with_bg(bg)
+    })
+    let text_st = v.style(l.mid(10.5, noctalia_ui.FACE_STRONG, rgb(l.p.on_surface_variant)))
+    v.row("iso_enter_top", ui.Box { w: .Fill, h: l.pt(KEY_H), justify: .End }) { mut v =>
+        v.rect("outer", ui.Box { w: l.pt(top_w), h: l.pt(KEY_H), style: top_border })
+    }
+    v.row("iso_enter_stem", ui.Box { w: .Fill, h: l.pt(full_h), justify: .End }) { mut v =>
+        v.rect("outer", ui.Box { w: l.pt(stem_w), h: l.pt(full_h), style: stem_border })
+    }
+    // Interior fills erase the internal seam between the upper lobe and the vertical stem.
+    v.row("iso_enter_stem_in", ui.Box { w: .Fill, h: l.pt(full_h), justify: .End, style: inset }) { mut v =>
+        v.rect("inner", ui.Box { w: .Fixed(stem_w * l.k - 2.0), h: .Fill, style: stem_in })
+    }
+    v.row("iso_enter_top_in", ui.Box { w: .Fill, h: l.pt(KEY_H), justify: .End, style: inset }) { mut v =>
+        v.row("inner", ui.Box { w: .Fixed(top_w * l.k - 2.0), h: .Fill, align: .Center, justify: .Center, style: top_in }) { mut v =>
+            v.text("label", "Enter", text_st)
+        }
+    }
+}
+
 /// What the keyboard shows besides its caps.
 priv struct Guide {
+    layout: Layout
     next: Option<Stroke>
     /// The key pressed by mistake, until the next keystroke.
     slipped: Option<u64>
@@ -381,19 +476,31 @@ priv struct Guide {
 }
 
 priv fn guide(a: App) -> Guide {
+    let layout = a.active_layout()
     let keys = a.live_keys()
     let heat: Vec<f64> = []
     for i in 0..KEY_COUNT { heat.push(if a.is_running() { 0.0 } else { key_total(keys, i).heat() }) }
     let slipped: Option<u64> = .None
-    if !a.done && a.slip() is .Some(ch) && stroke_for(ch) is .Some(s) { slipped = .Some(s.key) }
-    Guide { next: a.next_stroke(), slipped, heat }
+    if !a.done && a.slip() is .Some(ch) && stroke_for(layout, a.shape(), ch) is .Some(s) { slipped = .Some(s.key) }
+    Guide { layout, next: a.next_stroke(), slipped, heat }
+}
+
+/// Whether `key` should show a compact AltGr legend on its keycap (ES coding symbols).
+priv fn cap_altgr(layout: Layout, key: u64) -> str {
+    if !(layout is .ES) { return "" }
+    if key == 15 { return "" }
+    altgr_char(layout, key)
 }
 
 priv fn char_key(mut v: ui.View<Msg>, l: Look, key: u64, units: f32, g: Guide) {
     let next = g.next
+    let layout = g.layout
     let slipped = g.slipped is .Some(k) && k == key
-    let on = next is .Some(s) && s.key == key
-    let shifted = next is .Some(s) && s.key == key && s.shift
+    let is_target = next is .Some(s) && s.key == key
+    let is_dead_prefix = next is .Some(s) && !(s.dead is .None) && key == DEAD_ACUTE_KEY
+    let on = is_target || is_dead_prefix
+    let shifted = (next is .Some(s) && s.key == key && s.shift) || (next is .Some(s) && s.dead is .Diaeresis && key == DEAD_ACUTE_KEY)
+    let altgr_on = next is .Some(s) && s.key == key && s.altgr
     let warmth = std.num.min(g.heat[key].to_f32() * 1.7, 0.55)
     let base = ui.Color.mix_srgb(blend(l.p.surface, l.p.hover, 0.75), rgb(l.p.error), warmth)
     let edge = ui.Color.mix_srgb(rgb(l.p.outline), rgb(l.p.error), std.num.min(warmth * 2.0, 1.0)).with_alpha(0.55)
@@ -403,19 +510,31 @@ priv fn char_key(mut v: ui.View<Msg>, l: Look, key: u64, units: f32, g: Guide) {
     let soft = if on { ink.with_alpha(0.65) } else { rgb(l.p.on_surface_variant) }
     let strip = v.style(l.fill(if on { ink.with_alpha(0.5) } else { finger_color(l.p, finger_of(key)) }, 1.5))
     let w = key_width(units)
+    let alt = cap_altgr(layout, key)
     // F and J carry the bumps that anchor the hands, drawn as a wider mark.
     let mark: f32 = if key == SPACE_KEY { 120.0 } else if key == 29 || key == 32 { 24.0 } else { 14.0 }
     v.col_ix(key, ui.Box { w: l.pt(w), h: l.pt(KEY_H), align: .Center, style: st }) { mut v =>
         v.col("face", ui.Box { h: l.pt(KEY_H - 8.0), align: .Center, justify: .Center }) { mut v =>
             if key == SPACE_KEY {
                 v.text("base", "Space", v.style(l.mid(10.5, noctalia_ui.FACE_STRONG, if on { ink } else { soft })))
-            } else if is_letter(key) {
-                v.text("base", key_label(key), v.style(l.mid(15.0, FACE_CODE, ink)))
+            } else if is_letter(layout, key) && alt.is_empty() {
+                v.text("base", key_label(layout, key), v.style(l.mid(15.0, FACE_CODE, ink)))
+            } else if is_letter(layout, key) {
+                v.row("pair", ui.Box { w: .Hug, gap: 5.0 * l.k, align: .Center }) { mut v =>
+                    v.text("base", key_label(layout, key), v.style(l.mid(14.0, FACE_CODE, if altgr_on { soft } else { ink })))
+                    v.text("altgr", alt, v.style(l.mid(12.0, FACE_CODE, if altgr_on { ink } else { soft })))
+                }
+            } else if !alt.is_empty() {
+                v.row("pair", ui.Box { w: .Hug, gap: 4.0 * l.k, align: .Center }) { mut v =>
+                    v.text("base", base_char(layout, key), v.style(l.mid(12.5, FACE_CODE, if shifted || altgr_on { soft } else { ink })))
+                    v.text("shift", shift_char(layout, key), v.style(l.mid(12.5, FACE_CODE, if shifted { ink } else { soft })))
+                }
+                v.text("altgr", alt, v.style(l.mid(10.5, FACE_CODE, if altgr_on { ink } else { soft.with_alpha(0.85) })))
             } else {
                 // Side by side, so both symbols stay legible at key size.
                 v.row("pair", ui.Box { w: .Hug, gap: 5.0 * l.k, align: .Center }) { mut v =>
-                    v.text("base", base_char(key), v.style(l.mid(14.0, FACE_CODE, if shifted { soft } else { ink })))
-                    v.text("shift", shift_char(key), v.style(l.mid(14.0, FACE_CODE, if shifted { ink } else { soft })))
+                    v.text("base", base_char(layout, key), v.style(l.mid(14.0, FACE_CODE, if shifted { soft } else { ink })))
+                    v.text("shift", shift_char(layout, key), v.style(l.mid(14.0, FACE_CODE, if shifted { ink } else { soft })))
                 }
             }
         }
@@ -426,39 +545,67 @@ priv fn char_key(mut v: ui.View<Msg>, l: Look, key: u64, units: f32, g: Guide) {
 priv fn keyboard(mut v: ui.View<Msg>, l: Look, a: App) {
     let g = guide(a)
     let next = g.next
-    let shift: Option<Hand> = if next is .Some(s) && s.shift { .Some(shift_hand(s.key)) } else { .None }
-    let left = shift is .Some(h) && h is .Left
-    let right = shift is .Some(h) && h is .Right
+    let shape = a.shape()
+    let layout = a.active_layout()
+    let left = next is .Some(s) && ((s.shift && shift_hand(s.key) is .Left) || (s.dead is .Diaeresis))
+    let right = next is .Some(s) && s.shift && shift_hand(s.key) is .Right
     let altgr = next is .Some(s) && s.altgr
     let escape = next is .Some(s) && s.key == ESC_KEY
+    let show_altgr = layout is .ES || layout is .USIntl || a.accents is .Strict
     let row = ui.Box { h: l.pt(KEY_H), gap: KEY_GAP * l.k }
     v.col("keyboard", ui.Box { h: l.pt(KEYBOARD_H), gap: KEY_GAP * l.k }) { mut v =>
         v.row("digits", row) { mut v =>
             for i in 0..13 { char_key(mut v, l, i, 1.0, g) }
             special_key(mut v, l, "erase", "Backspace", 2.0, false)
         }
-        v.row("upper", row) { mut v =>
-            special_key(mut v, l, "tab", "Tab", 1.5, false)
-            for i in 13..25 { char_key(mut v, l, i, 1.0, g) }
-            char_key(mut v, l, 25, 1.5, g)
-        }
-        v.row("home", row) { mut v =>
-            // Kanata turns Caps Lock into Escape on tap and Hyper on hold.
-            special_key(mut v, l, "caps", "ESC / HYP", 1.75, escape)
-            for i in 26..37 { char_key(mut v, l, i, 1.0, g) }
-            special_key(mut v, l, "enter", "Enter", 2.25, false)
-        }
-        v.row("lower", row) { mut v =>
-            special_key(mut v, l, "shift_l", "Shift", 2.25, left)
-            for i in 37..47 { char_key(mut v, l, i, 1.0, g) }
-            special_key(mut v, l, "shift_r", "Shift", 2.75, right)
+        if shape is .ISO {
+            v.stack("mid_iso", ui.Box { h: l.pt(2.0 * KEY_H + KEY_GAP) }) { mut v =>
+                v.col("rows", ui.Box { gap: KEY_GAP * l.k }) { mut v =>
+                    v.row("upper", row) { mut v =>
+                        special_key(mut v, l, "tab", "Tab", 1.5, false)
+                        for i in 13..25 { char_key(mut v, l, i, 1.0, g) }
+                        v.spacer("enter_top_gap", l.pt(key_width(1.5)), l.pt(KEY_H))
+                    }
+                    v.row("home", row) { mut v =>
+                        // Kanata turns Caps Lock into Escape on tap and Hyper on hold.
+                        special_key(mut v, l, "caps", "ESC / HYP", 1.75, escape)
+                        for i in 26..37 { char_key(mut v, l, i, 1.0, g) }
+                        char_key(mut v, l, 25, 1.0, g)
+                        v.spacer("enter_bot_gap", l.pt(key_width(1.25)), l.pt(KEY_H))
+                    }
+                }
+                iso_enter(mut v, l)
+            }
+            v.row("lower", row) { mut v =>
+                special_key(mut v, l, "shift_l", "Shift", 1.25, left)
+                char_key(mut v, l, ISO_KEY, 1.0, g)
+                for i in 37..47 { char_key(mut v, l, i, 1.0, g) }
+                special_key(mut v, l, "shift_r", "Shift", 2.75, right)
+            }
+        } else {
+            v.row("upper", row) { mut v =>
+                special_key(mut v, l, "tab", "Tab", 1.5, false)
+                for i in 13..25 { char_key(mut v, l, i, 1.0, g) }
+                char_key(mut v, l, 25, 1.5, g)
+            }
+            v.row("home", row) { mut v =>
+                // Kanata turns Caps Lock into Escape on tap and Hyper on hold.
+                special_key(mut v, l, "caps", "ESC / HYP", 1.75, escape)
+                for i in 26..37 { char_key(mut v, l, i, 1.0, g) }
+                special_key(mut v, l, "enter", "Enter", 2.25, false)
+            }
+            v.row("lower", row) { mut v =>
+                special_key(mut v, l, "shift_l", "Shift", 2.25, left)
+                for i in 37..47 { char_key(mut v, l, i, 1.0, g) }
+                special_key(mut v, l, "shift_r", "Shift", 2.75, right)
+            }
         }
         v.row("bottom", row) { mut v =>
             special_key(mut v, l, "ctrl_l", "Ctrl", 1.25, false)
             special_key(mut v, l, "super_l", "Super", 1.25, false)
             special_key(mut v, l, "alt_l", "Alt", 1.25, false)
             char_key(mut v, l, SPACE_KEY, 6.25, g)
-            special_key(mut v, l, "alt_r", if a.accents is .Strict { "AltGr" } else { "Alt" }, 1.25, altgr)
+            special_key(mut v, l, "alt_r", if show_altgr { "AltGr" } else { "Alt" }, 1.25, altgr)
             special_key(mut v, l, "super_r", "Super", 1.25, false)
             special_key(mut v, l, "menu", "Menu", 1.25, false)
             special_key(mut v, l, "ctrl_r", "Ctrl", 1.25, false)
@@ -481,8 +628,10 @@ priv fn hands(mut v: ui.View<Msg>, l: Look, next: Option<Stroke>) {
                     // Bars 0 to 3 are left fingers, 4 and 5 thumbs, 6 to 9 right fingers.
                     let bar: u64 = if slot == 8 { 5 } else if slot < 4 { slot } else { slot + 2 }
                     let pinky: u64 = if shift_hand(s.key) is .Left { 0 } else { 9 }
-                    // AltGr belongs to the right thumb.
-                    on = i == bar || (s.shift && i == pinky) || (s.altgr && i == 5)
+                    // AltGr belongs to the right thumb; ES dead acute uses the right pinky (+ left Shift for `¨`).
+                    let dead_pinky = !(s.dead is .None) && i == 9
+                    let dead_shift = s.dead is .Diaeresis && i == 0
+                    on = i == bar || (s.shift && i == pinky) || (s.altgr && i == 5) || dead_pinky || dead_shift
                 }
                 let c = if on { rgb(l.p.primary) } else { finger_color(l.p, kinds[i]).with_alpha(0.45) }
                 let st = v.style(l.fill(c, 7.0))
@@ -496,13 +645,33 @@ priv fn hands(mut v: ui.View<Msg>, l: Look, next: Option<Stroke>) {
     }
 }
 
-/// Which modifiers to hold, and with which finger.
-priv fn modifier_text(s: Stroke) -> str {
+/// Which modifiers or dead-key sequence to press, and with which fingers.
+pub fn modifier_text(layout: Layout, s: Stroke) -> str {
     let side = if shift_hand(s.key) is .Left { "left" } else { "right" }
-    if s.altgr && s.shift { "Hold AltGr with your right thumb and $side Shift with your $side pinky" }
-        else if s.altgr { "Hold AltGr with your right thumb" }
-        else if s.shift { "Hold $side Shift with your $side pinky" }
-        else { "No Shift needed" }
+    match s.dead {
+        .Acute => {
+            if s.shift { "Press ´ (right pinky), then $side Shift + ${key_label(layout, s.key)}" }
+                else { "Press ´ (right pinky), then ${base_char(layout, s.key)}" }
+        }
+        .Diaeresis => {
+            if s.shift { "Press Shift + ´ (¨, right pinky), then $side Shift + ${key_label(layout, s.key)}" }
+                else { "Press Shift + ´ (¨, right pinky), then ${base_char(layout, s.key)}" }
+        }
+        .None => {
+            if s.altgr && s.shift { "Hold AltGr with your right thumb and $side Shift with your $side pinky" }
+                else if s.altgr { "Hold AltGr with your right thumb" }
+                else if s.shift { "Hold $side Shift with your $side pinky" }
+                else { "No Shift needed" }
+        }
+    }
+}
+
+priv fn coach_key_text(layout: Layout, s: Stroke) -> str {
+    match s.dead {
+        .Acute => "Keys: ´ then ${key_label(layout, s.key)}"
+        .Diaeresis => "Keys: ¨ then ${key_label(layout, s.key)}"
+        .None => "Key: ${key_label(layout, s.key)}"
+    }
 }
 
 priv fn coach(mut v: ui.View<Msg>, l: Look, a: App) {
@@ -511,6 +680,8 @@ priv fn coach(mut v: ui.View<Msg>, l: Look, a: App) {
     let hold = v.style(l.ink(13.0, noctalia_ui.FACE_STRONG, rgb(l.p.on_surface)))
     let body = v.style(l.ink(12.5, noctalia_ui.FACE_BODY, rgb(l.p.on_surface_variant)))
     let cap = v.style(l.fill(rgb(l.p.hover), 8.0).with_border(1.0, rgb(l.p.outline).with_alpha(0.7)))
+    let layout = a.active_layout()
+    let shape = a.shape()
     let next = a.next_stroke()
     v.col("coach", ui.Box { h: l.pt(STRIP_H + 10.0 + SHEET_H), gap: 12.0 * l.k }) { mut v =>
         v.row("title", ui.Box { h: l.pt(STRIP_H), align: .Center }) { mut v => v.text("heading", "Finger coach", heading) }
@@ -523,13 +694,29 @@ priv fn coach(mut v: ui.View<Msg>, l: Look, a: App) {
                 }
                 v.col("who", ui.Box { gap: 3.0 * l.k }) { mut v =>
                     v.text("finger", finger_name(s.key), strong)
-                    v.text("key", "Key: ${key_label(s.key)}", body)
+                    v.text("key", coach_key_text(layout, s), body)
                 }
             }
-            v.text_box("hold", modifier_text(s), .Fill, .Hug, hold)
-            v.text_box("reach", reach_text(s.key), .Fill, .Hug, body)
-            if s.altgr {
+            v.text_box("hold", modifier_text(layout, s), .Fill, .Hug, hold)
+            v.text_box("reach", reach_text(layout, shape, s.key), .Fill, .Hug, body)
+            if s.altgr && layout is .USIntl {
                 v.text_box("layout", "Requires the us(altgr-intl) layout or a Compose key; the plain us layout cannot type it.", .Fill, .Hug, body)
+            }
+        } else if !a.done && a.next_char() is .Some(ch) {
+            let glyph_st = v.style(l.mid(26.0, FACE_CODE, rgb(l.p.on_surface)))
+            v.row("target", ui.Box { gap: 12.0 * l.k, align: .Center }) { mut v =>
+                v.row("cap", ui.Box { w: l.pt(54.0), h: l.pt(54.0), align: .Center, justify: .Center, style: cap }) { mut v =>
+                    v.text("glyph", char_name(ch), glyph_st)
+                }
+                v.col("who", ui.Box { gap: 3.0 * l.k }) { mut v =>
+                    v.text("finger", if layout is .ES { "ANSI keyboard" } else { "Plain US layout" }, strong)
+                    v.text("key", if layout is .ES { "No < > key" } else { "No accent key" }, body)
+                }
+            }
+            if layout is .ES && shape is .ANSI {
+                v.text_box("layout", "Switch shape to ISO (Ctrl+K) or layout to US (Ctrl+L) for < and >.", .Fill, .Hug, body)
+            } else {
+                v.text_box("layout", "Switch layout to ES or US Intl for strict accents", .Fill, .Hug, body)
             }
         } else {
             v.text_box("rest", "Relax your hands and return to the home row: index fingers on F and J.", .Fill, .Hug, body)
@@ -593,6 +780,7 @@ priv fn weak_panel(mut v: ui.View<Msg>, l: Look, a: App) {
     let muted = v.style(l.ink(11.5, noctalia_ui.FACE_BODY, rgb(l.p.on_surface_variant)))
     let count_st = v.style(l.figure(11.5, rgb(l.p.on_surface_variant)))
     let glyph = v.style(l.mid(13.5, FACE_CODE, rgb(l.p.on_surface)))
+    let layout = a.active_layout()
     let keys = a.live_keys()
     let weak = a.weak()
     let recorded = !weak.is_empty() || !a.stats.history.is_empty()
@@ -607,7 +795,7 @@ priv fn weak_panel(mut v: ui.View<Msg>, l: Look, a: App) {
             let cap = v.style(l.fill(ui.Color.mix_srgb(rgb(l.p.hover), rgb(l.p.error), warm), 5.0))
             v.row_ix(slot, ui.Box { h: l.pt(25.0), gap: 9.0 * l.k, align: .Center }) { mut v =>
                 v.row("cap", ui.Box { w: l.pt(30.0), h: l.pt(25.0), align: .Center, justify: .Center, style: cap }) { mut v =>
-                    v.text("glyph", char_name(slot_char(slot)), glyph)
+                    v.text("glyph", char_name(slot_char(layout, slot)), glyph)
                 }
                 v.text("finger", finger_name(slot_key(slot)), name)
                 v.space()
@@ -626,7 +814,10 @@ priv fn weak_panel(mut v: ui.View<Msg>, l: Look, a: App) {
 priv fn bind_keys(mut v: ui.View<Msg>, a: App) {
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
-    let accented: [u32; 16] = [0xbf, 0xa1, 0xe1, 0xe9, 0xed, 0xf3, 0xfa, 0xfc, 0xf1, 0xc1, 0xc9, 0xcd, 0xd3, 0xda, 0xdc, 0xd1]
+    let extra_chars: [u32; 25] = [
+        0xbf, 0xa1, 0xe1, 0xe9, 0xed, 0xf3, 0xfa, 0xfc, 0xf1, 0xc1, 0xc9, 0xcd, 0xd3, 0xda, 0xdc, 0xd1
+        0xba, 0xaa, 0xb7, 0xe7, 0xc7, 0x20ac, 0xac, 0xb4, 0xa8
+    ]
     v.key(.Tab, plain, .Restart)
     // `noctalia_ui.bind_ctrl` only takes characters, and Linux reports the physical Ctrl as `cmd`.
     v.key(.Enter, ui.Mods { cmd: true }, .Next)
@@ -640,6 +831,8 @@ priv fn bind_keys(mut v: ui.View<Msg>, a: App) {
     noctalia_ui.bind_ctrl(mut v, '6', Msg.SetGoal(.Seconds30))
     noctalia_ui.bind_ctrl(mut v, '7', Msg.SetGoal(.Phrase))
     noctalia_ui.bind_ctrl(mut v, 't', Msg.ToggleAccents)
+    noctalia_ui.bind_ctrl(mut v, 'l', Msg.CycleLayout)
+    noctalia_ui.bind_ctrl(mut v, 'k', Msg.ToggleShape)
     noctalia_ui.bind_ctrl(mut v, 'q', Msg.Quit)
     if a.confirming_wipe { v.key(.Escape, plain, .CancelWipe) }
         else if a.expects_escape() { v.key(.Escape, plain, .Type(ESC)) }
@@ -658,7 +851,7 @@ priv fn bind_keys(mut v: ui.View<Msg>, a: App) {
         v.key(.Char { ch: c }, plain, .Type(c))
         v.key(.Char { ch: c }, shift, .Type(c))
     }
-    for c in accented {
+    for c in extra_chars {
         v.key(.Char { ch: c }, plain, .Type(c))
         v.key(.Char { ch: c }, shift, .Type(c))
     }
@@ -671,7 +864,7 @@ priv fn shortcut_footer(mut v: ui.View<Msg>, l: Look, a: App) {
         else if a.is_running() { "Esc restart" }
         else { "Esc quit" }
     v.row("shortcuts", ui.Box { h: l.pt(FOOT_H), align: .Center, justify: .Center }) { mut v =>
-        v.text("legend", "Ctrl+1–4 mode · Ctrl+5–7 length · Ctrl+T accents · Tab / Ctrl+R restart · Ctrl+Enter skip · $esc_help · Ctrl+Q quit", quiet)
+        v.text("legend", "Ctrl+1–4 mode · Ctrl+5–7 length · Ctrl+T accents · Ctrl+L layout · Ctrl+K shape · Tab restart · Ctrl+Enter skip · $esc_help · Ctrl+Q quit", quiet)
     }
 }
 

@@ -1,0 +1,278 @@
+/// Listening ports, and the rules that decide which processes may be stopped.
+namespace cachy_cockpit
+
+/// The kernel keeps only this many characters of a process name.
+const COMM_MAX: u64 = 15
+
+/// Programs the session depends on. Stopping one would end the desktop, the agents or the remote
+/// session that shows this very panel.
+const CRITICAL_EXACT: [str; 12] = [
+    "t3", "t3code", "cloudflared", "agy", "claude", "codex", "hyprland", "noctalia", "pipewire", "wireplumber",
+    "kanata", "1password"
+]
+const CRITICAL_PREFIX: [str; 6] = ["deskflow", "localsend", "xdg-desktop-portal", "dbus-broker", "pipewire-", "t3-resource"]
+
+/// Service that runs T3 Code itself. Its agents work in `app-t3code-agents.slice`, and what they
+/// start there is fair game.
+const T3_SERVICE: str = "t3code.service"
+
+/// One socket as a listing reports it.
+@derive(Eq)
+pub struct Listener {
+    pub port: u64
+    /// 0 when the owner belongs to another user.
+    pub pid: u64
+    pub address: str
+    pub process: str
+}
+
+/// What `/proc` says about a process.
+@derive(Eq)
+pub struct Process {
+    pub comm: str = ""
+    /// Base names of the program and, for an interpreter, of the script it runs.
+    pub programs: Vec<str> = []
+    pub uid: Option<u64> = .None
+    pub cgroup: str = ""
+    pub start: Option<u64> = .None
+    pub project: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Guard {
+    Allowed
+    /// This panel.
+    Itself
+    Critical
+    OtherUser
+    T3Service
+    /// Its identity could not be read, so it cannot be checked again before a signal.
+    Unknown
+}
+
+@derive(Eq)
+pub struct Port {
+    pub number: u64
+    pub pid: u64
+    pub process: str
+    pub project: str = ""
+    pub address: str
+    /// How many more addresses the same process listens on.
+    pub more: u64 = 0
+    pub start: u64 = 0
+    pub guard: Guard = .Unknown
+}
+
+pub fn Guard.reason(g: Guard) -> str {
+    match g {
+        .Allowed => ""
+        .Itself => "This is Cockpit"
+        .Critical => "Your session depends on this process"
+        .OtherUser => "Owned by another user"
+        .T3Service => "Part of T3 Code"
+        .Unknown => "Could not verify this process"
+    }
+}
+
+/// Whether `name` is a critical program, also when the kernel cut it to 15 characters.
+pub fn is_critical_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    for exact in CRITICAL_EXACT {
+        if low == exact { return true }
+    }
+    for head in CRITICAL_PREFIX {
+        if low.starts_with(head) { return true }
+        if low.len() == COMM_MAX && head.starts_with(low) { return true }
+    }
+    false
+}
+
+/// Whether a `/proc/<pid>/cgroup` path runs through the T3 Code service unit itself.
+pub fn in_t3_service(cgroup: str) -> bool {
+    for line in cgroup.lines() {
+        for part in line.trim().split("/") {
+            if part == T3_SERVICE { return true }
+        }
+    }
+    false
+}
+
+/// Decides whether `pid` may be stopped by a user with id `self_uid`.
+pub fn guard_of(pid: u64, p: Process, self_pid: u64, self_uid: u64) -> Guard {
+    if pid == self_pid { return .Itself }
+    if is_critical_name(p.comm) { return .Critical }
+    for name in p.programs {
+        if is_critical_name(name) { return .Critical }
+    }
+    let .Some(uid) = p.uid else { return .Unknown }
+    if uid != self_uid { return .OtherUser }
+    if p.cgroup.trim().is_empty() || p.start.is_none() || pid <= 1 { return .Unknown }
+    if in_t3_service(p.cgroup) { return .T3Service }
+    .Allowed
+}
+
+// ---- Parsing ----
+
+/// Drops the brackets and the interface from an address as `ss` writes it.
+priv fn bare_address(text: str) -> str {
+    let plain = text.replace("[", "").replace("]", "")
+    plain.split("%")[0].clone()
+}
+
+/// Parses `dev-ports list` rows: `port_N_pid_P_addr_A<TAB>Port N (A) - PROCESS[ - WORKTREE]`.
+pub fn parse_dev_ports(text: str) -> Vec<Listener> {
+    let out: Vec<Listener> = []
+    for line in text.lines() {
+        let row = std.text.split_once(line, "\t") catch { NotFound => continue }
+        let token = std.text.split_once(row.before, "_addr_") catch { NotFound => continue }
+        let ids = token.before.split("_")
+        if ids.len() != 4 || ids[0] != "port" || ids[2] != "pid" { continue }
+        let port = std.num.parse_u64(ids[1]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let pid = std.num.parse_u64(ids[3]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let words = row.after.split(" - ")
+        if words.len() < 2 { continue }
+        out.push(Listener { port, pid, address: bare_address(token.after), process: words[1].trim() })
+    }
+    out
+}
+
+/// Parses `ss -H -ltnp`. `ss` names a process only for sockets the current user may inspect.
+pub fn parse_sockets(text: str) -> Vec<Listener> {
+    let out: Vec<Listener> = []
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() < 5 || cols[0] != "LISTEN" { continue }
+        let parts = cols[3].split(":")
+        if parts.len() < 2 { continue }
+        let tail = parts[parts.len() - 1].clone()
+        let port = std.num.parse_u64(tail) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let address = bare_address(cols[3][0..cols[3].len() - tail.len() - 1].clone())
+        let owners = line.split("(\"")
+        if owners.len() < 2 {
+            out.push(Listener { port, pid: 0, address, process: "" })
+            continue
+        }
+        for i in 1..owners.len() {
+            // `node",pid=812,fd=30),`
+            let named = std.text.split_once(owners[i], "\",pid=") catch { NotFound => continue }
+            let pid = std.num.parse_u64(named.after.split(",")[0]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+            out.push(Listener { port, pid, address: address.clone(), process: named.before })
+        }
+    }
+    out
+}
+
+/// Whether `pid` still listens on `port` in `ss -H -ltnp` output.
+pub fn listens(text: str, port: u64, pid: u64) -> bool {
+    for l in parse_sockets(text) {
+        if l.port == port && l.pid == pid { return true }
+    }
+    false
+}
+
+pub fn anyone_listens(text: str, port: u64) -> bool {
+    for l in parse_sockets(text) {
+        if l.port == port { return true }
+    }
+    false
+}
+
+/// The `Uid:` line of `/proc/<pid>/status` holds the real id first.
+pub fn parse_uid(status: str) -> Option<u64> {
+    for line in status.lines() {
+        if !line.starts_with("Uid:") { continue }
+        let ids = std.text.split_whitespace(line)
+        if ids.len() < 2 { return .None }
+        let uid = std.num.parse_u64(ids[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        return .Some(uid)
+    }
+    .None
+}
+
+/// Program and script names from the NUL-separated `/proc/<pid>/cmdline`. Node sets its process
+/// name to `MainThread`, so a critical program can only be told by the script it runs.
+pub fn parse_programs(cmdline: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let args = cmdline.split("\0")
+    for i in 0..std.num.min(args.len(), 2u64) {
+        if args[i].is_empty() || args[i].starts_with("-") { continue }
+        let parts = args[i].split("/")
+        out.push(parts[parts.len() - 1].clone())
+    }
+    out
+}
+
+// ---- Addresses ----
+
+priv fn is_ipv4(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        let n = std.num.parse_u64(part) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        if n > 255 { return false }
+    }
+    true
+}
+
+priv fn is_ipv6(text: str) -> bool {
+    if !text.contains(":") || text.len() > 45 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.') { return false }
+    }
+    true
+}
+
+/// The URL a browser on this machine should open, or `.None` for an address that is not an IP.
+pub fn port_url(address: str, port: u64) -> Option<str> {
+    let host = match address {
+        "*" | "0.0.0.0" | "" => "127.0.0.1"
+        "::" | "::1" => "[::1]"
+        _ => if is_ipv4(address) { address.clone() } else if is_ipv6(address) { "[$address]" } else { return .None }
+    }
+    .Some("http://$host:$port")
+}
+
+/// Lower opens more reliably: loopback first, then every interface, then one fixed address.
+priv fn address_rank(address: str) -> u64 {
+    match address {
+        "127.0.0.1" => 0
+        "0.0.0.0" | "*" => 1
+        "::1" => 2
+        "::" => 3
+        _ => if is_ipv4(address) { 4 } else { 5 }
+    }
+}
+
+/// `127.0.0.1:5173` or `[::1]:5173`.
+pub fn Port.endpoint(p: Port) -> str {
+    let host = if p.address.contains(":") { "[${p.address}]" } else { p.address.clone() }
+    "$host:${p.number}"
+}
+
+/// One row per process and port, joining the addresses it listens on.
+pub fn merge_listeners(list: Vec<Listener>) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for l in list {
+        let at = out.len()
+        for i in 0..out.len() {
+            if out[i].number == l.port && out[i].pid == l.pid { at = i }
+        }
+        if at == out.len() {
+            out.push(Port { number: l.port, pid: l.pid, process: l.process.clone(), address: l.address.clone() })
+        } else if out[at].address != l.address {
+            out[at].more += 1
+            if address_rank(l.address) < address_rank(out[at].address) { out[at].address = l.address.clone() }
+        }
+    }
+    out.sort_by { a, b => if a.number == b.number { a.pid.cmp(b.pid) } else { a.number.cmp(b.number) } }
+    out
+}
+
+/// Fills `p` with what `/proc` says about its owner.
+pub fn Port.identify(mut p: Port, info: Process, self_pid: u64, self_uid: u64) {
+    p.guard = if p.pid == 0 { .OtherUser } else { guard_of(p.pid, info, self_pid, self_uid) }
+    p.start = info.start ?? 0
+    p.project = info.project.clone()
+    if p.process == "MainThread" && !info.programs.is_empty() { p.process = info.programs[0].clone() }
+}

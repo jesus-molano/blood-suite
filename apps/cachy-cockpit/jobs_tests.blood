@@ -1,0 +1,243 @@
+/// Lanes, chains and files. Only `true`, `false`, `echo` and `sleep` ever run here; anything that would
+/// touch the desktop runs under `Process.Test`, which starts nothing.
+namespace cachy_cockpit
+
+priv fn report() -> Report { Report { doing: "Working…", done: "Done", failed: "Failed" } }
+
+/// Polls until nothing is left, for at most five seconds.
+priv fn settle(mut q: Jobs, mut s: Snapshot) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    for _ in 0..500 {
+        if !q.poll(mut s) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Waits in real time for the volume command on its way to finish, while the test clock stands
+/// still.
+priv fn await_lane(mut q: Jobs, mut s: Snapshot) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    for _ in 0..400 {
+        let _ = q.poll(mut s)
+        let busy = q.running { t => t is .Lane }
+        if !busy { return }
+        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+priv fn put_helper(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    std.sys.Fs.close(move fd)?
+}
+
+test "helpers are looked up in ~/.local/bin and then PATH" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cachy-cockpit-helpers-")?
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        put_helper("$root/home/.local/bin/ai-provider")?
+        put_helper("$root/bin/pactl")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "$root/home")
+            std.sys.Env.Test.set("PATH", "$root/bin")
+            assert resolve_argv(["ai-provider", "get"]) == ["$root/home/.local/bin/ai-provider", "get"]
+            assert resolve_argv(["pactl"]) == ["$root/bin/pactl"]
+            assert resolve_argv(["missing-tool", "x"]) == ["missing-tool", "x"]
+            assert resolve_argv([]).is_empty()
+        }
+    }
+}
+
+test "timeouts depend on the task and survive a clock that goes backwards" {
+    assert !job_timed_out(.Step, 1_000_000, 500_000)
+    assert !job_timed_out(.Step, 1_000, 1_000 + STEP_LIMIT_NS)
+    assert job_timed_out(.Step, 1_000, 1_001 + STEP_LIMIT_NS)
+    assert !job_timed_out(.Read(.Quotas), 0, PROBE_LIMIT_NS)
+    assert job_timed_out(.Read(.Quotas), 0, PROBE_LIMIT_NS + 1)
+    assert job_timed_out(.Lane, 0, LANE_LIMIT_NS + 1)
+}
+
+test "a chain runs its steps in order and stops at the first failure" {
+    provide { std.sys.Host } {
+        let s = Snapshot {}
+        let q = Jobs.new()
+        q.act(mut s, report(), [.Run(["true"]), .Pause(20_000_000), .Run(["true"])], [])
+        assert s.notice == "Working…"
+        assert q.unfinished()
+        settle(mut q, mut s)
+        assert q.is_idle()
+        assert s.notice == "Done" && !s.notice_bad
+        q.act(mut s, report(), [.Run(["false"]), .HandOff(["true"])], [])
+        settle(mut q, mut s)
+        assert s.notice == "Failed" && s.notice_bad
+        assert !s.leave
+        q.act(mut s, report(), [.Run(["true"]), .HandOff(["true"])], [])
+        settle(mut q, mut s)
+        assert s.leave
+        q.close()
+    }
+}
+
+test "only one action runs at a time, and a hung one is given up" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Fs.Empty } {
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
+        let s = Snapshot {}
+        let q = Jobs.new()
+        q.act(mut s, report(), [.Run(["sleep", "60"])], [])
+        assert q.acting()
+        assert !q.unfinished()
+        q.act(mut s, report(), [.Run(["true"])], [])
+        assert s.notice == "Wait for the previous action to finish"
+        std.sys.Clock.Test.advance(std.time.millis(31_000))
+        let _ = q.poll(mut s)
+        assert !q.acting()
+        assert s.notice == "Failed"
+        q.close()
+    }
+}
+
+test "volume commands replace each other, keep their pace and ignore a slow action" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Fs.Empty } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let s = Snapshot {}
+        let q = Jobs.new()
+        q.act(mut s, report(), [.Run(["sleep", "60"])], [])
+        for i in 0..20 { q.tune("volume a", ["echo", "$i"]) }
+        q.tune("mute a", ["true"])
+        assert q.lane.len() == 2
+        assert q.lane[0].argv == ["echo", "19"]
+        // The first goes out at once, though the action is still running.
+        let _ = q.poll(mut s)
+        assert q.lane.len() == 1
+        assert q.acting()
+        let sending = q.running { t => t is .Lane }
+        assert sending
+        // The first is done, but no time has passed for the lane, so the second has to wait.
+        await_lane(mut q, mut s)
+        let _ = q.poll(mut s)
+        assert q.lane.len() == 1
+        std.sys.Clock.Test.advance(std.time.nanos(LANE_GAP_NS))
+        let _ = q.poll(mut s)
+        assert q.lane.is_empty()
+        assert s.notice == "Working…"
+        // Ends the sleeping child.
+        std.sys.Clock.Test.advance(std.time.millis(31_000))
+        let _ = q.poll(mut s)
+        assert !q.acting()
+        q.close()
+    }
+}
+
+test "a listing read before a volume change is thrown away" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Fs.Empty } {
+        let s = sample_state(cachy_kit.Palette {})
+        s.audio_rev = 4
+        let q = Jobs.new()
+        q.finish_read(mut s, .Sinks, true, "[]", 3)
+        assert q.audio_stale
+        assert s.sinks.len() == 3
+        assert !q.is_idle()
+        q.finish_read(mut s, .Sinks, true, "[]", 4)
+        assert s.sinks.is_empty()
+        q.close()
+    }
+}
+
+test "wishes report commands that cannot start" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Fs.Empty } {
+        let s = sample_state(cachy_kit.Palette {})
+        let q = Jobs.new()
+        run_wish(mut s, mut q, .SetMode { from: .Demo, to: .Normal })
+        assert s.notice == "Could not switch to Normal" && s.notice_bad
+        assert !q.acting()
+        run_wish(mut s, mut q, .SetMode { from: .Normal, to: .Demo })
+        assert !s.leave
+        run_wish(mut s, mut q, .Open("http://127.0.0.1:5173"))
+        assert s.notice == "Could not open http://127.0.0.1:5173"
+        run_wish(mut s, mut q, .SetVolume { output: true, node: "hdmi1", percent: 40 })
+        run_wish(mut s, mut q, .SetMute { output: false, node: "mic", muted: true })
+        assert q.lane[0].argv == ["pactl", "set-sink-volume", "hdmi1", "40%"]
+        assert q.lane[1].argv == ["pactl", "set-source-mute", "mic", "1"]
+        q.lane = []
+        assert !copy_detached("text")
+        q.close()
+    }
+}
+
+test "SIGTERM reaches only the process whose identity still matches" {
+    provide { std.sys.Host } {
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+        let child = std.sys.spawn_io(std.sys.argv_command(["sleep", "30"]), options)?
+        let pid = child.pid().to_u64()
+        let sockets = "LISTEN 0 511 127.0.0.1:5173 0.0.0.0:* users:((\"sleep\",pid=$pid,fd=3))\n"
+        let info = inspect_process(pid)
+        let start = info.start ?? 0
+        let s = Snapshot {}
+        let q = Jobs.new()
+        let p = Port { number: 5173, pid, process: "sleep", address: "127.0.0.1", start: start + 1, guard: .Allowed }
+        q.chain = .Some(Chain { report: report(), steps: [], then: [] })
+        q.terminate(mut s, p, true, sockets)
+        let refused = s.notice.clone()
+        let checks_before = q.rechecks.len()
+        let early = child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+
+        // Under `t3code.service` itself the guard refuses this one too, which is just as right.
+        let allowed = guard_of(pid, info, std.sys.Process.pid().to_u64(), info.uid ?? 0) == .Allowed
+        p.start = start
+        q.chain = .Some(Chain { report: report(), steps: [], then: [] })
+        q.terminate(mut s, p, true, sockets)
+        let checks = q.rechecks.len()
+        let wait_ns: u64 = if allowed { 2_000_000_000 } else { 0 }
+        let exit = child.wait_within(wait_ns) catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        // Nothing may fail before this, or the child would outlive the test.
+        child.abort()
+        q.rechecks = []
+        q.close()
+
+        assert refused == "sleep on :5173 has changed. Nothing was stopped"
+        assert checks_before == 0
+        assert early.is_none()
+        assert checks == (if allowed { 1 } else { 0 })
+        if allowed { assert exit == Option<std.sys.Exit>.Some(.Signal(SIGTERM.to_u8())) } else { assert exit.is_none() }
+    }
+}
+
+test "the quota cache is private, replaced whole and shown before the live answer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cachy-cockpit-cache-")?
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        let path = "$root/state/cachy-cockpit/ai-cache.json"
+        assert write_private(path, "{\"active\": \"codex\", \"providers\": [], \"updatedAt\": 7}")
+        assert write_private(path, "{\"active\": \"claude\", \"providers\": [{\"id\": \"codex\", \"enabled\": true}], \"updatedAt\": 9}")
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat("$root/state/cachy-cockpit")?.mode & 0o777 == 0o700
+        assert std.sys.Fs.list("$root/state/cachy-cockpit")?.len() == 1
+        let s = Snapshot {}
+        load_ai_cache(mut s, path)
+        assert s.quotas_at == 9
+        assert s.quotas.len() == 1
+        assert s.quotas_load is .Pending
+        load_ai_cache(mut s, "$root/missing.json")
+        assert s.quotas_at == 9
+    }
+}
+
+test "the mode comes from its state file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cachy-cockpit-mode-")?
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_STATE_HOME", root)
+            let s = Snapshot {}
+            read_mode(mut s)
+            assert s.mode_load is .Ready
+            assert s.mode == .Normal
+            std.sys.Fs.make_dir_all("$root/dotfiles/desktop-focus-mode")?
+            std.sys.write_text("$root/dotfiles/desktop-focus-mode/state", "dnd=off\nmode=demo\n")?
+            read_mode(mut s)
+            assert s.mode == .Demo
+            assert s.mode_since.len() == 5
+        }
+    }
+}

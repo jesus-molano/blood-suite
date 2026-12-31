@@ -100,11 +100,20 @@ priv const SHELL: [str; 34] = [
 // A drill draws from one bank only: prose words for letters, code tokens as soon as a target is a
 // symbol, a digit or Escape.
 priv const WORD_BANK: str = "water queen quick quiet quote equal jump judge major enjoy keep knife kayak market whisky exam extra exact next taxi valley value every voice above hammer house human north bridge below cable cube craft cloud change dance daily dozen field final focus fresh green grape garden giant hour island idea image large light lemon mango metal minor music night noise ocean orange order paper plaza pocket river round radio salt silver smile table today under union urban visit window world web yellow youth year zebra zone puzzle pizza xylophone"
-/// Spanish, because only that language trains the AltGr layer of strict accents.
+/// Spanish words used to train accents, `ñ`, `¿`, and `¡` in Strict mode.
 priv const STRICT_WORDS: str = "¿quién? ¿cuándo? ¿dónde? ¡vamos! ¡hola! año niño mañana leña café aquí avión útil tú pingüino cigüeña quizá río xilófono búho kilómetro cuñado señal"
 priv const TOKEN_BANK: str = r#"{ok:true} {id} [0] [i+1] list[2] (x) f(a,b) () => -> :: != == && || a|b a&b x+=1 n-1 a-b --force -la _tmp my_var i++ 2*3 *.md #tag @user 50% $HOME ^2 ~/.zshrc `ls` 'a' "ok" "x": x:y; end; a,b v1.2 ./run src/main /etc a\b \n why? x?.y !done <T> x<3 y>=4 10 21 32 43 54 65 76 87 98 109 1980 2468 1357 key=1 zip jq pwd kill exec zsh null void while npm fzf make grep curl bg i␛ A;␛ ciw␛ :w <Esc> Vec<u8> OK PATH"#
 
 pub const HOME_KEYS: [u64; 8] = [29, 32, 28, 33, 27, 34, 26, 35]
+
+/// Home-row slots usable under the active layout and accent rule.
+/// On ES + Base, key 35 (`ñ`) folds to `n`, so the fallback drill sticks to the 7 ASCII home keys.
+pub fn home_keys_for(layout: Layout, accents: Accents) -> Vec<u64> {
+    if layout is .ES && accents is .Base {
+        return [29, 32, 28, 33, 27, 34, 26]
+    }
+    HOME_KEYS.to_vec()
+}
 
 /// Advances a linear congruential sequence; drills only need variety, not secrecy.
 @overflow(wrap)
@@ -140,52 +149,58 @@ pub fn entries(mode: Mode, accents: Accents) -> Vec<str> {
     }
 }
 
-/// True when typing `word` needs the exact stroke of `slot`.
-pub fn uses_slot(word: str, slot: u64, accents: Accents) -> bool {
+/// True when typing `word` needs the exact stroke of `slot` under `layout`.
+pub fn uses_slot(word: str, slot: u64, accents: Accents, layout: Layout) -> bool {
     for c in word.chars() {
         let scalar: u32 = c
-        if stroke_for(accents.expected(scalar)) is .Some(s) && s.slot() == slot { return true }
+        if stroke_for(layout, .ISO, accents.expected(scalar)) is .Some(s) && s.slot() == slot { return true }
     }
     false
 }
 
-/// True when prose words can train every target.
-pub fn is_prose_drill(targets: Vec<u64>) -> bool {
+/// True when prose words can train every target slot under `layout`.
+pub fn is_prose_drill(targets: Vec<u64>, layout: Layout) -> bool {
     for slot in targets {
-        if !is_altgr_slot(slot) && !is_letter(slot_key(slot)) { return false }
+        let ch = slot_char(layout, slot)
+        if ch == 0 { return false }
+        if !is_accent_slot(layout, slot) && !is_letter(layout, slot_key(slot)) { return false }
+        // `€` sits on `e` (AltGr) and `}` sits on `ç` (AltGr) in ES: those are symbols, not prose.
+        if slot >= 2 * KEY_COUNT && slot < 3 * KEY_COUNT && !is_accent_slot(layout, slot) { return false }
     }
     true
 }
 
 /// Bank entries that exercise `slot`. A capital letter also accepts words that start with it.
-priv fn fitting(bank: Vec<str>, slot: u64, accents: Accents) -> Vec<str> {
+priv fn fitting(bank: Vec<str>, slot: u64, accents: Accents, layout: Layout) -> Vec<str> {
     let out: Vec<str> = []
     let key = slot_key(slot)
-    let capital = is_letter(key) && slot == key + KEY_COUNT
+    let capital = is_letter(layout, key) && slot == key + KEY_COUNT
+    let prefix = base_char(layout, key)
     for word in bank {
-        if uses_slot(word, slot, accents) {
+        if uses_slot(word, slot, accents, layout) {
             out.push(word.clone())
-        } else if capital && word.starts_with(base_char(key)) {
-            out.push("${shift_char(key)}${word[1..word.len()]}")
+        } else if capital && !prefix.is_empty() && word.starts_with(prefix) {
+            out.push("${shift_char(layout, key)}${word[prefix.len()..word.len()]}")
         }
     }
     out
 }
 
 /// Builds `count` words that rotate through the target slots, so every word exercises a weak one.
-pub fn drill(targets: Vec<u64>, seed: u64, count: u64, accents: Accents) -> Vec<str> {
-    let bank = if is_prose_drill(targets) { WORD_BANK.split(" ") } else { TOKEN_BANK.split(" ") }
-    if is_prose_drill(targets) && accents is .Strict { bank.append_move(STRICT_WORDS.split(" ")) }
+pub fn drill(targets: Vec<u64>, seed: u64, count: u64, accents: Accents, layout: Layout) -> Vec<str> {
+    let prose = is_prose_drill(targets, layout)
+    let bank = if prose { WORD_BANK.split(" ") } else { TOKEN_BANK.split(" ") }
+    if prose && accents is .Strict { bank.append_move(STRICT_WORDS.split(" ")) }
     let state = seed
     let out: Vec<str> = []
     if targets.is_empty() { return out }
     for n in 0..count {
         let slot = targets[n % targets.len()]
-        let fits = fitting(bank, slot, accents)
+        let fits = fitting(bank, slot, accents, layout)
         let roll = advance(mut state)
         // Every third word is a bare repetition: isolated practice before the key in context.
         if fits.is_empty() || n % 3 == 2 {
-            let k = std.text.from_scalar(slot_char(slot))
+            let k = std.text.from_scalar(slot_char(layout, slot))
             out.push("$k$k${if roll % 2 == 0 { "f" } else { "j" }}$k")
         } else {
             out.push(fits[roll % fits.len()].clone())
@@ -196,17 +211,17 @@ pub fn drill(targets: Vec<u64>, seed: u64, count: u64, accents: Accents) -> Vec<
 
 /// Builds a lesson of at least `min_chars`, or one natural unit when `min_chars` is 0. `index`
 /// picks the starting entry; `targets` are the slots that the weak-key mode trains.
-pub fn make_lesson(mode: Mode, index: u64, min_chars: u64, targets: Vec<u64>, accents: Accents) -> Lesson {
+pub fn make_lesson(mode: Mode, index: u64, min_chars: u64, targets: Vec<u64>, accents: Accents, layout: Layout) -> Lesson {
     let l = Lesson { text: [], notes: [] }
     if mode is .Weak {
         let home = targets.is_empty()
-        let slots: Vec<u64> = if home { HOME_KEYS.to_vec() } else { targets.clone() }
+        let slots: Vec<u64> = if home { home_keys_for(layout, accents) } else { targets.clone() }
         let names: Vec<str> = []
-        if !home { for s in slots { names.push(char_name(slot_char(s))) } }
+        if !home { for s in slots { names.push(char_name(slot_char(layout, s))) } }
         let note = if home { "No mistakes recorded yet: home row" } else { "Focus on ${std.text.join(names, "  ")}" }
         let round: u64 = 0
         loop {
-            for word in drill(slots, index * 31 + round, 12, accents) { append(mut l, word, note) }
+            for word in drill(slots, index * 31 + round, 12, accents, layout) { append(mut l, word, note) }
             round += 1
             if l.text.len() >= min_chars { break }
         }

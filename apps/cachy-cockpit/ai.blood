@@ -1,0 +1,106 @@
+/// AI providers and their quotas, as `ai-hub-status` prints them and the cache keeps them.
+namespace cachy_cockpit
+
+const PROVIDER_IDS: [str; 4] = ["antigravity", "claude", "codex", "t3code"]
+const PROVIDER_LABELS: [str; 4] = ["Antigravity", "Claude", "Codex", "T3 Code"]
+
+@derive(Eq)
+pub struct QuotaWindow {
+    pub name: str
+    pub remaining: Option<u64>
+    pub reset: str
+}
+
+@derive(Eq)
+pub struct Quota {
+    pub id: str
+    pub label: str
+    pub enabled: bool
+    pub windows: Vec<QuotaWindow>
+    pub error: str
+}
+
+pub struct Hub {
+    pub active: str
+    pub providers: Vec<Quota>
+    /// Unix seconds, or 0 when the hub does not say.
+    pub updated: u64
+}
+
+priv fn read_window(c: std.json.Cursor) -> QuotaWindow fails { std.json.Bad } {
+    QuotaWindow {
+        name: c.opt_str("window")? ?? ""
+        remaining: c.opt_u64("remaining")?
+        reset: c.opt_str("reset")? ?? ""
+    }
+}
+
+priv fn read_quota(c: std.json.Cursor) -> Quota fails { std.json.Bad } {
+    let windows: Vec<QuotaWindow> = []
+    if c.opt_field("windows")? is .Some(list) {
+        let walk = list
+        while walk.next_elem()? is .Some(w) { windows.push(read_window(w)?) }
+    }
+    // The hub leaves `windows` out or empty when only the primary limit is known.
+    if windows.is_empty() && c.opt_u64("remaining")? is .Some(_) { windows.push(read_window(c)?) }
+    let id = c.field("id")?.as_str()?
+    Quota {
+        label: c.opt_str("label")? ?? id.clone()
+        id
+        enabled: c.opt_bool("enabled")? ?? false
+        windows
+        error: c.opt_str("error")? ?? ""
+    }
+}
+
+/// Decodes the JSON object printed by `ai-hub-status`.
+pub fn parse_hub(text: str) -> Hub fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let providers: Vec<Quota> = []
+    let walk = root.field("providers")?
+    while walk.next_elem()? is .Some(p) { providers.push(read_quota(p)?) }
+    Hub { active: root.opt_str("active")? ?? "", providers, updated: root.opt_u64("updatedAt")? ?? 0 }
+}
+
+/// Position of `id` in the provider buttons, or their count when it is not one of them.
+fn provider_index(id: str) -> u64 {
+    for i in 0..PROVIDER_IDS.len() {
+        if PROVIDER_IDS[i] == id { return i }
+    }
+    PROVIDER_IDS.len()
+}
+
+/// The command that signs in to the provider, or "" when signing in would not fix its error.
+pub fn Quota.login_command(q: Quota) -> str {
+    let low = std.text.ascii_lower_str(q.error)
+    if !(low.contains("sign") || low.contains("login") || low.contains("log in")) { return "" }
+    match q.id {
+        "antigravity" => "agy login"
+        "claude" => "claude auth login"
+        "codex" => "codex login"
+        _ => ""
+    }
+}
+
+/// `Updated 12m ago`, or "" while the age is unknown.
+pub fn age_text(updated: u64, now: u64) -> str {
+    if updated == 0 { return "" }
+    let minutes = now.saturating_sub(updated) / 60
+    if minutes == 0 { return "Updated just now" }
+    if minutes < 60 { return "Updated ${minutes}m ago" }
+    let hours = minutes / 60
+    if hours < 48 { "Updated ${hours}h ago" } else { "Updated ${hours / 24}d ago" }
+}
+
+/// Shortens `s` to at most `max` characters, ending in an ellipsis when cut.
+fn clip(s: str, max: u64) -> str {
+    let seen: u64 = 0
+    let cut: u64 = 0
+    for i in 0..s.len() {
+        if !s.is_char_boundary(i) { continue }
+        if seen + 1 == max { cut = i }
+        seen += 1
+    }
+    if seen <= max { return s.clone() }
+    "${s[0..cut]}…"
+}

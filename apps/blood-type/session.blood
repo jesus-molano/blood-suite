@@ -21,6 +21,10 @@ pub enum Msg {
     SetGoal(Goal)
     SetAccents(Accents)
     ToggleAccents
+    CycleLayout
+    SetLayoutPref(LayoutPref)
+    ToggleShape
+    SetShape(Shape)
     /// First step of the wipe: shows the confirmation, which any other action withdraws.
     AskWipe
     CancelWipe
@@ -28,7 +32,7 @@ pub enum Msg {
     Wipe
     Quit
     Tick
-    /// Asks the host to look at the palette file; the session itself ignores it.
+    /// Asks the host to look at the palette file and live Hyprland layout.
     PollPalette
 }
 
@@ -43,8 +47,10 @@ pub struct App {
     pub mode: Mode
     pub goal: Goal
     pub accents: Accents
+    /// Last layout detected from Hyprland (defaults to `.US` when unavailable).
+    pub detected_layout: Layout
     pub stats: Stats
-    /// Counters of the current session, merged into `stats` when it finishes.
+    /// Counters of the current session, merged into `stats` for the active layout when it finishes.
     pub session: Vec<KeyStat>
     pub lesson: Lesson
     pub lines: Vec<Line>
@@ -68,6 +74,8 @@ pub struct App {
     pub unsaved: bool
     /// Set when a confirmed wipe still has to reach the disk.
     pub wiped: bool
+    /// Set when local machine preferences (`layout_pref` or `shape`) need to reach the disk.
+    pub prefs_dirty: bool
     pub confirming_wipe: bool
     pub quitting: bool
     /// The stats file could not be read, so nothing may be written over it.
@@ -155,6 +163,7 @@ pub fn App.new(move stats: Stats, palette: cachy_kit.Palette, index: u64) -> App
         mode: .Spanish
         goal: .Phrase
         accents: .Base
+        detected_layout: .US
         stats: move stats
         session: Vec.filled(SLOT_COUNT, KeyStat {})
         lesson: Lesson { text: [], notes: [] }
@@ -172,6 +181,7 @@ pub fn App.new(move stats: Stats, palette: cachy_kit.Palette, index: u64) -> App
         done: false
         unsaved: false
         wiped: false
+        prefs_dirty: false
         confirming_wipe: false
         quitting: false
         memory_only: false
@@ -180,6 +190,35 @@ pub fn App.new(move stats: Stats, palette: cachy_kit.Palette, index: u64) -> App
     }
     a.deal()
     a
+}
+
+pub fn App.active_layout(a: App) -> Layout {
+    match a.stats.layout_pref {
+        .Auto => a.detected_layout
+        .Manual(l) => l
+    }
+}
+
+pub fn App.shape(a: App) -> Shape { a.stats.shape }
+
+pub fn App.layout_chip_label(a: App) -> str {
+    match a.stats.layout_pref {
+        .Auto => "Auto · ${a.detected_layout.label()}"
+        .Manual(l) => l.label()
+    }
+}
+
+/// Updates the Hyprland-detected layout; keeps session counters pure if the active layout changed.
+pub fn App.set_detected_layout(mut a: App, layout: Layout) {
+    let before = a.active_layout()
+    a.detected_layout = layout
+    a.on_layout_change(before)
+}
+
+priv fn App.on_layout_change(mut a: App, before: Layout) {
+    if a.active_layout() == before { return }
+    a.session = Vec.filled(SLOT_COUNT, KeyStat {})
+    if !a.is_running() && a.mode is .Weak { a.deal() }
 }
 
 /// Clears progress and keeps the same text.
@@ -197,12 +236,13 @@ fn App.reset(mut a: App) {
     a.notice = ""
 }
 
-/// Builds a fresh text for the current mode and goal.
+/// Builds a fresh text for the current mode, goal, and active layout.
 fn App.deal(mut a: App) {
     // Read before the reset, so a drill also covers the misses of the session it interrupts.
     let targets = a.weak()
+    let layout = a.active_layout()
     a.reset()
-    a.lesson = make_lesson(a.mode, a.index, min_chars(a.goal), targets, a.accents)
+    a.lesson = make_lesson(a.mode, a.index, min_chars(a.goal), targets, a.accents, layout)
     a.lines = wrap(a.lesson.text, COLUMNS)
 }
 
@@ -243,24 +283,33 @@ pub fn App.wpm(a: App) -> u64 {
     if ns < 1_000_000_000 { 0 } else { net_wpm(a.correct(), ns) }
 }
 
-pub fn App.next_stroke(a: App) -> Option<Stroke> {
+pub fn App.next_char(a: App) -> Option<u32> {
     if a.done || a.position() >= a.lesson.text.len() { return .None }
-    stroke_for(a.accents.expected(a.lesson.text[a.position()]))
+    .Some(a.accents.expected(a.lesson.text[a.position()]))
 }
 
-/// The three weakest slots that the current accent rule can train.
+pub fn App.next_stroke(a: App) -> Option<Stroke> {
+    let .Some(ch) = a.next_char() else { return .None }
+    stroke_for(a.active_layout(), a.shape(), ch)
+}
+
+/// The three weakest slots for the active layout that the current accent rule can train.
 pub fn App.weak(a: App) -> Vec<u64> {
+    let layout = a.active_layout()
     let keys = a.live_keys()
     if a.accents is .Base {
         for i in 0..SLOT_COUNT {
-            if is_altgr_slot(i) { keys[i] = KeyStat {} }
+            if is_accent_slot(layout, i) { keys[i] = KeyStat {} }
         }
     }
-    weak_keys(keys, 3)
+    weak_keys(keys, layout, 3)
 }
 
-/// Accumulated counters including the session in progress.
-pub fn App.live_keys(a: App) -> Vec<KeyStat> { if a.unsaved || a.done { a.stats.keys.clone() } else { combine(a.stats.keys, a.session) } }
+/// Accumulated counters for the active layout, including the session in progress.
+pub fn App.live_keys(a: App) -> Vec<KeyStat> {
+    let stored = a.stats.keys_for(a.active_layout())
+    if a.unsaved || a.done { stored } else { combine(stored, a.session) }
+}
 
 pub fn App.note(a: App) -> str {
     for n in a.lesson.notes {
@@ -282,7 +331,7 @@ fn App.finish(mut a: App) {
         accuracy: accuracy(a.hits, a.misses)
         at: 0
     }
-    a.stats.record(a.session, move result)
+    a.stats.record(a.active_layout(), a.session, move result)
     a.unsaved = true
 }
 
@@ -300,8 +349,8 @@ fn App.press(mut a: App, ch: u32, now: u64) {
     a.typed.push(ch)
     let first = at >= a.scored
     a.scored = std.num.max(a.scored, a.typed.len())
-    // A miss counts against the stroke that should have been made.
-    let want = stroke_for(a.accents.expected(a.lesson.text[at]))
+    // A miss counts against the stroke that should have been made on the active layout.
+    let want = stroke_for(a.active_layout(), a.shape(), a.accents.expected(a.lesson.text[at]))
     if !a.is_right(at) {
         a.misses += 1
         a.streak = 0
@@ -355,10 +404,30 @@ pub fn App.reduce(mut a: App, msg: Msg, now: u64) {
             a.accents = if a.accents is .Base { .Strict } else { .Base }
             if a.mode is .Spanish || a.mode is .Weak { a.deal() }
         }
+        .CycleLayout => {
+            let before = a.active_layout()
+            a.stats.layout_pref = a.stats.layout_pref.next()
+            a.prefs_dirty = true
+            a.on_layout_change(before)
+        }
+        .SetLayoutPref(pref) => {
+            let before = a.active_layout()
+            a.stats.layout_pref = pref
+            a.prefs_dirty = true
+            a.on_layout_change(before)
+        }
+        .ToggleShape => {
+            a.stats.shape = a.stats.shape.toggle()
+            a.prefs_dirty = true
+        }
+        .SetShape(sh) => {
+            a.stats.shape = sh
+            a.prefs_dirty = true
+        }
         .AskWipe => { a.confirming_wipe = !a.is_running() }
         .Wipe => {
             if !confirmed { return }
-            a.stats = Stats.new()
+            a.stats.clear_history()
             a.reset()
             a.unsaved = false
             a.wiped = true
@@ -369,21 +438,30 @@ pub fn App.reduce(mut a: App, msg: Msg, now: u64) {
     }
 }
 
-/// Builds the half-finished code session shown by `--screenshot`, by feeding real keystrokes to the
-/// reducer. Its stored history and key counters are sample data, never the user's.
-pub fn sample(palette: cachy_kit.Palette) -> App {
+/// Builds a realistic sample session for `--screenshot` under any layout and physical shape.
+/// Its stored history and key counters are sample data, never the user's.
+pub fn sample_for(palette: cachy_kit.Palette, layout: Layout, shape: Shape) -> App {
     let stats = Stats.new()
-    for i in 0..2 * KEY_COUNT { stats.keys[i] = KeyStat { hits: 60, misses: 1, ms: 9_600 } }
-    let weak: [(str, u64); 3] = [("[", 21), ("(", 14), ("p", 9)]
-    for (name, misses) in weak {
-        if slot_named(name) is .Some(i) { stats.keys[i] = KeyStat { hits: 48, misses, ms: 12_000 } }
+    stats.layout_pref = .Manual(layout)
+    stats.shape = shape
+    let baseline: Vec<KeyStat> = Vec.filled(SLOT_COUNT, KeyStat {})
+    for i in 0..2 * KEY_COUNT {
+        if slot_char(layout, i) != 0 { baseline[i] = KeyStat { hits: 60, misses: 1, ms: 9_600 } }
     }
+    let weak: [(str, u64); 3] = if layout is .ES { [("{", 21), ("ñ", 14), ("é", 9)] } else { [("[", 21), ("(", 14), ("p", 9)] }
+    for (name, misses) in weak {
+        if slot_named(layout, name) is .Some(i) { baseline[i] = KeyStat { hits: 48, misses, ms: 12_000 } }
+    }
+    stats.set_keys_for(layout, move baseline)
     let speeds: [u64; 8] = [49, 53, 51, 58, 56, 61, 64, 66]
+    let sample_mode = if layout is .ES { Mode.Spanish } else { Mode.Code }
     for i in 0..speeds.len() {
-        stats.history.push(Outcome { mode: Mode.Code.label(), goal: Goal.Phrase.label(), wpm: speeds[i], accuracy: 90 + i % 5, at: 0 })
+        stats.history.push(Outcome { mode: sample_mode.label(), goal: Goal.Phrase.label(), wpm: speeds[i], accuracy: 90 + i % 5, at: 0 })
     }
     let a = App.new(move stats, palette, 0)
-    a.mode = .Code
+    a.detected_layout = layout
+    a.mode = sample_mode
+    if layout is .ES { a.accents = .Strict }
     a.deal()
     let start: u64 = 1_000_000_000
     let strokes: u64 = 43
@@ -394,3 +472,6 @@ pub fn sample(palette: cachy_kit.Palette) -> App {
     }
     a
 }
+
+/// Default `US · ANSI` sample session used by `--screenshot`.
+pub fn sample(palette: cachy_kit.Palette) -> App { sample_for(palette, .US, .ANSI) }

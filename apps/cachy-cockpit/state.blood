@@ -1,4 +1,4 @@
-/// Panel state, and how the output of each helper command changes it.
+/// Panel state: what each probe filled in, what is selected, and what the user asked for.
 namespace cachy_cockpit
 
 pub enum Load {
@@ -7,91 +7,263 @@ pub enum Load {
     Failed(str)
 }
 
-/// A read-only command that fills one part of the panel.
+/// A read-only source that fills one part of the panel. `ModeFile` and `AudioConf` are files; the
+/// rest are commands.
 @derive(Copy, Eq, Show)
-pub enum Probe { Provider, Quotas, Focus, Scanout, Audio, Ports, Sockets }
+pub enum Probe {
+    ModeFile
+    AudioConf
+    Sinks
+    Sources
+    Cards
+    Defaults
+    DevPorts
+    Sockets
+    Caffeine
+    Dnd
+    Power
+    Scanout
+    Devices
+    /// `bluetoothctl info` for the device at this position.
+    Device(u64)
+    Units
+    Backup
+    Provider
+    Quotas
+}
+
+@derive(Copy, Eq, Show)
+pub enum Section { Attention, Audio, Ports, Desktop, Bluetooth, Ai }
+
+const SECTIONS: [Section; 6] = [.Attention, .Audio, .Ports, .Desktop, .Bluetooth, .Ai]
+
+@derive(Copy, Eq, Show)
+pub enum AudioRow {
+    Output(u64)
+    HeadsetUse
+    /// Shows or hides the outputs with nothing plugged in.
+    Unused
+    Input(u64)
+}
+
+const ROW_MODE: u64 = 0
+const ROW_CAFFEINE: u64 = 1
+const ROW_DND: u64 = 2
+const ROW_POWER: u64 = 3
+const ROW_SCANOUT: u64 = 4
+const DESKTOP_ROWS: u64 = 5
+
+/// Alerts that fit in the strip; the last place says how many are left out.
+const ALERTS_SHOWN: u64 = 4
+
+/// Shortest wait before Enter confirms a prompt that Enter itself opened, so a key held down does
+/// not answer its own question.
+const CONFIRM_HOLD_NS: u64 = 800_000_000
+
+/// A question asked inside the row it is about.
+@derive(Copy, Eq, Show)
+pub enum Confirm {
+    StopPort { port: u64, pid: u64 }
+    /// Position of the device in `devices`.
+    Disconnect(u64)
+}
+
+/// What the user asked for. The event loop runs these, so handling a message starts no process.
+@derive(Eq)
+pub enum Wish {
+    Refresh
+    SetVolume { output: bool, node: str, percent: u64 }
+    SetMute { output: bool, node: str, muted: bool }
+    UseOutput { sink: str, label: str }
+    UseScreen { sink: str, profile: str, label: str }
+    UseInput { source: str, label: str }
+    UseHeadset { card: str, profile: str, mode: HeadsetMode }
+    Connect { mac: str, name: str }
+    Disconnect { mac: str, name: str }
+    SetMode { from: Mode, to: Mode }
+    ToggleCaffeine
+    ToggleDnd
+    SetPower(u64)
+    ToggleScanout
+    SetProvider(u64)
+    Open(str)
+    Copy { text: str, what: str }
+    StopPort(Port)
+    DismissUnit(str)
+    ShowSockets
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Close
+    /// Escape: drops a pending question before it closes the panel.
+    Back
+    Refresh
+    /// Goes to a section by its digit.
+    Jump(u64)
+    CycleSection(i64)
+    MoveRow(i64)
+    Adjust(i64)
+    Activate
+    /// A click on a row.
+    Pick { section: Section, row: u64 }
+    /// A click on a row's own button, which acts at once.
+    Press { section: Section, row: u64 }
+    /// A click on one option of a selector.
+    Choose { section: Section, row: u64, option: u64 }
+    SetVolume { row: u64, percent: u64 }
+    ToggleMute(u64)
+    MuteOutput
+    MuteMic
+    OpenPort
+    CopyText
+    /// `x`: arms Stop on a port, and dismisses an alert.
+    Remove
+    /// The same three actions from a row's icon buttons.
+    OpenPortAt(u64)
+    CopyAt { section: Section, row: u64 }
+    RemoveAt { section: Section, row: u64 }
+    ConfirmNow
+    ToggleSystemPorts
+    /// Moves the ports window without the keyboard.
+    MorePorts(i64)
+}
 
 pub struct Snapshot {
+    pub section: Section = .Audio
+    /// Selected row of each section, by `Section.index`.
+    pub rows: [u64; 6] = [0; 6]
+    /// Option highlighted but not applied yet in the selected selector.
+    pub cursor: Option<u64> = .None
+    pub confirm: Option<Confirm> = .None
+    pub confirm_from_ns: u64 = 0
+
+    pub sinks: Vec<Node> = []
+    pub sources: Vec<Node> = []
+    pub cards: Vec<Card> = []
+    pub defaults: Defaults = Defaults {}
+    pub audio_conf: AudioConf = AudioConf {}
+    pub outputs: Vec<Output> = []
+    pub inputs: Vec<Input> = []
+    pub headset: Option<Headset> = .None
+    pub audio_load: Load = .Pending
+    pub show_unused: bool = false
+    /// Counts the user's own volume and mute changes, so a listing read before one is not shown
+    /// after it.
+    pub audio_rev: u64 = 0
+    pub audio_moved: bool = false
+
+    pub dev_ports: Vec<Port> = []
+    pub system_ports: Vec<Port> = []
+    pub ports_load: Load = .Pending
+    pub sockets_load: Load = .Pending
+    pub show_system: bool = false
+
+    pub mode: Mode = .Normal
+    pub mode_load: Load = .Pending
+    /// Day or time the current mode started.
+    pub mode_since: str = ""
+    pub caffeine: Option<bool> = .None
+    pub caffeine_load: Load = .Pending
+    pub dnd: Option<bool> = .None
+    pub dnd_load: Load = .Pending
+    pub power: Option<u64> = .None
+    pub power_load: Load = .Pending
+    pub scanout: Option<Scanout> = .None
+    pub scanout_load: Load = .Pending
+
+    pub devices: Vec<Device> = []
+    pub devices_load: Load = .Pending
+
+    pub failed_units: Vec<str> = []
+    pub units_load: Load = .Pending
+    pub backup_bad: bool = false
+
     pub provider: str = ""
     pub provider_load: Load = .Pending
     pub quotas: Vec<Quota> = []
     pub quotas_load: Load = .Pending
-    pub focus: Option<FocusMode> = .None
-    pub focus_load: Load = .Pending
-    pub scanout: Option<ScanoutMode> = .None
-    pub scanout_load: Load = .Pending
-    pub audio: Option<Audio> = .None
-    pub audio_load: Load = .Pending
-    pub ports: Vec<Port> = []
-    pub ports_load: Load = .Pending
-    /// Index of the keyboard-selected local port when `ports` is non-empty.
-    pub selected_port: u64 = 0
-    /// Last user action, or what is still loading. Empty when there is nothing to say.
+    /// Unix seconds of the quotas on screen, which may come from the cache.
+    pub quotas_at: u64 = 0
+
+    /// Last user action. Empty when there is nothing to say.
     pub notice: str = ""
     pub notice_bad: bool = false
     pub refreshing: bool = false
+    /// Set once something that needs the keyboard was launched and the panel must go away.
+    pub leave: bool = false
+    /// Clocks of the current frame: monotonic nanoseconds and Unix seconds.
+    pub now_ns: u64 = 0
+    pub wall_s: u64 = 0
     pub palette: cachy_kit.Palette = cachy_kit.Palette {}
-    /// What the user asked for since the last frame. The event loop runs these commands, so
-    /// handling a click never starts a process by itself.
-    pub wishes: Vec<Msg> = []
+    pub wishes: Vec<Wish> = []
 }
 
-const PROVIDER_IDS: [str; 4] = ["antigravity", "claude", "codex", "t3code"]
-const PROVIDER_LABELS: [str; 4] = ["Antigravity", "Claude", "Codex", "T3 Code"]
-const FOCUS_IDS: [str; 3] = ["on", "demo", "off"]
-const FOCUS_LABELS: [str; 3] = ["Focus", "Demo", "Normal"]
+fn Section.index(x: Section) -> u64 {
+    match x { .Attention => 0, .Audio => 1, .Ports => 2, .Desktop => 3, .Bluetooth => 4, .Ai => 5 }
+}
 
-pub fn Probe.argv(p: Probe) -> Vec<str> {
-    match p {
-        .Provider => ["ai-provider", "get"]
-        .Quotas => ["ai-hub-status"]
-        .Focus => ["desktop-focus-mode", "status"]
-        .Scanout => ["direct-scanout-toggle", "status"]
-        .Audio => ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"]
-        .Ports => ["dev-ports", "list"]
-        .Sockets => ["ss", "-tlnpH"]
+pub fn Section.title(x: Section) -> str {
+    match x {
+        .Attention => "Attention"
+        .Audio => "Audio"
+        .Ports => "Local Ports"
+        .Desktop => "Desktop"
+        .Bluetooth => "Bluetooth"
+        .Ai => "AI"
     }
 }
 
-priv fn find_helper(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.starts_with("/") { return cachy_kit.resolve_helper(name, home) }
-    std.sys.which(name, .BinaryOnly)
-}
+// ---- Probes ----
 
-/// Resolves `cmd` via `cachy_kit.resolve_helper` (`$HOME/.local/bin`, then `PATH`),
-/// keeping explicit paths and unresolved command names intact for `spawn_io` error reporting.
-pub fn resolve_command(cmd: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    if cmd.is_empty() || cmd.contains("/") { return cmd.clone() }
-    find_helper(cmd) ?? cmd.clone()
-}
-
-/// Prefers `cycle-desktop-audio-output` (matching `user-binds.lua`) and falls back to
-/// `cycle-audio-output` when the wrapper is absent.
-pub fn resolve_audio_cycle_helper() -> str needs { std.sys.Env, std.sys.Fs } {
-    find_helper("cycle-desktop-audio-output")
-        ?? find_helper("cycle-audio-output")
-        ?? "cycle-audio-output"
-}
-
-/// Resolves `argv[0]` via `resolve_command` while keeping arguments intact.
-pub fn resolve_argv(argv: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    if argv.is_empty() { return [] }
-    let out: Vec<str> = [resolve_command(argv[0])]
-    for i in 1..argv.len() { out.push(argv[i].clone()) }
+/// PipeWire state in the four listings that the Audio section joins. `pactl` translates its output
+/// and even its JSON numbers, hence the fixed locale.
+priv fn pactl(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["env", "LC_ALL=C.UTF-8", "pactl"]
+    for a in args { out.push(a.clone()) }
     out
 }
 
-fn FocusMode.index(m: FocusMode) -> u64 {
-    match m { .On => 0, .Demo => 1, .Off => 2 }
+/// The command behind `p`, or an empty list for the ones that read a file.
+pub fn Snapshot.argv(s: Snapshot, p: Probe) -> Vec<str> {
+    match p {
+        .ModeFile | .AudioConf => []
+        .Sinks => pactl(["-f", "json", "list", "sinks"])
+        .Sources => pactl(["-f", "json", "list", "sources"])
+        .Cards => pactl(["-f", "json", "list", "cards"])
+        .Defaults => pactl(["info"])
+        .DevPorts => ["dev-ports", "list"]
+        .Sockets => ["ss", "-H", "-ltnp"]
+        .Caffeine => ["systemd-inhibit", "--list", "--json=short"]
+        .Dnd => ["noctalia", "msg", "notification-dnd-status"]
+        .Power => ["powerprofilesctl", "get"]
+        .Scanout => ["hyprctl", "-j", "getoption", "render:direct_scanout"]
+        .Devices => ["bluetoothctl", "devices", "Paired"]
+        .Device(i) => if i < s.devices.len() { ["bluetoothctl", "info", s.devices[i].mac.clone()] } else { [] }
+        .Units => ["systemctl", "--user", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"]
+        .Backup => ["systemctl", "show", "restic-backup.service", "-p", "LoadState", "-p", "ActiveState", "-p", "Result"]
+        .Provider => ["ai-provider", "get"]
+        .Quotas => ["ai-hub-status"]
+    }
 }
 
-/// Position of `id` in the provider buttons, or their count when it is not one of them.
-fn provider_index(id: str) -> u64 {
-    for i in 0..PROVIDER_IDS.len() {
-        if PROVIDER_IDS[i] == id { return i }
+pub fn Probe.is_audio(p: Probe) -> bool { p == .Sinks || p == .Sources || p == .Cards || p == .Defaults }
+
+/// Plain description of what could not be read.
+priv fn Probe.what(p: Probe) -> str {
+    match p {
+        .ModeFile => "the desktop mode"
+        .AudioConf | .Sinks | .Sources | .Cards | .Defaults => "PipeWire"
+        .DevPorts | .Sockets => "the listening ports"
+        .Caffeine => "Caffeine"
+        .Dnd => "Do not disturb"
+        .Power => "the power profile"
+        .Scanout => "direct scanout"
+        .Devices | .Device(_) => "Bluetooth"
+        .Units | .Backup => "failed services"
+        .Provider => "the default AI"
+        .Quotas => "AI quotas"
     }
-    PROVIDER_IDS.len()
 }
 
 pub fn Snapshot.say(mut s: Snapshot, text: str, bad: bool) {
@@ -99,125 +271,729 @@ pub fn Snapshot.say(mut s: Snapshot, text: str, bad: bool) {
     s.notice_bad = bad
 }
 
-priv fn Snapshot.set_ports(mut s: Snapshot, move ports: Vec<Port>) {
-    let prev_number: Option<u64> = if s.selected_port < s.ports.len() {
-        .Some(s.ports[s.selected_port].number)
-    } else {
-        .None
-    }
-    s.ports = move ports
-    s.ports_load = .Ready
-    if s.ports.is_empty() {
-        s.selected_port = 0
-        return
-    }
-    if prev_number is .Some(n) {
-        for i in 0..s.ports.len() {
-            if s.ports[i].number == n {
-                s.selected_port = i
-                return
-            }
-        }
-    }
-    if s.selected_port >= s.ports.len() {
-        s.selected_port = s.ports.len() - 1
-    }
-}
-
-priv fn Snapshot.move_port(mut s: Snapshot, delta: i64) {
-    if s.ports.is_empty() {
-        s.selected_port = 0
-        return
-    }
-    let last = s.ports.len() - 1
-    if s.selected_port > last { s.selected_port = last }
-    if delta > 0 {
-        if s.selected_port < last { s.selected_port += 1 }
-    } else if delta < 0 {
-        if s.selected_port > 0 { s.selected_port -= 1 }
-    }
-}
-
-/// Handles one message from the panel.
-pub fn on(mut s: Snapshot, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg {
-        .Quit => cmds.quit()
-        .SelectPortNext => s.move_port(1)
-        .SelectPortPrev => s.move_port(-1)
-        .OpenSelectedPort => {
-            if !s.ports.is_empty() {
-                let ix = if s.selected_port < s.ports.len() { s.selected_port } else { s.ports.len() - 1 }
-                s.wishes.push(.OpenPort(s.ports[ix].number))
-            }
-        }
-        _ => s.wishes.push(msg)
-    }
-    move cmds
-}
-
 /// Records that `p` could not be read, leaving the last good value in place.
-pub fn Snapshot.miss(mut s: Snapshot, p: Probe, why: str) {
+pub fn Snapshot.miss(mut s: Snapshot, p: Probe) {
+    let why = "Could not read ${p.what()}"
     match p {
-        .Provider => s.provider_load = .Failed(why.clone())
-        .Quotas => s.quotas_load = .Failed(why.clone())
-        .Focus => s.focus_load = .Failed(why.clone())
-        .Scanout => s.scanout_load = .Failed(why.clone())
-        .Audio => s.audio_load = .Failed(why.clone())
-        .Ports | .Sockets => s.ports_load = .Failed(why.clone())
+        .ModeFile => s.mode_load = .Failed(why)
+        .AudioConf | .Backup | .Device(_) => {}
+        .Sinks | .Sources | .Cards | .Defaults => s.audio_load = .Failed(why)
+        .DevPorts => s.ports_load = .Failed(why)
+        .Sockets => s.sockets_load = .Failed(why)
+        .Caffeine => { s.caffeine = .None; s.caffeine_load = .Failed(why) }
+        .Dnd => { s.dnd = .None; s.dnd_load = .Failed(why) }
+        .Power => { s.power = .None; s.power_load = .Failed(why) }
+        .Scanout => { s.scanout = .None; s.scanout_load = .Failed(why) }
+        .Devices => s.devices_load = .Failed(why)
+        .Units => s.units_load = .Failed(why)
+        .Provider => s.provider_load = .Failed(why)
+        .Quotas => s.quotas_load = .Failed(why)
     }
 }
 
-/// Stores the output of a finished probe. Returns the probe to run next, if any: an empty
-/// `dev-ports list` is followed by a wider look at the listening sockets.
-pub fn Snapshot.accept(mut s: Snapshot, p: Probe, text: str) -> Option<Probe> {
+/// Stores the output of a finished probe and returns the probes it calls for. Audio listings only
+/// take effect with `rebuild_audio`, once all of them are in; ports go through `set_ports`.
+pub fn Snapshot.accept(mut s: Snapshot, p: Probe, text: str) -> Vec<Probe> {
     match p {
+        .ModeFile | .DevPorts | .Sockets => {}
+        .AudioConf => s.audio_conf = parse_audio_conf(text)
+        .Sinks => s.sinks = parse_sinks(text) catch { std.json.Bad { .. } => { s.miss(p); return [] } }
+        .Sources => s.sources = parse_sources(text) catch { std.json.Bad { .. } => { s.miss(p); return [] } }
+        .Cards => s.cards = parse_cards(text) catch { std.json.Bad { .. } => { s.miss(p); return [] } }
+        .Defaults => s.defaults = parse_defaults(text)
+        .Caffeine => {
+            let on = parse_caffeine(text) catch { std.json.Bad { .. } => { s.miss(p); return [] } }
+            s.caffeine = .Some(on)
+            s.caffeine_load = .Ready
+        }
+        .Dnd => {
+            s.dnd = parse_on_off(text)
+            if s.dnd.is_some() { s.dnd_load = .Ready } else { s.miss(p) }
+        }
+        .Power => {
+            s.power = power_index(text)
+            if s.power.is_some() { s.power_load = .Ready } else { s.miss(p) }
+        }
+        .Scanout => {
+            s.scanout = parse_scanout(text)
+            if s.scanout.is_some() { s.scanout_load = .Ready } else { s.miss(p) }
+        }
+        .Devices => return s.set_devices(parse_devices(text))
+        .Device(i) => {
+            if i < s.devices.len() {
+                let d = s.devices[i].clone()
+                if d.learn(text) { s.devices[i] = d }
+                s.rebuild_audio()
+            }
+        }
+        .Units => {
+            s.failed_units = parse_failed_units(text)
+            s.units_load = .Ready
+            s.keep_attention()
+        }
+        .Backup => {
+            s.backup_bad = backup_failed(text)
+            s.keep_attention()
+        }
         .Provider => {
             s.provider = text.trim()
             s.provider_load = .Ready
         }
         .Quotas => {
-            let hub = parse_hub(text) catch { std.json.Bad { .. } => {
-                s.miss(p, "ai-hub-status returned invalid data")
-                return .None
-            } }
-            // `ai-provider get` answers in milliseconds and is newer than the hub's copy.
-            if s.provider.is_empty() { s.provider = hub.active.clone() }
-            s.quotas = hub.providers.clone()
+            let hub = parse_hub(text) catch { std.json.Bad { .. } => { s.miss(p); return [] } }
+            s.set_hub(hub)
             s.quotas_load = .Ready
         }
-        .Focus => {
-            s.focus = parse_focus(text)
-            if s.focus.is_some() {
-                s.focus_load = .Ready
-            } else {
-                s.miss(p, "desktop-focus-mode returned an unknown status")
-            }
+    }
+    []
+}
+
+/// Shows `hub`, from the live command or from the cache.
+pub fn Snapshot.set_hub(mut s: Snapshot, hub: Hub) {
+    // `ai-provider get` answers in milliseconds and is newer than the hub's copy.
+    if s.provider.is_empty() { s.provider = hub.active.clone() }
+    s.quotas = hub.providers.clone()
+    s.quotas_at = hub.updated
+}
+
+pub fn Snapshot.set_mode(mut s: Snapshot, mode: Mode, since: str) {
+    s.mode = mode
+    s.mode_since = since.clone()
+    s.mode_load = .Ready
+    s.keep_attention()
+}
+
+/// Replaces the paired devices, keeping what is known about each, and asks for their details.
+priv fn Snapshot.set_devices(mut s: Snapshot, list: Vec<Device>) -> Vec<Probe> {
+    let next: Vec<Probe> = []
+    let old_mac = if s.row(.Bluetooth) < s.devices.len() { s.devices[s.row(.Bluetooth)].mac.clone() } else { "" }
+    let merged: Vec<Device> = []
+    for i in 0..list.len() {
+        let d = list[i].clone()
+        for j in 0..s.devices.len() {
+            if s.devices[j].mac == d.mac { d = s.devices[j].clone() }
         }
-        .Scanout => {
-            let parsed = parse_scanout(text)
-            if parsed.is_some() {
-                s.scanout = parsed
-                s.scanout_load = .Ready
-            } else {
-                s.miss(p, "direct-scanout-toggle returned an unknown status")
-            }
+        if d.mac == old_mac { s.rows[Section.Bluetooth.index()] = i }
+        merged.push(d)
+        next.push(.Device(i))
+    }
+    if merged.len() != s.devices.len() && s.confirm is .Some(.Disconnect(_)) { s.confirm = .None }
+    s.devices = merged
+    s.devices_load = .Ready
+    next
+}
+
+// ---- Audio ----
+
+/// Name of the paired headset `audio-route-manager` prefers, or "".
+priv fn Snapshot.headset_name(s: Snapshot) -> str {
+    let i = s.headset_index()
+    if i < s.devices.len() { s.devices[i].name.clone() } else { "" }
+}
+
+/// Position of the preferred headset in `devices`, or their count when it is not paired.
+fn Snapshot.headset_index(s: Snapshot) -> u64 {
+    let mac = preferred_mac(s.audio_conf.preferred_prefix)
+    for i in 0..s.devices.len() {
+        if !mac.is_empty() && s.devices[i].mac == mac { return i }
+    }
+    s.devices.len()
+}
+
+pub fn Snapshot.audio_rows(s: Snapshot) -> Vec<AudioRow> {
+    let out: Vec<AudioRow> = []
+    let unused: Vec<AudioRow> = []
+    let prefix = s.audio_conf.preferred_prefix.clone()
+    for i in 0..s.outputs.len() {
+        if s.outputs[i].unused {
+            unused.push(.Output(i))
+            continue
         }
-        .Audio => {
-            s.audio = parse_audio(text)
-            if s.audio.is_some() {
-                s.audio_load = .Ready
-            } else {
-                s.miss(p, "No default audio output")
-            }
-        }
-        .Ports => {
-            let found = parse_dev_ports(text)
-            if found.is_empty() { return .Some(.Sockets) }
-            s.set_ports(move found)
-        }
-        .Sockets => {
-            s.set_ports(parse_sockets(text))
+        out.push(.Output(i))
+        let preferred = !prefix.is_empty() && s.outputs[i].sink.starts_with(prefix)
+        if preferred && s.outputs[i].state == .Live && s.headset.is_some() { out.push(.HeadsetUse) }
+    }
+    if !unused.is_empty() {
+        out.push(.Unused)
+        if s.show_unused { for row in unused { out.push(row) } }
+    }
+    for i in 0..s.inputs.len() { out.push(.Input(i)) }
+    out
+}
+
+/// What a row is about, stable while its position changes. A headset keeps its label but not its
+/// sink when it connects.
+priv fn Snapshot.audio_key(s: Snapshot, row: AudioRow) -> str {
+    match row {
+        .Output(i) => "output ${s.outputs[i].label}"
+        .HeadsetUse => "headset"
+        .Unused => "unused"
+        .Input(i) => "input ${s.inputs[i].source}"
+    }
+}
+
+fn Snapshot.audio_row(s: Snapshot) -> Option<AudioRow> {
+    let rows = s.audio_rows()
+    let at = s.row(.Audio)
+    if at < rows.len() { .Some(rows[at]) } else { .None }
+}
+
+/// Joins the audio listings into rows, keeping the selection on the same device. Until the user
+/// moves, the selection follows the output in use.
+pub fn Snapshot.rebuild_audio(mut s: Snapshot) {
+    let key = if s.audio_row() is .Some(row) { s.audio_key(row) } else { "" }
+    s.headset = find_headset(s.cards, s.audio_conf)
+    s.outputs = build_outputs(s.sinks, s.cards, s.audio_conf, s.defaults.sink, s.headset_name())
+    s.inputs = build_inputs(s.sources, s.defaults.source)
+    let rows = s.audio_rows()
+    for i in 0..rows.len() {
+        let hit = if s.audio_moved { s.audio_key(rows[i]) == key } else if rows[i] is .Output(o) { s.outputs[o].active } else { false }
+        if hit {
+            s.rows[Section.Audio.index()] = i
+            return
         }
     }
-    .None
+}
+
+priv fn set_level(mut nodes: Vec<Node>, name: str, percent: u64) {
+    for i in 0..nodes.len() {
+        if nodes[i].name == name { nodes[i].volume = percent }
+    }
+}
+
+priv fn set_muted(mut nodes: Vec<Node>, name: str, muted: bool) {
+    for i in 0..nodes.len() {
+        if nodes[i].name == name { nodes[i].muted = muted }
+    }
+}
+
+/// Shows the new level at once and asks for it. Rows without a slider are left alone.
+priv fn Snapshot.set_volume(mut s: Snapshot, row: u64, percent: u64) {
+    let rows = s.audio_rows()
+    if row >= rows.len() { return }
+    match rows[row] {
+        .Output(i) => {
+            if s.outputs[i].state != .Live || s.outputs[i].volume == percent { return }
+            let node = s.outputs[i].sink.clone()
+            set_level(mut s.sinks, node, percent)
+            s.wishes.push(.SetVolume { output: true, node, percent })
+        }
+        .Input(i) => {
+            if s.inputs[i].volume == percent { return }
+            let node = s.inputs[i].source.clone()
+            set_level(mut s.sources, node, percent)
+            s.wishes.push(.SetVolume { output: false, node, percent })
+        }
+        _ => return
+    }
+    s.audio_rev += 1
+    s.rebuild_audio()
+}
+
+priv fn Snapshot.toggle_mute(mut s: Snapshot, row: AudioRow) {
+    match row {
+        .Output(i) => {
+            if s.outputs[i].state != .Live { return }
+            let node = s.outputs[i].sink.clone()
+            let muted = !s.outputs[i].muted
+            set_muted(mut s.sinks, node, muted)
+            s.wishes.push(.SetMute { output: true, node, muted })
+        }
+        .Input(i) => {
+            let node = s.inputs[i].source.clone()
+            let muted = !s.inputs[i].muted
+            set_muted(mut s.sources, node, muted)
+            s.wishes.push(.SetMute { output: false, node, muted })
+        }
+        _ => return
+    }
+    s.audio_rev += 1
+    s.rebuild_audio()
+}
+
+/// `m` mutes the selected output, or the one in use when the selection is elsewhere.
+priv fn Snapshot.mute_output(mut s: Snapshot) {
+    if s.section == .Audio && s.audio_row() is .Some(.Output(i)) && s.outputs[i].state == .Live {
+        s.toggle_mute(.Output(i))
+        return
+    }
+    for i in 0..s.outputs.len() {
+        if s.outputs[i].active {
+            s.toggle_mute(.Output(i))
+            return
+        }
+    }
+    s.say("No output to mute", true)
+}
+
+priv fn Snapshot.mute_mic(mut s: Snapshot) {
+    if s.section == .Audio && s.audio_row() is .Some(.Input(i)) {
+        s.toggle_mute(.Input(i))
+        return
+    }
+    for i in 0..s.inputs.len() {
+        if s.inputs[i].active || s.inputs.len() == 1 {
+            s.toggle_mute(.Input(i))
+            return
+        }
+    }
+    s.say(if s.inputs.is_empty() { "No microphone plugged in" } else { "Choose a microphone first" }, true)
+}
+
+// ---- Ports ----
+
+/// Development servers first, then the system's own listeners while they are shown.
+pub fn Snapshot.ports(s: Snapshot) -> Vec<Port> {
+    let out = s.dev_ports.clone()
+    if s.show_system { for p in s.system_ports { out.push(p.clone()) } }
+    out
+}
+
+/// Whether the panel may offer to stop `p`: only what `dev-ports` lists, and nothing the session
+/// depends on.
+pub fn Snapshot.can_stop(s: Snapshot, p: Port) -> bool {
+    if p.guard != .Allowed { return false }
+    for d in s.dev_ports {
+        if d.number == p.number && d.pid == p.pid { return true }
+    }
+    false
+}
+
+/// Stores the listing of `dev-ports` or, with `system`, of every socket. Critical programs that
+/// happen to run inside a worktree are not development servers.
+pub fn Snapshot.set_ports(mut s: Snapshot, list: Vec<Port>, system: bool) {
+    let shown = s.ports()
+    let at = s.row(.Ports)
+    let old: Option<(u64, u64)> = if at < shown.len() { .Some((shown[at].number, shown[at].pid)) } else { .None }
+    if system {
+        s.system_ports = list.clone()
+        s.sockets_load = .Ready
+    } else {
+        s.dev_ports = []
+        for p in list {
+            if p.guard != .Critical && p.guard != .Itself { s.dev_ports.push(p.clone()) }
+        }
+        s.ports_load = .Ready
+    }
+    let rest: Vec<Port> = []
+    for p in s.system_ports {
+        let listed = false
+        for d in s.dev_ports {
+            if d.number == p.number && d.pid == p.pid { listed = true }
+        }
+        if !listed { rest.push(p.clone()) }
+    }
+    s.system_ports = rest
+    let now = s.ports()
+    for i in 0..now.len() {
+        if old is .Some((number, pid)) && now[i].number == number && now[i].pid == pid { s.rows[Section.Ports.index()] = i }
+    }
+    if s.confirm is .Some(.StopPort { port, pid }) {
+        let alive = false
+        for p in s.dev_ports {
+            if p.number == port && p.pid == pid { alive = true }
+        }
+        if !alive { s.confirm = .None }
+    }
+}
+
+// ---- Attention ----
+
+pub fn Snapshot.alerts(s: Snapshot) -> Vec<Alert> {
+    let out: Vec<Alert> = []
+    if s.mode == .Demo { out.push(.Demo(s.mode_since.clone())) }
+    if s.backup_bad { out.push(.BackupFailed) }
+    for unit in s.failed_units { out.push(.UnitFailed(unit.clone())) }
+    out
+}
+
+/// Alerts with their own place in the strip.
+pub fn Snapshot.alerts_shown(s: Snapshot) -> u64 {
+    let n = s.alerts().len()
+    if n > ALERTS_SHOWN { ALERTS_SHOWN - 1 } else { n }
+}
+
+/// Leaves the strip once it is gone.
+priv fn Snapshot.keep_attention(mut s: Snapshot) {
+    if s.section == .Attention && s.alerts().is_empty() { s.section = .Audio }
+}
+
+// ---- Selection ----
+
+pub fn Snapshot.row_count(s: Snapshot, x: Section) -> u64 {
+    match x {
+        .Attention => s.alerts_shown()
+        .Audio => s.audio_rows().len()
+        .Ports => s.ports().len()
+        .Desktop => DESKTOP_ROWS
+        .Bluetooth => s.devices.len()
+        .Ai => 1 + s.quotas.len()
+    }
+}
+
+/// Selected row of `x`, valid whenever the section has rows.
+pub fn Snapshot.row(s: Snapshot, x: Section) -> u64 {
+    let n = s.row_count(x)
+    let at = s.rows[x.index()]
+    if at < n { at } else if n == 0 { 0 } else { n - 1 }
+}
+
+pub fn Snapshot.is_at(s: Snapshot, x: Section, row: u64) -> bool { s.section == x && s.row(x) == row }
+
+priv fn Snapshot.go(mut s: Snapshot, x: Section) {
+    if x == .Attention && s.alerts().is_empty() { return }
+    s.section = x
+    s.cursor = .None
+}
+
+priv fn Snapshot.select(mut s: Snapshot, x: Section, row: u64) {
+    if !s.is_at(x, row) { s.cursor = .None }
+    s.go(x)
+    if row < s.row_count(x) { s.rows[x.index()] = row }
+    if x == .Audio { s.audio_moved = true }
+}
+
+priv fn Snapshot.move_row(mut s: Snapshot, delta: i64) {
+    let x = s.section
+    let n = s.row_count(x)
+    if n == 0 { return }
+    let by = delta.unsigned_abs()
+    let next = if delta > 0 { std.num.min(s.row(x) + by, n - 1) } else { s.row(x).saturating_sub(by) }
+    s.select(x, next)
+}
+
+priv fn Snapshot.cycle(mut s: Snapshot, delta: i64) {
+    let n = SECTIONS.len()
+    let at = s.section.index()
+    loop {
+        at = if delta > 0 { (at + 1) % n } else { (at + n - 1) % n }
+        if SECTIONS[at] != .Attention || !s.alerts().is_empty() { break }
+    }
+    s.go(SECTIONS[at])
+}
+
+/// Whether Focus or Demo owns this control: it sets it, and restores it when the mode ends.
+pub fn Snapshot.locked(s: Snapshot, desktop_row: u64) -> bool {
+    s.mode != .Normal && (desktop_row == ROW_CAFFEINE || desktop_row == ROW_DND || desktop_row == ROW_POWER)
+}
+
+/// Options of the selector in this row, and the one in use when it is known.
+pub fn Snapshot.selector(s: Snapshot, x: Section, row: u64) -> Option<(u64, Option<u64>)> {
+    match x {
+        .Audio => {
+            let rows = s.audio_rows()
+            if row >= rows.len() || rows[row] != .HeadsetUse { return .None }
+            let .Some(h) = s.headset else { return .None }
+            .Some((2, .Some(if h.mode == .Music { 0 } else { 1 })))
+        }
+        .Desktop => {
+            if row == ROW_MODE { return .Some((MODE_LABELS.len(), if s.mode_load is .Ready { .Some(s.mode.index()) } else { .None })) }
+            if row == ROW_POWER { return .Some((POWER_IDS.len(), s.power)) }
+            .None
+        }
+        .Ai => {
+            if row != 0 { return .None }
+            let at = provider_index(s.provider)
+            .Some((PROVIDER_IDS.len(), if at < PROVIDER_IDS.len() { .Some(at) } else { .None }))
+        }
+        _ => .None
+    }
+}
+
+/// Moves the highlight inside a selector; Enter applies it, because passing over Demo on the way
+/// to Focus must not start a recording.
+priv fn Snapshot.adjust(mut s: Snapshot, delta: i64) {
+    if s.section == .Attention {
+        s.move_row(delta)
+        return
+    }
+    let row = s.row(s.section)
+    if s.selector(s.section, row) is .Some((count, now)) {
+        if s.section == .Desktop && s.locked(row) {
+            s.explain_lock()
+            return
+        }
+        let at = s.cursor ?? now ?? 0
+        s.cursor = .Some(if delta > 0 { std.num.min(at + 1, count - 1) } else if at > 0 { at - 1 } else { 0 })
+        return
+    }
+    if s.section != .Audio { return }
+    let level = match s.audio_row() {
+        .Some(.Output(i)) => s.outputs[i].volume
+        .Some(.Input(i)) => s.inputs[i].volume
+        _ => return
+    }
+    s.audio_moved = true
+    s.set_volume(row, step_volume(level, delta))
+}
+
+priv fn Snapshot.explain_lock(mut s: Snapshot) {
+    s.say("${MODE_LABELS[s.mode.index()]} controls this. Switch to Normal first", true)
+}
+
+// ---- Actions ----
+
+priv fn Snapshot.choose(mut s: Snapshot, x: Section, row: u64, option: u64) {
+    let .Some((count, now)) = s.selector(x, row) else { return }
+    s.cursor = .None
+    if option >= count || now == .Some(option) { return }
+    match x {
+        .Audio => {
+            let .Some(h) = s.headset else { return }
+            let mode: HeadsetMode = if option == 0 { .Music } else { .Calls }
+            let profile = if option == 0 { h.music_profile.clone() } else { h.calls_profile.clone() }
+            if profile.is_empty() {
+                s.say("The headset does not offer this right now", true)
+                return
+            }
+            s.wishes.push(.UseHeadset { card: h.card.clone(), profile, mode })
+        }
+        .Desktop => {
+            if s.locked(row) {
+                s.explain_lock()
+                return
+            }
+            if row == ROW_POWER {
+                s.wishes.push(.SetPower(option))
+                return
+            }
+            let to: Mode = if option == 0 { .Normal } else if option == 1 { .Focus } else { .Demo }
+            s.wishes.push(.SetMode { from: s.mode, to })
+        }
+        .Ai => s.wishes.push(.SetProvider(option))
+        _ => {}
+    }
+}
+
+/// Toggles a device. Input devices ask first, because without them there may be no way back.
+priv fn Snapshot.toggle_device(mut s: Snapshot, at: u64) {
+    if at >= s.devices.len() { return }
+    let d = s.devices[at].clone()
+    if !d.known {
+        s.say("Still reading ${d.name}", false)
+    } else if !d.connected {
+        s.wishes.push(.Connect { mac: d.mac, name: d.name })
+    } else if d.is_input() {
+        s.confirm = .Some(.Disconnect(at))
+        s.confirm_from_ns = s.now_ns + CONFIRM_HOLD_NS
+    } else {
+        s.wishes.push(.Disconnect { mac: d.mac, name: d.name })
+    }
+}
+
+priv fn Snapshot.activate_audio(mut s: Snapshot, row: AudioRow) {
+    match row {
+        .Output(i) => {
+            let o = s.outputs[i].clone()
+            match o.state {
+                .Live => {
+                    if o.active { return }
+                    s.wishes.push(.UseOutput { sink: o.sink.clone(), label: o.label })
+                    s.defaults.sink = o.sink
+                    s.audio_rev += 1
+                    s.rebuild_audio()
+                }
+                .NeedsProfile(profile) => s.wishes.push(.UseScreen { sink: o.sink, profile, label: o.label })
+                .Offline => s.toggle_device(s.headset_index())
+            }
+        }
+        .Unused => {
+            s.show_unused = !s.show_unused
+        }
+        .Input(i) => {
+            if s.inputs[i].active { return }
+            s.wishes.push(.UseInput { source: s.inputs[i].source.clone(), label: s.inputs[i].label.clone() })
+        }
+        .HeadsetUse => {}
+    }
+}
+
+priv fn Snapshot.activate(mut s: Snapshot) {
+    let row = s.row(s.section)
+    if row >= s.row_count(s.section) { return }
+    if s.selector(s.section, row).is_some() {
+        if s.cursor is .Some(option) { s.choose(s.section, row, option) }
+        return
+    }
+    match s.section {
+        .Attention => {
+            if s.alerts()[row] is .Demo(_) {
+                s.wishes.push(.SetMode { from: s.mode, to: .Normal })
+            } else {
+                s.copy_row(.Attention, row)
+            }
+        }
+        .Audio => if s.audio_row() is .Some(r) { s.activate_audio(r) }
+        .Ports => s.open_port(row)
+        .Desktop => {
+            if s.locked(row) {
+                s.explain_lock()
+                return
+            }
+            if row == ROW_CAFFEINE {
+                if s.caffeine.is_some() { s.wishes.push(.ToggleCaffeine) } else { s.say("Caffeine is unavailable", true) }
+            } else if row == ROW_DND {
+                if s.dnd.is_some() { s.wishes.push(.ToggleDnd) } else { s.say("Do not disturb is unavailable", true) }
+            } else if row == ROW_SCANOUT {
+                if s.scanout.is_some() { s.wishes.push(.ToggleScanout) } else { s.say("Direct scanout is unavailable", true) }
+            }
+        }
+        .Bluetooth => s.toggle_device(row)
+        .Ai => s.copy_row(.Ai, row)
+    }
+}
+
+priv fn Snapshot.open_port(mut s: Snapshot, row: u64) {
+    let list = s.ports()
+    if row >= list.len() { return }
+    if port_url(list[row].address, list[row].number) is .Some(url) {
+        s.wishes.push(.Open(url))
+    } else {
+        s.say("This address cannot be opened in a browser", true)
+    }
+}
+
+priv fn Snapshot.copy_row(mut s: Snapshot, x: Section, row: u64) {
+    match x {
+        .Attention => {
+            let list = s.alerts()
+            if row >= list.len() { return }
+            let text = list[row].log_command()
+            if !text.is_empty() { s.wishes.push(.Copy { text, what: "Log command" }) }
+        }
+        .Ports => {
+            let list = s.ports()
+            if row >= list.len() { return }
+            if port_url(list[row].address, list[row].number) is .Some(url) { s.wishes.push(.Copy { text: url, what: "URL" }) }
+        }
+        .Ai => {
+            if row == 0 || row > s.quotas.len() { return }
+            let text = s.quotas[row - 1].login_command()
+            if !text.is_empty() { s.wishes.push(.Copy { what: "“$text”", text }) }
+        }
+        _ => {}
+    }
+}
+
+/// The row whose sign-in command `y` copies: the selected one, or the first that needs it.
+fn Snapshot.login_row(s: Snapshot) -> u64 {
+    let at = s.row(.Ai)
+    if at > 0 && !s.quotas[at - 1].login_command().is_empty() { return at }
+    for i in 0..s.quotas.len() {
+        if !s.quotas[i].login_command().is_empty() { return i + 1 }
+    }
+    0
+}
+
+priv fn Snapshot.remove_row(mut s: Snapshot, x: Section, row: u64) {
+    match x {
+        .Attention => {
+            let list = s.alerts()
+            if row < list.len() && list[row] is .UnitFailed(unit) { s.wishes.push(.DismissUnit(unit.clone())) }
+        }
+        .Ports => {
+            let list = s.ports()
+            if row >= list.len() { return }
+            let p = list[row].clone()
+            if s.can_stop(p) {
+                s.confirm = .Some(.StopPort { port: p.number, pid: p.pid })
+                s.confirm_from_ns = 0
+            } else {
+                s.say(if p.guard == .Allowed { "Only development servers can be stopped here" } else { p.guard.reason() }, true)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Carries out the armed question. Runs again every check that can be made without the system; the
+/// job that sends the signal makes the rest.
+priv fn Snapshot.confirmed(mut s: Snapshot, c: Confirm) {
+    s.confirm = .None
+    match c {
+        .StopPort { port, pid } => {
+            for p in s.dev_ports {
+                if p.number == port && p.pid == pid && s.can_stop(p) { s.wishes.push(.StopPort(p.clone())) }
+            }
+        }
+        .Disconnect(at) => {
+            if at < s.devices.len() { s.wishes.push(.Disconnect { mac: s.devices[at].mac.clone(), name: s.devices[at].name.clone() }) }
+        }
+    }
+}
+
+/// Handles one message from the panel.
+pub fn on(mut s: Snapshot, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if s.confirm is .Some(c) {
+        match msg {
+            .Activate => {
+                if s.now_ns >= s.confirm_from_ns { s.confirmed(c) }
+                return move cmds
+            }
+            .ConfirmNow => {
+                s.confirmed(c)
+                return move cmds
+            }
+            .Back => {
+                s.confirm = .None
+                return move cmds
+            }
+            // Doing anything else means that the answer is no.
+            _ => s.confirm = .None
+        }
+    }
+    match msg {
+        .Close | .Back => cmds.quit()
+        .Refresh => s.wishes.push(.Refresh)
+        .Jump(digit) => if digit < SECTIONS.len() { s.go(SECTIONS[digit]) }
+        .CycleSection(delta) => s.cycle(delta)
+        .MoveRow(delta) => s.move_row(delta)
+        .Adjust(delta) => s.adjust(delta)
+        .Activate => s.activate()
+        .Pick { section, row } => s.select(section, row)
+        .Press { section, row } => {
+            s.select(section, row)
+            s.activate()
+        }
+        .Choose { section, row, option } => {
+            s.select(section, row)
+            s.choose(section, row, option)
+        }
+        .SetVolume { row, percent } => {
+            s.select(.Audio, row)
+            s.set_volume(row, percent)
+        }
+        .ToggleMute(row) => {
+            s.select(.Audio, row)
+            if s.audio_row() is .Some(r) { s.toggle_mute(r) }
+        }
+        .MuteOutput => s.mute_output()
+        .MuteMic => s.mute_mic()
+        .OpenPort => if s.section == .Ports { s.open_port(s.row(.Ports)) }
+        .CopyText => s.copy_row(s.section, if s.section == .Ai { s.login_row() } else { s.row(s.section) })
+        .Remove => s.remove_row(s.section, s.row(s.section))
+        .OpenPortAt(row) => {
+            s.select(.Ports, row)
+            s.open_port(row)
+        }
+        .CopyAt { section, row } => {
+            s.select(section, row)
+            s.copy_row(section, row)
+        }
+        .RemoveAt { section, row } => {
+            s.select(section, row)
+            s.remove_row(section, row)
+        }
+        .ConfirmNow => {}
+        .ToggleSystemPorts => {
+            s.show_system = !s.show_system
+            s.go(.Ports)
+            if s.show_system { s.wishes.push(.ShowSockets) }
+        }
+        .MorePorts(delta) => {
+            s.go(.Ports)
+            s.move_row(delta)
+        }
+    }
+    move cmds
 }

@@ -1,0 +1,84 @@
+/// Paired Bluetooth devices as `bluetoothctl` describes them.
+namespace cachy_cockpit
+
+@derive(Copy, Eq, Show)
+pub enum DeviceKind { Headset, Mouse, Keyboard, Gamepad, Other }
+
+@derive(Eq)
+pub struct Device {
+    pub mac: str
+    pub name: str
+    pub kind: DeviceKind = .Other
+    pub connected: bool = false
+    pub battery: Option<u64> = .None
+    /// Whether `bluetoothctl info` has answered for it yet.
+    pub known: bool = false
+}
+
+pub fn is_mac(text: str) -> bool {
+    if text.len() != 17 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if i % 3 == 2 {
+            if c != ':' { return false }
+        } else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `bluetoothctl devices Paired`: `Device MAC NAME`.
+pub fn parse_devices(text: str) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for line in text.lines() {
+        let row = line.trim()
+        if !row.starts_with("Device ") || row.len() < 24 { continue }
+        let mac = row.split(" ")[1].clone()
+        if !is_mac(mac) { continue }
+        let name = if row.len() > 25 { row[25..row.len()].trim() } else { mac.clone() }
+        out.push(Device { mac, name })
+    }
+    out
+}
+
+priv fn kind_from(icon: str) -> DeviceKind {
+    if icon.starts_with("audio-") { return .Headset }
+    match icon {
+        "input-mouse" => .Mouse
+        "input-keyboard" => .Keyboard
+        "input-gaming" => .Gamepad
+        _ => .Other
+    }
+}
+
+/// `100` from `0x64 (100)`.
+priv fn battery_from(text: str) -> Option<u64> {
+    let open = std.text.split_once(text, "(") catch { NotFound => return .None }
+    let digits = open.after.split(")")[0].clone()
+    let n = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n > 100 { .None } else { .Some(n) }
+}
+
+/// Updates `d` from `bluetoothctl info MAC`. Answers `false` when the text is about something else.
+pub fn Device.learn(mut d: Device, text: str) -> bool {
+    if !text.trim().starts_with("Device ${d.mac}") { return false }
+    d.known = true
+    d.connected = false
+    d.battery = .None
+    for line in text.lines() {
+        let pair = std.text.split_once(line, ":") catch { NotFound => continue }
+        let value = pair.after.trim()
+        match pair.before.trim() {
+            "Alias" => if !value.is_empty() { d.name = value }
+            "Icon" => d.kind = kind_from(value)
+            "Connected" => d.connected = value == "yes"
+            "Battery Percentage" => d.battery = battery_from(value)
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Losing one of these can leave the user without a way to undo it.
+pub fn Device.is_input(d: Device) -> bool { d.kind == .Mouse || d.kind == .Keyboard }

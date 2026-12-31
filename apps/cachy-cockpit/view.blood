@@ -1,457 +1,653 @@
-/// The panel's frame: Noctalia live palette, avionics/studio-rack sections and controls.
-/// Surfaces stay on `mSurface` separated by quiet hairlines (`mOutline` at 18–22%), reserving
-/// `mSurfaceVariant` for segmented trays and the hero AI quota bay, and `mPrimary` for active selectors.
+/// The panel's frame. It is laid out like a patchbay: what sound goes through and what is listening
+/// on the left, the desk's own controls on the right.
 namespace cachy_cockpit
 
-@derive(Copy, Eq)
-pub enum Msg {
-    Refresh
-    Quit
-    SetProvider(u64)
-    SetFocus(u64)
-    ToggleScanout
-    CycleAudio
-    OpenPort(u64)
-    SelectPortNext
-    SelectPortPrev
-    OpenSelectedPort
-}
-
-const PANEL_W: f32 = 460.0
+const PANEL_W: f32 = 880.0
 const PANEL_H: f32 = 660.0
+const NODE_CAP: u64 = 2048
 
-/// Remaining quota, as a fraction, at which a meter turns amber and then red.
-const QUOTA_LOW: f32 = 0.25
-const QUOTA_CRITICAL: f32 = 0.10
+const LEFT_W: f32 = 500.0
+const PAD_X: f32 = 14.0
+const HEADER_H: f32 = 42.0
+const FOOTER_H: f32 = 34.0
+const TITLE_H: f32 = 28.0
+const RULE_GAP: f32 = 17.0
+const COLUMN_PAD: f32 = 10.0
+const ALERT_H: f32 = 28.0
+const ALERT_PAD: f32 = 7.0
 
-/// Nested radius geometry for segmented trays: `inner = outer - padding`.
-const TRAY_RADIUS: f32 = 10.0
-const TRAY_PAD: f32 = 3.0
-const SEG_RADIUS: f32 = 7.0
+const OUTPUT_MAIN_H: f32 = 56.0
+const AUDIO_H: f32 = 36.0
+const SMALL_H: f32 = 30.0
+const PORT_H: f32 = 32.0
+const DEVICE_H: f32 = 28.0
+const PROVIDER_H: f32 = 24.0
+/// Devices that fit beside the other sections; the list slides with the selection.
+const DEVICES_SHOWN: u64 = 4
 
-priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+/// Remaining quota, in percent, at which a meter turns amber and then red.
+const QUOTA_LOW: u64 = 25
+const QUOTA_CRITICAL: u64 = 10
 
-priv fn mix(a: u32, b: u32, t: f32) -> ui.Color {
-    ui.Color.mix_srgb(ink(a), ink(b), t)
+// ---- Attention ----
+
+priv fn alert_cells(s: Snapshot) -> u64 {
+    let shown = s.alerts_shown()
+    if s.alerts().len() > shown { shown + 1 } else { shown }
 }
 
-priv fn write(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
-    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(rgb)) })
-    v.text(key, text, st)
+priv fn attention_height(s: Snapshot) -> f32 {
+    let n = alert_cells(s)
+    if n == 0 { 0.0 } else { ((n + 1) / 2).to_f32() * ALERT_H + ALERT_PAD * 2.0 + 1.0 }
 }
 
-priv fn write_aligned(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, align: ui.TextAlign, rgb: u32, w: ui.Sizing) {
-    let st = v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(ink(rgb)) })
-    v.text_box(key, text, w, .Hug, st)
-}
-
-/// Segment inside a recessed `mSurfaceVariant` selector tray. Only the active segment takes `mPrimary`.
-priv fn segment(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, label: str, active: bool, msg: Msg) {
-    let bg = if active { ink(p.primary) } else { ui.Color.clear() }
-    let fg = if active { ink(p.on_primary) } else { ink(p.on_surface_variant) }
-    let hover_bg = if active {
-        ui.Color.mix_srgb(bg, ink(p.on_surface), 0.12)
-    } else {
-        ink(p.hover)
-    }
-    let pressed_bg = if active {
-        ui.Color.mix_srgb(bg, ink(p.surface), 0.14)
-    } else {
-        ui.Color.over_srgb(ink(p.hover), ink(p.on_surface), 0.12)
-    }
-    let hover_color = if active { fg } else { ink(p.on_surface) }
-    let st = v.style(ui.Style {
-        font: ui.Font.aligned(12.5, noctalia_ui.FACE_STRONG, .Center)
-        bg: .Some(bg)
-        hover_bg: .Some(hover_bg)
-        pressed_bg: .Some(pressed_bg)
-        color: .Some(fg)
-        hover_color: .Some(hover_color)
-        radius: SEG_RADIUS
-        corners: .Squircle
-        pad: ui.Insets.xy(8.0, 5.0)
-        focus_for: v.scope_id().child(key)
-    })
-    v.button_box(key, label, .Fill, .Fixed(28.0), st, msg)
-    if active { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
-}
-
-/// Quiet ghost/secondary action button sized to its icon + label, keeping `mPrimary` for active selectors.
-priv fn ghost_action(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, icon: str, label: str, muted: bool, msg: Msg) {
-    let fg = if muted { ink(p.on_surface_variant) } else { ink(p.on_surface) }
-    let st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(ink(p.hover))
-        pressed_bg: .Some(ui.Color.over_srgb(ink(p.hover), ink(p.on_surface), 0.12))
-        border: .Some(ink(p.outline).with_alpha(0.28))
-        hover_border: .Some(ink(p.outline).with_alpha(0.55))
-        border_w: 1.0
-        radius: 6.0
-        corners: .Squircle
-        pad: ui.Insets.xy(10.0, 4.0)
-        focus_for: v.scope_id().child(key)
-    })
-    let icon_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, noctalia_ui.FACE_ICON)
-        color: .Some(ink(p.on_surface_variant))
-        hover_color: .Some(ink(p.on_hover))
-        inherit_hover: true
-    })
-    let label_st = v.style(ui.Style {
-        font: ui.Font.aligned(12.0, noctalia_ui.FACE_STRONG, .Center)
-        color: .Some(fg)
-        hover_color: .Some(ink(p.on_hover))
-        inherit_hover: true
-    })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st }) { mut v =>
-        v.on_click(msg)
-        v.text("icon", icon, icon_st)
-        v.text("label", label, label_st)
-    }
-}
-
-priv fn section_title(mut v: ui.View<Msg>, p: cachy_kit.Palette, icon: str, title: str) {
-    v.row("title", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-        write(mut v, "icon", icon, 13.5, noctalia_ui.FACE_ICON, p.on_surface_variant)
-        write(mut v, "label", title, 13.0, noctalia_ui.FACE_TITLE, p.on_surface)
-    }
-}
-
-priv fn hairline(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, alpha: f32) {
-    let st = v.style(ui.Style.plain().with_bg(ink(p.outline).with_alpha(alpha)).with_corners(.Sharp))
-    v.col(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: st }) { mut v => v.decorative() }
-}
-
-priv fn shortcut_hint(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, keys: str, label: str) {
-    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-        write(mut v, "keys", keys, 10.5, noctalia_ui.FACE_DIGITS, p.on_surface)
-        write(mut v, "label", label, 10.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
-    }
-}
-
-priv fn quota_bar(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, left: f32) {
-    let clamped = ui.clamp01(left)
-    let fill_rgb = if clamped <= QUOTA_CRITICAL {
-        p.error
-    } else if clamped <= QUOTA_LOW {
-        p.tertiary
-    } else {
-        p.ok
-    }
-    let track = mix(p.surface_variant, p.outline, 0.28)
-    let rest = 1.0 - clamped
-    let cols: [ui.GridTrack; 2] = if clamped <= 0.0 {
-        [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
-    } else if rest <= 0.0 {
-        [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
-    } else {
-        [.Fr { n: clamped }, .Fr { n: rest }]
-    }
-    let grid_st = v.style(ui.Style {
-        corners: .Capsule
-        bg: .Some(track)
-        clip_children: true
-    })
-    v.grid(key, ui.Box { w: .Fill, h: .Fixed(5.0), style: grid_st }, cols) { mut v =>
-        let fill_st = v.style(ui.Style {
-            corners: .Capsule
-            bg: .Some(ink(fill_rgb))
-            opacity: if clamped > 0.0 { 1.0 } else { 0.0 }
-        })
-        v.col("fill", ui.Box { w: .Fill, h: .Fixed(5.0), style: fill_st }) { mut _v => {} }
-        v.spacer("rest", .Fill, .Fixed(5.0))
-    }
-}
-
-/// Line shown while a section loads or after its helper command failed.
-priv fn load_line(mut v: ui.View<Msg>, p: cachy_kit.Palette, load: Load) {
-    match load {
-        .Pending => write(mut v, "load", "Loading…", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
-        .Failed(why) => v.row("load", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-            write(mut v, "icon", noctalia_ui.ICON_WARNING, 12.0, noctalia_ui.FACE_ICON, p.error)
-            write(mut v, "text", why, 12.0, noctalia_ui.FACE_BODY, p.error)
-        }
-        .Ready => {}
-    }
-}
-
-priv fn header(mut v: ui.View<Msg>, s: Snapshot) {
+priv fn alert_cell(mut v: ui.View<Msg>, s: Snapshot, i: u64, a: Alert) {
     let p = s.palette
-    v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        write(mut v, "title", "Cockpit", 17.0, noctalia_ui.FACE_TITLE, p.on_surface)
+    let demo = a is .Demo(_)
+    let tint = if demo { p.tertiary } else { p.error }
+    list_row(mut v, p, "alert", ALERT_H, s.is_at(.Attention, i), a.text(), .Pick { section: .Attention, row: i }) { mut v =>
+        icon(mut v, "icon", if demo { noctalia_ui.ICON_RECORD } else { noctalia_ui.ICON_WARNING }, 14.0, tint)
+        write(mut v, "text", clip(a.text(), 38), 12.5, noctalia_ui.FACE_STRONG, p.on_surface)
         v.space()
-        ghost_action(mut v, p, "refresh", noctalia_ui.ICON_REFRESH, if s.refreshing { "Refreshing…" } else { "Refresh" }, s.refreshing, .Refresh)
-    }
-}
-
-priv fn quota_window(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, w: QuotaWindow) {
-    v.col_ix(ix, ui.Box { gap: 6.0 }) { mut v =>
-        let left: f32 = (w.remaining ?? 0).to_f32() / 100.0
-        v.row("line", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            write(mut v, "name", w.name, 11.0, noctalia_ui.FACE_DIGITS, p.on_surface)
-            if !w.reset.is_empty() {
-                write(mut v, "reset", w.reset, 10.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
-            }
-            v.space()
-            let amount = if w.remaining is .Some(n) { "$n%" } else { "—" }
-            write_aligned(mut v, "left", amount, 12.0, noctalia_ui.FACE_DIGITS, .Right, p.on_surface, .Hug)
-        }
-        quota_bar(mut v, p, "bar", left)
-    }
-}
-
-priv fn quota_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, q: Quota) {
-    v.row_ix(ix, ui.Box { gap: 12.0, align: .Start }) { mut v =>
-        v.col("who", ui.Box { w: .Fixed(92.0), gap: 2.0 }) { mut v =>
-            write(mut v, "label", q.label, 12.5, noctalia_ui.FACE_STRONG, p.on_surface)
-            // Dark-cockpit convention: show anomaly text only, keeping healthy providers quiet.
-            if !q.enabled {
-                write(mut v, "state", "Disabled", 11.0, noctalia_ui.FACE_STRONG, p.on_surface_variant)
-            } else if !q.error.is_empty() {
-                v.row("state", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                    write(mut v, "icon", noctalia_ui.ICON_WARNING, 11.5, noctalia_ui.FACE_ICON, p.tertiary)
-                    write(mut v, "text", "No access", 11.0, noctalia_ui.FACE_STRONG, p.tertiary)
-                }
-            }
-        }
-        if !q.error.is_empty() {
-            write(mut v, "error", clip(q.error, 130), 11.5, noctalia_ui.FACE_BODY, p.tertiary)
-        } else if q.windows.is_empty() {
-            write(mut v, "none", "No quota data", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        if demo {
+            text_button(mut v, p, "restore", ButtonText { glyph: noctalia_ui.ICON_DISCARD, text: "Restore", label: "Turn Demo off and restore the desktop" }, .Press { section: .Attention, row: i })
         } else {
-            v.row("windows", ui.Box { gap: 12.0 }) { mut v =>
-                for i in 0..q.windows.len() { quota_window(mut v, p, i, q.windows[i]) }
-            }
+            text_button(mut v, p, "logs", ButtonText { glyph: noctalia_ui.ICON_COPY, text: "Logs", label: "Copy the command that shows the logs" }, .CopyAt { section: .Attention, row: i })
+            if a is .UnitFailed(unit) { icon_button(mut v, p, "dismiss", noctalia_ui.ICON_CLOSE, "Dismiss $unit", p.on_surface_variant, .RemoveAt { section: .Attention, row: i }) }
         }
     }
 }
 
-priv fn provider_section(mut v: ui.View<Msg>, s: Snapshot) {
+priv fn attention_strip(mut v: ui.View<Msg>, s: Snapshot) {
     let p = s.palette
-    v.col("provider", ui.Box { gap: 10.0 }) { mut v =>
-        let active = provider_index(s.provider)
-        section_title(mut v, p, noctalia_ui.ICON_SPARKLE, "AI Provider")
-        if s.provider_load is .Failed(_) { load_line(mut v, p, s.provider_load) }
-        let tray_st = v.style(ui.Style {
-            bg: .Some(ink(p.surface_variant))
-            border: .Some(ink(p.outline).with_alpha(0.20))
-            border_w: 1.0
-            radius: TRAY_RADIUS
-            corners: .Squircle
-            pad: ui.Insets.all(TRAY_PAD)
-        })
-        let cols: [ui.GridTrack; 4] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
-        v.grid("pick", ui.Box { w: .Fill, gap: 3.0, style: tray_st }, cols) { mut v =>
-            for i in 0..PROVIDER_IDS.len() {
-                segment(mut v, p, PROVIDER_IDS[i], PROVIDER_LABELS[i], i == active, .SetProvider(i))
-            }
-        }
-        // Hero readout plate: the sole content block elevated on `mSurfaceVariant`.
-        let bay_st = v.style(ui.Style {
-            bg: .Some(ink(p.surface_variant))
-            border: .Some(ink(p.outline).with_alpha(0.20))
-            border_w: 1.0
-            radius: TRAY_RADIUS
-            corners: .Squircle
-            pad: ui.Insets.xy(12.0, 10.0)
-        })
-        v.col("quotas", ui.Box { gap: 10.0, style: bay_st }) { mut v =>
-            if !(s.quotas_load is .Ready) {
-                v.col("quota_load", ui.Box {}) { mut v =>
-                    if s.quotas_load is .Pending {
-                        write(mut v, "wait", "Checking quotas, this takes a few seconds…", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
-                    } else {
-                        load_line(mut v, p, s.quotas_load)
-                    }
-                }
-            }
-            for i in 0..s.quotas.len() {
-                v.col_at("quota", i, ui.Box { gap: 10.0 }) { mut v =>
-                    if i > 0 { hairline(mut v, p, "rule", 0.18) }
-                    quota_row(mut v, p, i, s.quotas[i])
-                }
-            }
-        }
-    }
-}
-
-priv fn scanout_value(mode: ScanoutMode) -> str {
-    match mode {
-        .Auto => "Auto"
-        .On => "On"
-        .Off => "Off"
-    }
-}
-
-priv fn desktop_section(mut v: ui.View<Msg>, s: Snapshot) {
-    let p = s.palette
-    v.col("desktop", ui.Box { gap: 10.0 }) { mut v =>
-        section_title(mut v, p, noctalia_ui.ICON_TARGET, "Desktop Mode")
-        let choice = if s.focus is .Some(m) { m.index() } else { FOCUS_IDS.len() }
-        let tray_st = v.style(ui.Style {
-            bg: .Some(ink(p.surface_variant))
-            border: .Some(ink(p.outline).with_alpha(0.20))
-            border_w: 1.0
-            radius: TRAY_RADIUS
-            corners: .Squircle
-            pad: ui.Insets.all(TRAY_PAD)
-        })
-        let cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
-        v.grid("mode", ui.Box { w: .Fill, gap: 3.0, style: tray_st }, cols) { mut v =>
-            for i in 0..FOCUS_IDS.len() {
-                segment(mut v, p, FOCUS_IDS[i], FOCUS_LABELS[i], i == choice, .SetFocus(i))
-            }
-        }
-        load_line(mut v, p, s.focus_load)
-        v.row("scanout", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            v.col("info", ui.Box { gap: 2.0 }) { mut v =>
-                v.row("status", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                    v.row("tag", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        write(mut v, "icon", noctalia_ui.ICON_EYE, 12.5, noctalia_ui.FACE_ICON, p.on_surface_variant)
-                        write_aligned(mut v, "label", "Direct scanout", 12.0, noctalia_ui.FACE_BODY, .Left, p.on_surface_variant, .Hug)
-                    }
-                    if s.scanout is .Some(mode) {
-                        let color = match mode {
-                            .On => p.ok
-                            .Auto => p.primary
-                            .Off => p.on_surface
-                        }
-                        write_aligned(mut v, "value", scanout_value(mode), 12.0, noctalia_ui.FACE_DIGITS, .Left, color, .Hug)
-                    } else if s.scanout_load is .Pending {
-                        write_aligned(mut v, "value", "Loading…", 12.0, noctalia_ui.FACE_BODY, .Left, p.on_surface_variant, .Hug)
-                    } else if s.scanout_load is .Failed(_) {
-                        v.row("value", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                            write(mut v, "icon", noctalia_ui.ICON_WARNING, 12.0, noctalia_ui.FACE_ICON, p.error)
-                            write_aligned(mut v, "text", "Error", 12.0, noctalia_ui.FACE_STRONG, .Left, p.error, .Hug)
+    let alerts = s.alerts()
+    let shown = s.alerts_shown()
+    let cells = alert_cells(s)
+    v.col("attention", ui.Box { h: .Fixed(attention_height(s) - 1.0), pad: ui.Insets.xy(PAD_X, ALERT_PAD) }) { mut v =>
+        for line in 0..(cells + 1) / 2 {
+            v.row_at("line", line, ui.Box { h: .Fixed(ALERT_H), gap: 20.0, align: .Center }) { mut v =>
+                for i in line * 2..std.num.min(line * 2 + 2, cells) {
+                    v.col_at("cell", i, ui.Box { h: .Fixed(ALERT_H) }) { mut v =>
+                        if i < shown {
+                            alert_cell(mut v, s, i, alerts[i])
+                        } else {
+                            note(mut v, p, "more", noctalia_ui.ICON_WARNING, "${alerts.len() - shown} more failed services", false)
                         }
                     }
                 }
-                if s.scanout_load is .Failed(why) {
-                    write(mut v, "err", clip(why, 48), 11.0, noctalia_ui.FACE_BODY, p.error)
-                }
+                // Keeps a lone alert as wide as one beside another.
+                if line * 2 + 1 == cells && cells > 1 { v.spacer("rest", .Fill, .Fixed(ALERT_H)) }
             }
-            ghost_action(mut v, p, "toggle", noctalia_ui.ICON_ARROW_SWAP, "Toggle", false, .ToggleScanout)
         }
     }
+    hairline(mut v, p, "attention_rule")
+}
+
+// ---- Audio ----
+
+priv fn output_icon(o: Output) -> str {
+    match o.transport {
+        .Hdmi => noctalia_ui.ICON_MONITOR
+        .Bluetooth => noctalia_ui.ICON_HEADSET
+        .Other => noctalia_ui.ICON_SPEAKER
+    }
+}
+
+/// Slider, level and mute button of a row that has sound to control.
+priv fn level_controls(mut v: ui.View<Msg>, p: cachy_kit.Palette, label: str, row: u64, percent: u64, muted: bool, mic: bool, strong: bool) {
+    let tone: Tone = if muted { .Muted } else if strong { .Main } else { .Plain }
+    volume_slider(mut v, p, label, row, percent, tone, if strong { 6.0 } else { 4.0 })
+    let quiet = muted || !strong
+    write_number(mut v, "percent", "$percent%", if strong { 17.0 } else { 12.5 }, if quiet { p.on_surface_variant } else { p.on_surface }, 48.0)
+    let glyph = if mic {
+        if muted { noctalia_ui.ICON_MIC_OFF } else { noctalia_ui.ICON_MIC }
+    } else if muted { noctalia_ui.ICON_MUTE } else { noctalia_ui.ICON_UNMUTE }
+    icon_button(mut v, p, "mute", glyph, if muted { "Unmute $label" } else { "Mute $label" }, if muted { p.on_surface } else { p.on_surface_variant }, .ToggleMute(row))
+}
+
+priv fn output_height(o: Output) -> f32 { if o.active { OUTPUT_MAIN_H } else { AUDIO_H } }
+
+priv fn output_row(mut v: ui.View<Msg>, s: Snapshot, row: u64, o: Output) {
+    let p = s.palette
+    let live = o.state is .Live
+    let label = if o.active { "${o.label}, in use" } else { "Play on ${o.label}" }
+    list_row(mut v, p, "output", output_height(o), s.is_at(.Audio, row), label, .Press { section: .Audio, row }) { mut v =>
+        icon(mut v, "icon", output_icon(o), if o.active { 17.0 } else { 14.0 }, if o.active { p.on_surface } else { p.on_surface_variant })
+        v.col("name", ui.Box { gap: 3.0 }) { mut v =>
+            write(mut v, "label", clip(o.label, 26), if o.active { 14.5 } else { 13.0 }, if o.active { noctalia_ui.FACE_TITLE } else { noctalia_ui.FACE_BODY }, if live { p.on_surface } else { p.on_surface_variant })
+            if o.active {
+                write(mut v, "detail", if o.muted { "In use · muted" } else { "In use" }, 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            } else if o.state is .Offline {
+                write(mut v, "detail", "Auto-switches to ${o.label} when connected", 11.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            }
+        }
+        match o.state {
+            .Live => level_controls(mut v, p, o.label, row, o.volume, o.muted, false, o.active)
+            .NeedsProfile(_) => write(mut v, "state", "Standby", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            .Offline => icon_button(mut v, p, "connect", noctalia_ui.ICON_LINK, "Connect ${o.label}", p.on_surface, .Press { section: .Audio, row })
+        }
+    }
+}
+
+priv fn audio_height(s: Snapshot) -> f32 {
+    let sum = TITLE_H
+    if s.outputs.is_empty() && !(s.audio_load is .Ready) { return sum + 28.0 }
+    if s.audio_load is .Failed(_) { sum += 28.0 }
+    for row in s.audio_rows() {
+        sum += match row {
+            .Output(i) => output_height(s.outputs[i])
+            .HeadsetUse => AUDIO_H
+            .Unused => SMALL_H
+            .Input(_) => AUDIO_H
+        }
+    }
+    if s.inputs.is_empty() { sum + 28.0 } else { sum }
 }
 
 priv fn audio_section(mut v: ui.View<Msg>, s: Snapshot) {
     let p = s.palette
-    v.row("audio", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        v.col("sink", ui.Box { gap: 6.0 }) { mut v =>
-            section_title(mut v, p, noctalia_ui.ICON_UNMUTE, "Audio Output")
-            if s.audio is .Some(a) {
-                v.col("device", ui.Box { gap: 2.0 }) { mut v =>
-                    write(mut v, "name", clip(a.name, 38), 12.5, noctalia_ui.FACE_STRONG, p.on_surface)
-                    if !a.detail.is_empty() {
-                        write(mut v, "detail", clip(a.detail, 42), 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+    v.col("audio", ui.Box { h: .Fixed(audio_height(s)) }) { mut v =>
+        section_title(mut v, p, .Audio, s.section == .Audio, "")
+        if !(s.audio_load is .Ready) {
+            let _ = load_note(mut v, p, s.audio_load)
+            if s.outputs.is_empty() { return }
+        }
+        let rows = s.audio_rows()
+        for at in 0..rows.len() {
+            v.col_at("slot", at, ui.Box {}) { mut v =>
+                match rows[at] {
+                    .Output(i) => output_row(mut v, s, at, s.outputs[i])
+                    .HeadsetUse => list_row(mut v, p, "headset", AUDIO_H, s.is_at(.Audio, at), "Headset quality", .Pick { section: .Audio, row: at }) { mut v =>
+                        v.spacer("indent", .Fixed(ICON_COL), .Fixed(1.0))
+                        selector_strip(mut v, s, .Audio, at, ["Music · A2DP", "Calls · HFP"], "Headset")
+                    }
+                    .Unused => {
+                        let count: u64 = 0
+                        for i in 0..s.outputs.len() { if s.outputs[i].unused { count += 1 } }
+                        list_row(mut v, p, "unused", SMALL_H, s.is_at(.Audio, at), "Unused outputs", .Press { section: .Audio, row: at }) { mut v =>
+                            v.describe(if s.show_unused { ui.EXPANDED } else { 0 }, "")
+                            icon(mut v, "icon", if s.show_unused { noctalia_ui.ICON_CHEVRON_DOWN } else { noctalia_ui.ICON_CHEVRON_RIGHT }, 13.0, p.on_surface_variant)
+                            write(mut v, "text", "Unused ($count)", 12.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+                        }
+                    }
+                    .Input(i) => {
+                        let m = s.inputs[i].clone()
+                        list_row(mut v, p, "input", AUDIO_H, s.is_at(.Audio, at), if m.active { "${m.label}, in use" } else { "Record from ${m.label}" }, .Press { section: .Audio, row: at }) { mut v =>
+                            icon(mut v, "icon", noctalia_ui.ICON_MIC, 15.0, if m.active { p.on_surface } else { p.on_surface_variant })
+                            v.col("name", ui.Box {}) { mut v =>
+                                write(mut v, "label", clip(m.label, 26), 13.0, if m.active { noctalia_ui.FACE_STRONG } else { noctalia_ui.FACE_BODY }, p.on_surface)
+                            }
+                            level_controls(mut v, p, m.label, at, m.volume, m.muted, true, false)
+                        }
                     }
                 }
             }
-            load_line(mut v, p, s.audio_load)
         }
-        ghost_action(mut v, p, "cycle", noctalia_ui.ICON_ARROW_SWAP, "Cycle output", false, .CycleAudio)
+        if s.inputs.is_empty() { note(mut v, p, "no_mic", noctalia_ui.ICON_MIC_OFF, "No microphone plugged in", false) }
+    }
+}
+
+// ---- Local Ports ----
+
+/// First visible row of a list that shows `cap` of its `n` rows and keeps `at` in sight.
+pub fn window_start(at: u64, n: u64, cap: u64) -> u64 {
+    if n <= cap || cap == 0 { return 0 }
+    let start = if at >= cap { at + 1 - cap } else { 0 }
+    std.num.min(start, n - cap)
+}
+
+/// Rows that fit under the Audio section.
+priv fn ports_capacity(s: Snapshot) -> u64 {
+    let free = PANEL_H - 4.0 - HEADER_H - FOOTER_H - attention_height(s) - COLUMN_PAD * 2.0 - audio_height(s) - RULE_GAP - TITLE_H
+    // The last line belongs to the note, or to the button that shows the rest.
+    let rows = std.f32.floor((free - SMALL_H) / PORT_H)
+    if rows > 1.0 { rows.to_u64() } else { 1 }
+}
+
+priv fn port_row(mut v: ui.View<Msg>, s: Snapshot, row: u64, port: Port) {
+    let p = s.palette
+    let asking = s.confirm == .Some(.StopPort { port: port.number, pid: port.pid }) && row < s.dev_ports.len()
+    let system = row >= s.dev_ports.len()
+    let name = if port.process.is_empty() { "Another user" } else { port.process.clone() }
+    list_row(mut v, p, "port", PORT_H, s.is_at(.Ports, row) || asking, "$name on port ${port.number}", .Pick { section: .Ports, row }) { mut v =>
+        if asking {
+            confirm_body(mut v, p, "Stop ${clip(name, 16)} on :${port.number}?")
+            return
+        }
+        if system {
+            icon(mut v, "icon", if port.pid == 0 { noctalia_ui.ICON_LOCK } else { noctalia_ui.ICON_SHIELD }, 13.0, p.on_surface_variant)
+        } else {
+            icon(mut v, "icon", noctalia_ui.ICON_PLUG, 14.0, p.on_surface)
+        }
+        write_number(mut v, "number", "${port.number}", 13.0, if system { p.on_surface_variant } else { p.on_surface }, 44.0)
+        v.col("name", ui.Box {}) { mut v =>
+            let title = if port.project.is_empty() || system { clip(name, 22) } else { clip(port.project, 22) }
+            write(mut v, "text", title, 13.0, if system { noctalia_ui.FACE_BODY } else { noctalia_ui.FACE_STRONG }, if system { p.on_surface_variant } else { p.on_surface })
+        }
+        if !system && !port.project.is_empty() { write(mut v, "process", clip(name, 12), 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+        let extra = if port.more > 0 { " +${port.more}" } else { "" }
+        write(mut v, "address", "${clip(port.address, 18)}$extra", 11.0, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+        if port_url(port.address, port.number).is_some() && !system {
+            icon_button(mut v, p, "open", noctalia_ui.ICON_LINK_EXTERNAL, "Open port ${port.number} in the browser", p.on_surface, .OpenPortAt(row))
+            icon_button(mut v, p, "copy", noctalia_ui.ICON_COPY, "Copy the URL of port ${port.number}", p.on_surface, .CopyAt { section: .Ports, row })
+        }
+        if s.can_stop(port) && !system {
+            icon_button(mut v, p, "stop", noctalia_ui.ICON_STOP_CIRCLE, "Stop $name on port ${port.number}", p.on_surface, .RemoveAt { section: .Ports, row })
+        } else if !system {
+            // Stands where Stop would be, so the columns keep their place.
+            v.row("guarded", ui.Box { w: .Fixed(ICON_BUTTON), h: .Fixed(ICON_BUTTON), align: .Center, justify: .Center }) { mut v =>
+                icon(mut v, "icon", noctalia_ui.ICON_SHIELD, 13.0, p.on_surface_variant)
+            }
+        }
     }
 }
 
 priv fn ports_section(mut v: ui.View<Msg>, s: Snapshot) {
     let p = s.palette
-    v.col("ports", ui.Box { gap: 8.0 }) { mut v =>
-        section_title(mut v, p, noctalia_ui.ICON_PLUG, "Local Ports")
-        load_line(mut v, p, s.ports_load)
-        if s.ports_load is .Ready && s.ports.is_empty() {
-            write(mut v, "none", "No active local servers", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+    v.col("ports", ui.Box { h: .Fill }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(TITLE_H), align: .Center, pad: ui.Insets { right: 6.0 } }) { mut v =>
+            section_title(mut v, p, .Ports, s.section == .Ports, "")
+            let toggle = if s.show_system {
+                ButtonText { glyph: noctalia_ui.ICON_EYE, text: "Hide system", label: "Hide the system's own ports" }
+            } else {
+                ButtonText { glyph: noctalia_ui.ICON_SHIELD, text: "System", label: "Show the system's own ports" }
+            }
+            text_button(mut v, p, "system", toggle, .ToggleSystemPorts)
         }
-        let active_ix = if s.ports.is_empty() {
-            0
-        } else if s.selected_port < s.ports.len() {
-            s.selected_port
-        } else {
-            s.ports.len() - 1
+        if !(s.ports_load is .Ready) {
+            let _ = load_note(mut v, p, s.ports_load)
+        } else if s.dev_ports.is_empty() {
+            note(mut v, p, "none", noctalia_ui.ICON_PLUG, "No dev servers running", false)
         }
-        let active_rail = v.style(ui.Style { bg: .Some(ink(p.primary)), corners: .Capsule })
-        let idle_rail = v.style(ui.Style.plain())
-        for i in 0..s.ports.len() {
-            let active = i == active_ix
-            v.row_at("port", i, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.col("mark", ui.Box { w: .Fixed(2.0), h: .Fixed(16.0), style: if active { active_rail } else { idle_rail } }) { mut v => v.decorative() }
-                write_aligned(mut v, "number", "${s.ports[i].number}", 12.5, noctalia_ui.FACE_DIGITS, .Left, if active { p.primary } else { p.on_surface_variant }, .Fixed(48.0))
-                write(mut v, "process", clip(s.ports[i].process, 32), 12.5, if active { noctalia_ui.FACE_STRONG } else { noctalia_ui.FACE_BODY }, if active { p.on_surface } else { p.on_surface_variant })
-                v.space()
-                ghost_action(mut v, p, "open", noctalia_ui.ICON_LINK_EXTERNAL, "Open", false, .OpenPort(s.ports[i].number))
+        if s.show_system && !(s.sockets_load is .Ready) {
+            v.col("sockets", ui.Box {}) { mut v =>
+                let _ = load_note(mut v, p, s.sockets_load)
+            }
+        }
+        let list = s.ports()
+        let cap = ports_capacity(s)
+        if list.len() > 0 && s.dev_ports.is_empty() && cap > 1 { cap -= 1 }
+        let from = window_start(s.row(.Ports), list.len(), cap)
+        let to = std.num.min(from + cap, list.len())
+        for i in from..to {
+            v.col_at("slot", i, ui.Box {}) { mut v => port_row(mut v, s, i, list[i]) }
+        }
+        if list.len() > cap {
+            let below = list.len() - to
+            let st = v.style(ui.Style { hover_bg: .Some(wash(p.surface, p.hover, 0.45)), radius: 6.0, focus_for: v.scope_id().child("more"), pad: ui.Insets { left: RAIL_W + ROW_GAP } })
+            v.row("more", ui.Box { h: .Fixed(24.0), gap: ROW_GAP, align: .Center, style: st }) { mut v =>
+                v.on_click(.MorePorts(if below > 0 { cap.to_i64() } else { -cap.to_i64() }))
+                v.describe_label("Show more ports")
+                icon(mut v, "icon", if below > 0 { noctalia_ui.ICON_CHEVRON_DOWN } else { noctalia_ui.ICON_ARROW_UP }, 12.0, p.on_surface_variant)
+                write(mut v, "text", if below > 0 { "$below more" } else { "Back to the top" }, 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
             }
         }
     }
+}
+
+// ---- Desktop ----
+
+/// A setting with two states. `state` is "" while it loads, and `on` is `.None` when it cannot be
+/// read.
+priv fn switch_row(mut v: ui.View<Msg>, s: Snapshot, row: u64, glyph: str, label: str, on: Option<bool>, load: Load, state: str) {
+    let p = s.palette
+    let locked = s.locked(row)
+    list_row(mut v, p, "row", DEVICE_H, s.is_at(.Desktop, row), label, .Press { section: .Desktop, row }) { mut v =>
+        if on is .Some(value) { v.describe_switch(value) }
+        if locked || on.is_none() { v.describe(ui.DISABLED, "") }
+        icon(mut v, "icon", glyph, 14.0, if on == .Some(true) { p.on_surface } else { p.on_surface_variant })
+        write(mut v, "label", label, 13.0, noctalia_ui.FACE_BODY, p.on_surface)
+        v.space()
+        if locked { icon(mut v, "lock", noctalia_ui.ICON_LOCK, 12.0, p.on_surface_variant) }
+        let text = if load is .Failed(_) { "Unavailable" } else if on.is_none() { "…" } else { state.clone() }
+        write(mut v, "state", text, 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        if on is .Some(value) { switch_mark(mut v, p, value) }
+    }
+}
+
+priv fn on_off(on: Option<bool>) -> str { if on == .Some(true) { "On" } else { "Off" } }
+
+priv fn scanout_text(mode: Option<Scanout>) -> str {
+    match mode {
+        .Some(.Auto) => "Auto"
+        .Some(.On) => "On"
+        _ => "Off"
+    }
+}
+
+priv fn labels(list: [str]) -> Vec<str> { list.to_vec() }
+
+priv fn desktop_section(mut v: ui.View<Msg>, s: Snapshot) {
+    let p = s.palette
+    let remark = if s.mode == .Normal { "" } else { "${MODE_LABELS[s.mode.index()]} owns the locked controls" }
+    v.col("desktop", ui.Box {}) { mut v =>
+        section_title(mut v, p, .Desktop, s.section == .Desktop, remark)
+        if s.mode_load is .Failed(_) { let _ = load_note(mut v, p, s.mode_load) }
+        list_row(mut v, p, "mode", 36.0, s.is_at(.Desktop, ROW_MODE), "Desktop mode", .Pick { section: .Desktop, row: ROW_MODE }) { mut v =>
+            icon(mut v, "icon", noctalia_ui.ICON_TARGET, 15.0, p.on_surface_variant)
+            selector_strip(mut v, s, .Desktop, ROW_MODE, labels(MODE_LABELS), "Mode")
+        }
+        v.col("caffeine", ui.Box {}) { mut v => switch_row(mut v, s, ROW_CAFFEINE, noctalia_ui.ICON_COFFEE, "Caffeine", s.caffeine, s.caffeine_load, on_off(s.caffeine)) }
+        v.col("dnd", ui.Box {}) { mut v => switch_row(mut v, s, ROW_DND, if s.dnd == .Some(true) { noctalia_ui.ICON_BELL_SLASH } else { noctalia_ui.ICON_BELL }, "Do not disturb", s.dnd, s.dnd_load, on_off(s.dnd)) }
+        list_row(mut v, p, "power", 36.0, s.is_at(.Desktop, ROW_POWER), "Power profile", .Pick { section: .Desktop, row: ROW_POWER }) { mut v =>
+            let glyph = match s.power {
+                .Some(0) => noctalia_ui.ICON_LEAF
+                .Some(2) => noctalia_ui.ICON_FLASH
+                _ => noctalia_ui.ICON_BALANCE
+            }
+            icon(mut v, "icon", glyph, 14.0, p.on_surface_variant)
+            write(mut v, "label", "Power", 13.0, noctalia_ui.FACE_BODY, p.on_surface)
+            if s.locked(ROW_POWER) { icon(mut v, "lock", noctalia_ui.ICON_LOCK, 12.0, p.on_surface_variant) }
+            if s.power_load is .Failed(_) {
+                v.space()
+                write(mut v, "state", "Unavailable", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            } else {
+                selector_strip(mut v, s, .Desktop, ROW_POWER, labels(POWER_LABELS), "Power")
+            }
+        }
+        let scan: Option<bool> = if s.scanout is .Some(m) { .Some(m != .Off) } else { .None }
+        v.col("scanout", ui.Box {}) { mut v => switch_row(mut v, s, ROW_SCANOUT, noctalia_ui.ICON_EYE, "Direct scanout", scan, s.scanout_load, scanout_text(s.scanout)) }
+    }
+}
+
+// ---- Bluetooth ----
+
+priv fn device_icon(k: DeviceKind) -> str {
+    match k {
+        .Headset => noctalia_ui.ICON_HEADSET
+        .Mouse => noctalia_ui.ICON_MOUSE
+        .Keyboard => noctalia_ui.ICON_KEYBOARD
+        .Gamepad => noctalia_ui.ICON_GAMEPAD
+        .Other => noctalia_ui.ICON_BLUETOOTH
+    }
+}
+
+priv fn device_row(mut v: ui.View<Msg>, s: Snapshot, row: u64, d: Device) {
+    let p = s.palette
+    let asking = s.confirm == .Some(.Disconnect(row))
+    let state = if !d.known { "loading" } else if d.connected { "connected" } else { "not connected" }
+    list_row(mut v, p, "device", DEVICE_H, s.is_at(.Bluetooth, row) || asking, "${d.name}, $state", .Pick { section: .Bluetooth, row }) { mut v =>
+        if asking {
+            icon(mut v, "icon", noctalia_ui.ICON_WARNING, 14.0, p.error)
+            write(mut v, "question", if d.kind == .Mouse { "Disconnect the mouse?" } else { "Disconnect the keyboard?" }, 12.5, noctalia_ui.FACE_STRONG, p.on_surface)
+            v.space()
+            icon_button(mut v, p, "yes", noctalia_ui.ICON_CHECK, "Confirm", p.error, .ConfirmNow)
+            icon_button(mut v, p, "no", noctalia_ui.ICON_CLOSE, "Cancel", p.on_surface_variant, .Back)
+            return
+        }
+        let rgb = if d.connected { p.on_surface } else { p.on_surface_variant }
+        icon(mut v, "icon", device_icon(d.kind), 14.0, rgb)
+        write(mut v, "name", clip(d.name, if d.connected { 25 } else { 32 }), 13.0, noctalia_ui.FACE_BODY, rgb)
+        v.space()
+        if d.connected && d.battery is .Some(level) {
+            icon(mut v, "battery", noctalia_ui.ICON_BATTERY, 12.0, if level <= QUOTA_LOW { p.tertiary } else { p.on_surface_variant }, 16.0)
+            write_number(mut v, "level", "$level%", 12.0, p.on_surface, 34.0)
+        } else if d.connected {
+            write(mut v, "state", "Connected", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+        if d.known {
+            icon_button(mut v, p, "toggle", if d.connected { noctalia_ui.ICON_CLOSE } else { noctalia_ui.ICON_LINK }, if d.connected { "Disconnect ${d.name}" } else { "Connect ${d.name}" }, p.on_surface, .Press { section: .Bluetooth, row })
+        }
+    }
+}
+
+priv fn bluetooth_section(mut v: ui.View<Msg>, s: Snapshot) {
+    let p = s.palette
+    let n = s.devices.len()
+    v.col("bluetooth", ui.Box {}) { mut v =>
+        section_title(mut v, p, .Bluetooth, s.section == .Bluetooth, if n > DEVICES_SHOWN { "${s.row(.Bluetooth) + 1} of $n" } else { "" })
+        if !(s.devices_load is .Ready) {
+            let _ = load_note(mut v, p, s.devices_load)
+        } else if n == 0 {
+            note(mut v, p, "none", noctalia_ui.ICON_BLUETOOTH, "No paired devices", false)
+        }
+        let from = window_start(s.row(.Bluetooth), n, DEVICES_SHOWN)
+        for i in from..std.num.min(from + DEVICES_SHOWN, n) {
+            v.col_at("slot", i, ui.Box {}) { mut v => device_row(mut v, s, i, s.devices[i]) }
+        }
+    }
+}
+
+// ---- AI ----
+
+/// `1h 53m` from `in 1h 53m`. Past ten days the hours no longer matter, and `17d` is enough.
+pub fn short_reset(text: str) -> str {
+    let plain = text.replace("in ", "").trim()
+    if plain.len() > 6 { plain.split(" ")[0].clone() } else { plain }
+}
+
+priv fn quota_cell(mut v: ui.View<Msg>, p: cachy_kit.Palette, w: QuotaWindow) {
+    let left = std.num.min(w.remaining ?? 0, 100u64)
+    let fill_rgb = if left <= QUOTA_CRITICAL { p.error } else if left <= QUOTA_LOW { p.tertiary } else { p.on_surface_variant }
+    write(mut v, "name", w.name, 10.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(wash(p.surface, p.outline, 0.55)), clip_children: true })
+    let part = left.to_f32()
+    let cols: [ui.GridTrack; 2] = [.Fr { n: part }, .Fr { n: 100.0 - part }]
+    v.grid("bar", ui.Box { h: .Fixed(4.0), style: track }, cols) { mut v =>
+        v.decorative()
+        let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(if left > 0 { ink(fill_rgb) } else { ui.Color.clear() }) })
+        v.rect("fill", ui.Box { h: .Fixed(4.0), style: fill })
+        v.spacer("rest", .Fill, .Fixed(4.0))
+    }
+    // The icon says that it is low; the color alone would not.
+    if w.remaining.is_some() && left <= QUOTA_LOW { icon(mut v, "low", noctalia_ui.ICON_WARNING, 10.5, fill_rgb, 12.0) }
+    write_number(mut v, "left", if w.remaining.is_some() { "$left%" } else { "—" }, 11.0, p.on_surface, 28.0)
+    // Keeps its width when there is no reset, so the percentages of every provider line up.
+    write_number(mut v, "reset", short_reset(w.reset), 10.5, p.on_surface_variant, 39.0)
+}
+
+priv fn provider_row(mut v: ui.View<Msg>, s: Snapshot, row: u64, q: Quota) {
+    let p = s.palette
+    let login = q.login_command()
+    list_row(mut v, p, "provider", PROVIDER_H, s.is_at(.Ai, row), q.label, .Pick { section: .Ai, row }) { mut v =>
+        let name_st = v.style(ui.Style { font: ui.Font.sized(12.0, noctalia_ui.FACE_BODY), color: .Some(ink(p.on_surface)) })
+        v.text_box("label", q.label, .Fixed(63.0), .Hug, name_st)
+        if !q.enabled {
+            write(mut v, "off", "Off", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        } else if !login.is_empty() {
+            icon(mut v, "icon", noctalia_ui.ICON_KEY, 12.5, p.tertiary, 14.0)
+            write(mut v, "state", "Signed out", 12.0, noctalia_ui.FACE_BODY, p.on_surface)
+            v.space()
+            text_button(mut v, p, "login", ButtonText { glyph: noctalia_ui.ICON_COPY, text: "Copy “$login”", label: "Copy the command $login" }, .CopyAt { section: .Ai, row })
+        } else if !q.error.is_empty() {
+            icon(mut v, "icon", noctalia_ui.ICON_WARNING, 12.0, p.tertiary, 14.0)
+            write(mut v, "state", clip(q.error, 40), 11.5, noctalia_ui.FACE_BODY, p.on_surface)
+        } else if q.windows.is_empty() {
+            write(mut v, "state", "No quota data", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        } else {
+            for i in 0..std.num.min(q.windows.len(), 2u64) {
+                v.row_at("window", i, ui.Box { h: .Fill, gap: 4.0, align: .Center }) { mut v => quota_cell(mut v, p, q.windows[i]) }
+            }
+        }
+    }
+}
+
+priv fn ai_section(mut v: ui.View<Msg>, s: Snapshot) {
+    let p = s.palette
+    let age = age_text(s.quotas_at, s.wall_s)
+    let remark = if s.quotas.is_empty() {
+        ""
+    } else if s.quotas_load is .Failed(_) {
+        "$age · refresh failed"
+    } else {
+        age
+    }
+    v.col("ai", ui.Box {}) { mut v =>
+        section_title(mut v, p, .Ai, s.section == .Ai, remark)
+        list_row(mut v, p, "default", 34.0, s.is_at(.Ai, 0), "Default AI", .Pick { section: .Ai, row: 0 }) { mut v =>
+            selector_strip(mut v, s, .Ai, 0, labels(PROVIDER_LABELS), "Default AI")
+        }
+        if s.quotas.is_empty() {
+            match s.quotas_load {
+                .Pending => note(mut v, p, "wait", noctalia_ui.ICON_HISTORY, "Checking quotas…", false)
+                _ => { let _ = load_note(mut v, p, s.quotas_load) }
+            }
+        }
+        for i in 0..s.quotas.len() {
+            v.col_at("slot", i, ui.Box {}) { mut v => provider_row(mut v, s, i + 1, s.quotas[i]) }
+        }
+    }
+}
+
+// ---- Frame ----
+
+priv fn header(mut v: ui.View<Msg>, s: Snapshot) {
+    let p = s.palette
+    v.row("header", ui.Box { h: .Fixed(HEADER_H), gap: 8.0, align: .Center, pad: ui.Insets { left: PAD_X + RAIL_W + ROW_GAP, right: PAD_X } }) { mut v =>
+        write(mut v, "title", "Cockpit", 15.0, noctalia_ui.FACE_TITLE, p.on_surface)
+        v.describe_heading()
+        v.space()
+        if s.refreshing { write(mut v, "busy", "Refreshing…", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+        icon_button(mut v, p, "refresh", noctalia_ui.ICON_REFRESH, "Refresh", p.on_surface_variant, .Refresh)
+    }
+}
+
+/// Keys that do something for the current selection, and only those.
+pub fn hints(s: Snapshot) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if s.confirm.is_some() { return [("Enter", "confirm"), ("Esc", "cancel")] }
+    let row = s.row(s.section)
+    if s.row_count(s.section) > 1 { out.push(("j/k", "move")) }
+    if s.selector(s.section, row).is_some() {
+        if !(s.section == .Desktop && s.locked(row)) {
+            out.push(("h/l", "choose"))
+            out.push(("Enter", "apply"))
+        }
+    } else {
+        match s.section {
+            .Attention => {
+                let list = s.alerts()
+                if row < list.len() {
+                    if list[row] is .Demo(_) { out.push(("Enter", "restore")) } else { out.push(("y", "copy log command")) }
+                    if list[row] is .UnitFailed(_) { out.push(("x", "dismiss")) }
+                }
+            }
+            .Audio => match s.audio_row() {
+                .Some(.Output(i)) => {
+                    let o = s.outputs[i].clone()
+                    if o.state is .Offline {
+                        out.push(("Enter", "connect"))
+                    } else {
+                        if o.state is .Live { out.push(("h/l", "volume")) }
+                        if !o.active { out.push(("Enter", "play here")) }
+                    }
+                }
+                .Some(.Input(i)) => {
+                    out.push(("h/l", "level"))
+                    if !s.inputs[i].active { out.push(("Enter", "record here")) }
+                }
+                .Some(.Unused) => out.push(("Enter", if s.show_unused { "hide" } else { "show" }))
+                _ => {}
+            }
+            .Ports => {
+                let list = s.ports()
+                if row < list.len() {
+                    out.push(("o", "open"))
+                    out.push(("y", "copy URL"))
+                    if s.can_stop(list[row]) { out.push(("x", "stop")) }
+                }
+            }
+            .Desktop => if !s.locked(row) { out.push(("Enter", "toggle")) }
+            .Bluetooth => if row < s.devices.len() { out.push(("Enter", if s.devices[row].connected { "disconnect" } else { "connect" })) }
+            .Ai => {}
+        }
+    }
+    if s.section == .Audio {
+        out.push(("m", "mute"))
+        if !s.inputs.is_empty() { out.push(("M", "mute mic")) }
+    }
+    if s.section == .Ports { out.push(("t", "system")) }
+    if s.section == .Ai && s.login_row() > 0 { out.push(("y", "copy sign-in")) }
+    out.push(("Tab", "next"))
+    out.push(("Esc", "close"))
+    out
 }
 
 priv fn footer(mut v: ui.View<Msg>, s: Snapshot) {
     let p = s.palette
-    v.col("footer_wrap", ui.Box { gap: 8.0 }) { mut v =>
-        hairline(mut v, p, "rule", 0.18)
-        if !s.notice.is_empty() {
-            write(mut v, "notice", clip(s.notice, 58), 11.5, noctalia_ui.FACE_BODY, if s.notice_bad { p.error } else { p.on_surface_variant })
-        }
-        v.col("hints", ui.Box { gap: 4.0 }) { mut v =>
-            v.row("row_a", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                shortcut_hint(mut v, p, "ai", "1–4", "AI")
-                shortcut_hint(mut v, p, "mode", "f/d/n", "mode")
-                shortcut_hint(mut v, p, "scan", "s", "scanout")
-                shortcut_hint(mut v, p, "audio", "a", "audio")
+    hairline(mut v, p, "footer_rule")
+    v.row("footer", ui.Box { h: .Fixed(FOOTER_H), gap: 14.0, align: .Center, pad: ui.Insets { left: PAD_X + RAIL_W + ROW_GAP, right: PAD_X + 6.0 } }) { mut v =>
+        let list = hints(s)
+        for i in 0..list.len() {
+            let (keys, label) = list[i].clone()
+            v.row_at("hint", i, ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                write(mut v, "keys", keys, 11.0, noctalia_ui.FACE_DIGITS, p.on_surface)
+                write(mut v, "label", label, 11.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
             }
-            v.row("row_b", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                shortcut_hint(mut v, p, "ports", "j/k", "port")
-                shortcut_hint(mut v, p, "open", "Enter/o", "open")
-                shortcut_hint(mut v, p, "ref", "r", "refresh")
-                shortcut_hint(mut v, p, "quit", "q/Esc", "close")
+        }
+        v.space()
+        if !s.notice.is_empty() {
+            v.row("notice", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.describe_live_polite()
+                if s.notice_bad { icon(mut v, "icon", noctalia_ui.ICON_WARNING, 12.0, p.error, 16.0) }
+                write(mut v, "text", clip(s.notice, 58), 11.5, noctalia_ui.FACE_BODY, if s.notice_bad { p.error } else { p.on_surface })
             }
         }
     }
 }
 
+priv fn section_rule(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str) {
+    v.col(key, ui.Box { h: .Fixed(RULE_GAP), justify: .Center }) { mut v => hairline(mut v, p, "line") }
+}
+
+/// Single keys only. Hyprland and Zellij own `Alt+*` and `Ctrl+G`.
+priv fn bind_keys(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    for digit in 0..SECTIONS.len() { v.key(.Char { ch: '0' + digit.to_u32() }, plain, .Jump(digit)) }
+    v.key(.Tab, plain, .CycleSection(1))
+    v.key(.Tab, shift, .CycleSection(-1))
+    let moves: [(u32, ui.KeyIn, Msg); 4] = [
+        ('j', .Down, .MoveRow(1)),
+        ('k', .Up, .MoveRow(-1)),
+        ('l', .Right, .Adjust(1)),
+        ('h', .Left, .Adjust(-1))
+    ]
+    for (ch, arrow, msg) in moves {
+        v.key(.Char { ch }, plain, msg)
+        v.key(arrow, plain, msg)
+    }
+    v.key(.Enter, plain, .Activate)
+    v.key(.Space, plain, .Activate)
+    v.key(.Char { ch: 'm' }, plain, .MuteOutput)
+    v.key(.Char { ch: 'o' }, plain, .OpenPort)
+    v.key(.Char { ch: 'y' }, plain, .CopyText)
+    v.key(.Char { ch: 'x' }, plain, .Remove)
+    v.key(.Char { ch: 't' }, plain, .ToggleSystemPorts)
+    v.key(.Char { ch: 'r' }, plain, .Refresh)
+    // Depending on the keymap, Shift is already applied to the letter and may still be reported.
+    for mods in [plain, shift] { v.key(.Char { ch: 'M' }, mods, .MuteMic) }
+    v.key(.Char { ch: 'm' }, shift, .MuteMic)
+    noctalia_ui.bind_ctrl(mut v, 'r', .Refresh)
+    v.key(.Char { ch: 'q' }, plain, .Close)
+    v.key(.Escape, plain, .Back)
+}
+
 pub fn draw(s: Snapshot, mut v: ui.View<Msg>) {
     let p = s.palette
-    let root = v.style(ui.Style {
-        bg: .Some(ink(p.surface))
-        border: .Some(ink(p.outline).with_alpha(0.28))
-        border_w: 1.0
-        pad: ui.Insets.xy(16.0, 14.0)
-    })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+    let root = v.style(ui.Style { bg: .Some(ink(p.surface)), border: .Some(wash(p.surface, p.outline, 0.6)), border_w: 1.0, pad: ui.Insets.all(1.0) })
+    let line = v.style(ui.Style.plain().with_bg(wash(p.surface, p.outline, 0.38)).with_corners(.Sharp))
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
         header(mut v, s)
-        hairline(mut v, p, "head_rule", 0.20)
-        v.scroll("cards", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
-            provider_section(mut v, s)
-            hairline(mut v, p, "rule_desktop", 0.20)
-            desktop_section(mut v, s)
-            hairline(mut v, p, "rule_audio", 0.20)
-            audio_section(mut v, s)
-            hairline(mut v, p, "rule_ports", 0.20)
-            ports_section(mut v, s)
+        hairline(mut v, p, "header_rule")
+        if alert_cells(s) > 0 { attention_strip(mut v, s) }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("left", ui.Box { w: .Fixed(LEFT_W), h: .Fill, pad: ui.Insets.xy(PAD_X, COLUMN_PAD) }) { mut v =>
+                audio_section(mut v, s)
+                section_rule(mut v, p, "rule")
+                ports_section(mut v, s)
+            }
+            v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+            v.decorative()
+            v.col("right", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD_X, COLUMN_PAD) }) { mut v =>
+                desktop_section(mut v, s)
+                section_rule(mut v, p, "rule_bluetooth")
+                bluetooth_section(mut v, s)
+                section_rule(mut v, p, "rule_ai")
+                ai_section(mut v, s)
+            }
         }
         footer(mut v, s)
     }
-    // Keyboard-first contract: single-key navigation & actions; zero Alt/Ctrl+G/Super/Hyper collisions.
-    v.key(.Char { ch: '1' }, ui.Mods {}, .SetProvider(0))
-    v.key(.Char { ch: '2' }, ui.Mods {}, .SetProvider(1))
-    v.key(.Char { ch: '3' }, ui.Mods {}, .SetProvider(2))
-    v.key(.Char { ch: '4' }, ui.Mods {}, .SetProvider(3))
-    v.key(.Char { ch: 'f' }, ui.Mods {}, .SetFocus(0))
-    v.key(.Char { ch: 'd' }, ui.Mods {}, .SetFocus(1))
-    v.key(.Char { ch: 'n' }, ui.Mods {}, .SetFocus(2))
-    v.key(.Char { ch: 's' }, ui.Mods {}, .ToggleScanout)
-    v.key(.Char { ch: 'a' }, ui.Mods {}, .CycleAudio)
-    v.key(.Char { ch: 'j' }, ui.Mods {}, .SelectPortNext)
-    v.key(.Down, ui.Mods {}, .SelectPortNext)
-    v.key(.Char { ch: 'k' }, ui.Mods {}, .SelectPortPrev)
-    v.key(.Up, ui.Mods {}, .SelectPortPrev)
-    v.key(.Char { ch: 'o' }, ui.Mods {}, .OpenSelectedPort)
-    if !s.ports.is_empty() {
-        v.key(.Enter, ui.Mods {}, .OpenSelectedPort)
-    }
-    v.key(.Char { ch: 'r' }, ui.Mods {}, .Refresh)
-    v.key(.Char { ch: 'R' }, ui.Mods {}, .Refresh)
-    v.key(.Char { ch: 'R' }, ui.Mods { shift: true }, .Refresh)
-    noctalia_ui.bind_ctrl(mut v, 'r', .Refresh)
-    v.key(.Char { ch: 'q' }, ui.Mods {}, .Quit)
-    v.key(.Escape, ui.Mods {}, .Quit)
+    bind_keys(mut v)
 }
