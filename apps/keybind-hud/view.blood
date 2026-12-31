@@ -8,14 +8,12 @@ pub const PANEL_H: f32 = 600.0
 pub const ROW_H: f32 = 36.0
 const ROW_GAP: f32 = 2.0
 pub const ROW_PITCH: f32 = 38.0
-/// Height of the visible list: eleven compact rows without scrolling.
-pub const LIST_H: f32 = 416.0
+/// Height of the visible list at `PANEL_H`: eleven compact rows without scrolling.
+pub const LIST_H: f32 = 418.0
 
 const KEYS_W: f32 = 192.0
 const CHIP_GAP: f32 = 4.0
 const ELLIPSIS: str = "…"
-const DESC_MAX_ALL: u64 = 52
-const DESC_MAX_TAB: u64 = 70
 const CHIP_MAX_CHARS: u64 = 16
 
 const TAB_ICONS: [str; 6] = [
@@ -140,6 +138,7 @@ priv fn entry_row(
     selected: bool,
     show_category: bool,
     show_hairline: bool,
+    desc_max: u64,
     p: cachy_kit.Palette,
 ) {
     let row_st = v.style(ui.Style {
@@ -155,7 +154,7 @@ priv fn entry_row(
     let clip_st = v.style(ui.Style { clip_children: true })
     let line_st = v.style(ui.Style { bg: .Some(rgb(p.outline).with_alpha(0.14)) })
     let chips = fit_chips(e.chips, KEYS_W)
-    let desc = truncate_text(e.description, if show_category { DESC_MAX_ALL } else { DESC_MAX_TAB })
+    let desc = truncate_text(e.description, desc_max)
     v.col_ix(ix, ui.Box { h: .Fixed(ROW_H) }) { mut v =>
         v.row("item", ui.Box { h: .Fill, gap: 10.0, align: .Center, style: row_st }) { mut v =>
             v.on_click(Msg.Select(ix))
@@ -294,6 +293,8 @@ priv fn footer(mut v: ui.View<Msg>, s: State) {
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let p = s.palette
     let show_category = s.tab == 0
+    let reserved_w = 40.0 + 12.0 + KEYS_W + 30.0 + 40.0 + (if show_category { 134.0 } else { 0.0 })
+    let desc_max = std.num.max(((v.width() - reserved_w) / 7.0).to_u64(), 24)
     let root = v.style(ui.Style {
         bg: .Some(rgb(p.surface))
         border: .Some(rgb(p.outline).with_alpha(0.35))
@@ -306,12 +307,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         header(mut v, s)
         search(mut v, s)
         tabs(mut v, s)
-        v.scroll("list", ui.Box { h: .Fixed(LIST_H), gap: ROW_GAP }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fill, gap: ROW_GAP }) { mut v =>
             let total = s.shown.len()
             for i in 0..total {
                 let selected = i == s.selected
                 let show_hairline = !selected && i + 1 < total && i + 1 != s.selected
-                entry_row(mut v, i, s.entries[s.shown[i]], selected, show_category, show_hairline, p)
+                entry_row(mut v, i, s.entries[s.shown[i]], selected, show_category, show_hairline, desc_max, p)
             }
             if s.shown.is_empty() {
                 let empty_msg = if s.query.is_empty() { "No matches" } else { "No matches for \"${s.query}\"" }

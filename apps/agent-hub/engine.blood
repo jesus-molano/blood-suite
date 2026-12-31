@@ -24,19 +24,89 @@ pub struct Tools {
     /// Where the repositories are searched; empty finds none.
     pub home: str = ""
     pub xdg_config: Option<str> = .None
+    pub xdg_data: Option<str> = .None
+    pub xdg_state: Option<str> = .None
     pub reviewed: str = ""
     /// Plays short start/stop tones via `pw-play`; off by default to avoid Bluetooth profile flips.
     pub chimes: bool = false
 }
 
+const WHISPER_MODEL_NAMES: [str; 6] = ["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3-turbo-q8_0"]
+const WHISPER_PREFERRED: [str; 2] = ["ggml-large-v3-turbo-q8_0.bin", "ggml-large-v3-turbo.bin"]
+const WHISPER_FALLBACKS: [str; 4] = ["ggml-medium.bin", "ggml-small.bin", "ggml-base.bin", "ggml-tiny.bin"]
+
+priv fn non_empty_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.len > 0
+}
+
+priv fn is_runnable(path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if path.is_empty() { return false }
+    if path.contains("/") { return cachy_kit.is_executable(path) }
+    std.sys.which(path, .BinaryOnly).is_some()
+}
+
+/// Chooses the best installed Whisper GGML model, checking an explicit env override, preferred
+/// turbo models, `local-dictation`'s active-model selection, and standard fallback sizes.
+pub fn resolve_whisper_model(
+    home: str,
+    xdg_data: Option<str>,
+    xdg_state: Option<str>,
+    env_model: Option<str>,
+) -> str needs { std.sys.Fs } {
+    if env_model is .Some(explicit) {
+        let trimmed = explicit.trim()
+        if !trimmed.is_empty() && non_empty_file(trimmed) { return trimmed }
+    }
+    let data_base = match xdg_data {
+        .Some(d) if d.starts_with("/") => d.clone()
+        _ => std.path.join(home, ".local/share")
+    }
+    let data_dir = std.path.join(data_base, "whisper.cpp")
+    for name in WHISPER_PREFERRED {
+        let candidate = std.path.join(data_dir, name)
+        if non_empty_file(candidate) { return candidate }
+    }
+    if xdg_state is .Some(state_base) {
+        let sel_path = std.path.join(state_base, "local-dictation/active-model")
+        let selected = (std.sys.Fs.read_text(sel_path) ?? "").trim()
+        for valid in WHISPER_MODEL_NAMES {
+            if selected == valid {
+                let candidate = std.path.join(data_dir, "ggml-$valid.bin")
+                if non_empty_file(candidate) { return candidate }
+                break
+            }
+        }
+    }
+    for name in WHISPER_FALLBACKS {
+        let candidate = std.path.join(data_dir, name)
+        if non_empty_file(candidate) { return candidate }
+    }
+    std.path.join(data_dir, "ggml-large-v3-turbo-q8_0.bin")
+}
+
 pub fn Tools.installed(home: str) -> Tools needs { std.sys.Env, std.sys.Fs } {
+    let xdg_data = std.sys.Env.var("XDG_DATA_HOME")
+    let xdg_state = cachy_kit.state_dir()
+    let env_model: Option<str> = match std.sys.Env.var("AGENT_HUB_WHISPER_MODEL") {
+        .Some(v) if !v.trim().is_empty() => .Some(v)
+        _ => std.sys.Env.var("WHISPER_MODEL")
+    }
     Tools {
-        whisper_model: "$home/.local/share/whisper.cpp/ggml-large-v3-turbo-q8_0.bin"
+        recorder: noctalia_ui.resolve_binary("pw-record", "/usr/bin/pw-record")
+        player: noctalia_ui.resolve_binary("pw-play", "/usr/bin/pw-play")
+        whisper: noctalia_ui.resolve_binary("whisper-cli", "/usr/bin/whisper-cli")
+        whisper_model: resolve_whisper_model(home, xdg_data, xdg_state, env_model)
         t3: cachy_kit.resolve_helper("t3", home) ?? "t3"
+        claude: noctalia_ui.resolve_binary("claude", "/usr/bin/claude")
+        clipboard: noctalia_ui.resolve_binary("wl-copy", "/usr/bin/wl-copy")
         opener: cachy_kit.resolve_helper("project-session", home) ?? ""
         home: home.clone()
         xdg_config: cachy_kit.config_dir()
-        reviewed: reviewed_path(cachy_kit.state_dir())
+        xdg_data
+        xdg_state
+        reviewed: reviewed_path(xdg_state)
     }
 }
 
@@ -161,10 +231,33 @@ priv fn play(mut q: Engine, name: str) needs { std.sys.Process, std.sys.Clock } 
 }
 
 /// Runs one thing the user asked for.
-pub fn Engine.run(mut q: Engine, mut s: Session, wish: Wish) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn Engine.run(mut q: Engine, mut s: Session, wish: Wish) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     match wish {
         .Record => {
             q.cancel()
+            if !is_runnable(q.tools.recorder) {
+                s.broke("pw-record is not installed (install pipewire-audio).")
+                return
+            }
+            if !is_runnable(q.tools.whisper) {
+                s.broke("whisper-cli is not installed (install whisper-cpp).")
+                return
+            }
+            let model_missing = q.tools.whisper_model.is_empty()
+                || (q.tools.whisper_model.starts_with("/") && !non_empty_file(q.tools.whisper_model))
+            if model_missing {
+                let env_model: Option<str> = match std.sys.Env.var("AGENT_HUB_WHISPER_MODEL") {
+                    .Some(v) if !v.trim().is_empty() => .Some(v)
+                    _ => std.sys.Env.var("WHISPER_MODEL")
+                }
+                let refreshed = resolve_whisper_model(q.tools.home, q.tools.xdg_data, q.tools.xdg_state, env_model)
+                if non_empty_file(refreshed) {
+                    q.tools.whisper_model = refreshed
+                } else {
+                    s.broke("Whisper model not found in ~/.local/share/whisper.cpp. Run: local-dictation setup base")
+                    return
+                }
+            }
             let argv: Vec<str> = [
                 q.tools.recorder.clone(), "--rate", VOICE_RATE, "--channels", "1", "--format", "s16"
                 "--sample-count", VOICE_SAMPLES, voice_path(q)
@@ -192,7 +285,7 @@ pub fn Engine.run(mut q: Engine, mut s: Session, wish: Wish) needs { std.sys.Pro
         .Cancel => q.cancel()
         .Copy { text } => {
             q.copying = text.clone()
-            let argv: Vec<str> = [q.tools.clipboard.clone(), "--sensitive"]
+            let argv: Vec<str> = [q.tools.clipboard.clone(), "--type", "text/plain;charset=utf-8", "--sensitive"]
             if !start(mut q, .Copy, argv, text) { s.uncopied = .Some(text.clone()) }
         }
         .Scan => s.scan(q.tools)

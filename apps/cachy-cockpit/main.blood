@@ -10,18 +10,18 @@ const SETTLE_NS: u64 = 8_000_000_000
 const IDLE_MS: u64 = 100
 /// How often `active-palette.json` is polled for atomic theme updates.
 const PALETTE_POLL_NS: u64 = 1_500_000_000
-const USAGE: str = "Usage: cachy-cockpit [--window] [--toggle] | --screenshot PATH.png | --help"
+const USAGE: str = "Usage: cachy-cockpit [--window] [--overlay] [--toggle] | --screenshot PATH.png | --help"
 
 @derive(Eq, Show)
 pub enum Cli {
-    Panel { standard: bool, toggle: bool }
+    Panel { overlay: bool, toggle: bool }
     Screenshot(str)
     Help
     Bad
 }
 
 pub fn parse_cli(args: [str]) -> Cli {
-    if args.is_empty() { return .Panel { standard: false, toggle: false } }
+    if args.is_empty() { return .Panel { overlay: false, toggle: false } }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { return .Help }
     if args[0] == "--screenshot" {
         if args.len() == 2 && !args[1].is_empty() && !args[1].starts_with("-") {
@@ -29,13 +29,18 @@ pub fn parse_cli(args: [str]) -> Cli {
         }
         return .Bad
     }
-    let standard = false
+    let overlay = false
+    let window_seen = false
     let toggle = false
     for arg in args {
         match arg {
             "--window" => {
-                if standard { return .Bad }
-                standard = true
+                if window_seen || overlay { return .Bad }
+                window_seen = true
+            }
+            "--overlay" => {
+                if overlay || window_seen { return .Bad }
+                overlay = true
             }
             "--toggle" => {
                 if toggle { return .Bad }
@@ -44,7 +49,7 @@ pub fn parse_cli(args: [str]) -> Cli {
             _ => return .Bad
         }
     }
-    .Panel { standard, toggle }
+    .Panel { overlay, toggle }
 }
 
 priv fn fail_with(message: str) -> u8 needs { std.sys.Stdio } {
@@ -64,7 +69,7 @@ priv fn start_theme_watch() -> cachy_kit.ThemeWatch needs { std.sys.Env, std.sys
     watch
 }
 
-priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let lock: Option<cachy_kit.InstanceLock> = if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let acquired = cachy_kit.acquire(rt_dir, APP_NAME, toggle) catch {
             std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
@@ -84,8 +89,8 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
 
     let watch = start_theme_watch()
     let initial_palette = watch.current
-    // Without anchors, the compositor centers the panel.
-    let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, initial_palette, ui.WaylandOptions {}, standard)
+    // Without anchors, the overlay centers on screen; default is a resizable floating window.
+    let sh = noctalia_ui.open_panel(PANEL_W, PANEL_H, 660.0, 480.0, TITLE, initial_palette, ui.WaylandOptions {}, overlay)
     if !sh.is_open() { return fail_with("could not open window (Wayland or Vulkan unavailable)") }
     let _ = noctalia_ui.load_fonts(mut sh)
     let _ = noctalia_ui.load_icons(mut sh)
@@ -111,8 +116,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
         let wishes = std.mem.take(mut s.wishes)
         for wish in wishes {
             if wish is .Copy { text, what } {
-                // Without `wl-copy`, the window's own clipboard lasts as long as the window.
-                let ok = copy_detached(text) || sh.clipboard_write(text)
+                let ok = noctalia_ui.clipboard_copy(text, false, sh)
                 s.say(if ok { "$what copied" } else { "Could not copy" }, !ok)
             } else {
                 run_wish(mut s, mut q, wish)
@@ -125,6 +129,9 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
         }
         if s.leave { break }
         let kind = w.step_host_with(s, mut sh, draw)
+        if reveal_selected(mut w, mut s) {
+            kind = w.step_host_with(s, mut sh, draw)
+        }
         let active = w.wants_frame()
         if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
             let _ = sh.present(mut w, kind, active)
@@ -173,7 +180,7 @@ priv fn run_screenshot(path: str) -> u8 needs { ui.WindowHost, std.sys.Process, 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
         match parse_cli(std.os.args()) {
-            .Panel { standard, toggle } => run_panel(standard, toggle)
+            .Panel { overlay, toggle } => run_panel(overlay, toggle)
             .Screenshot(path) => run_screenshot(path)
             .Help => {
                 std.sys.Stdio.eprintln(USAGE)

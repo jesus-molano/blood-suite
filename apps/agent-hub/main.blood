@@ -10,11 +10,12 @@ const THEME_NS: u64 = 1_500_000_000
 /// How often the repositories are read again while they matter.
 const RESCAN_NS: u64 = 15_000_000_000
 const USAGE: str = """
-Usage: agent-hub [--worktrees] [--window] [--chimes] [--toggle]
+Usage: agent-hub [--worktrees] [--window] [--overlay] [--chimes] [--toggle]
        agent-hub --screenshot PATH.png [voice|worktrees]
 
   --worktrees   open the Worktrees & Diffs tab
-  --window      use a regular window instead of the floating panel
+  --window      use a resizable regular window (default)
+  --overlay     use a floating layer-shell panel
   --chimes      play a tone when dictation starts and stops
   --toggle      close the running instance, or open one if there is none
   --screenshot  save a screenshot without using a window, microphone or network
@@ -24,7 +25,8 @@ Usage: agent-hub [--worktrees] [--window] [--chimes] [--toggle]
 @derive(Copy, Eq, Show)
 pub struct Launch {
     pub tab: Tab = .Voice
-    pub standard: bool = false
+    pub standard: bool = true
+    pub overlay: bool = false
     pub chimes: bool = false
     pub toggle: bool = false
 }
@@ -35,7 +37,14 @@ pub fn parse_args(args: [str]) -> Option<Launch> {
     for arg in args {
         match arg {
             "--worktrees" => out.tab = .Trees
-            "--window" => out.standard = true
+            "--window" => {
+                out.standard = true
+                out.overlay = false
+            }
+            "--overlay" => {
+                out.standard = false
+                out.overlay = true
+            }
             "--chimes" => out.chimes = true
             "--toggle" => out.toggle = true
             _ => return .None
@@ -72,7 +81,7 @@ priv fn run_window(opts: Launch) -> u8 needs { ui.WindowHost, ui.WaylandHost, st
     let theme = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
     let s = Session { palette: theme.poll() ?? cachy_kit.Palette {} }
     s.show_tab(opts.tab)
-    let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, s.palette, ui.WaylandOptions {}, opts.standard)
+    let sh = noctalia_ui.open_panel(PANEL_W, PANEL_H, 640.0, 460.0, TITLE, s.palette, ui.WaylandOptions {}, opts.overlay)
     if !sh.is_open() { return fail_with("could not open the window (Wayland or Vulkan is unavailable)") }
     defer sh.close()
     let _ = noctalia_ui.load_fonts(mut sh)

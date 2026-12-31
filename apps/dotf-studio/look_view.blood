@@ -3,12 +3,14 @@
 /// selected in the list.
 namespace dotf_studio
 
-const THEMES_W: f32 = 222.0
-const ACTIONS_W: f32 = 232.0
 const CHANNEL_LABEL_W: f32 = 12.0
 const CHANNEL_VALUE_W: f32 = 28.0
 const THUMB: f32 = 14.0
 const BIG_STEP: i64 = 10
+
+priv fn themes_w(width: f32) -> f32 { std.num.clamp(width * 0.21, 180.0, 230.0) }
+
+priv fn actions_w(width: f32) -> f32 { std.num.clamp(width * 0.22, 185.0, 232.0) }
 
 fn look_id() -> ui.Id { page_id().child("look") }
 
@@ -392,12 +394,12 @@ priv fn accent_panel(mut v: ui.View<Msg>, s: State, t: Theme, w: f32) {
 }
 
 /// Only the step the edit leads to is filled: adopting a new accent, otherwise applying the theme.
-priv fn action_panel(mut v: ui.View<Msg>, s: State) {
+priv fn action_panel(mut v: ui.View<Msg>, s: State, width: f32) {
     let p = s.palette
     let adopts = s.look.can_adopt()
     let applies = s.look.can_apply() && !s.run.active
     let label = if s.look.busy { "Applying…" } else if s.look.is_selected_active() { "Already active" } else { "Apply appearance" }
-    v.col("actions", ui.Box { w: pt(ACTIONS_W), gap: 7.0 }) { mut v =>
+    v.col("actions", ui.Box { w: pt(width), gap: 7.0 }) { mut v =>
         button(mut v, p, "adopt", "Adopt to dotfiles", .Fill, 34.0, if adopts { .Primary } else { .Plain }, adopts && !s.run.active, .Do(.AdoptAccent), noctalia_ui.ICON_ARROW_LEFT)
         button(mut v, p, "apply", label, .Fill, 34.0, if applies && !adopts { .Primary } else { .Plain }, applies, .Do(.Apply), noctalia_ui.ICON_CHECK)
         let st = v.style(ui.Style { radius: 4.0, focus_for: v.scope_id().child("keep_bar") })
@@ -414,11 +416,13 @@ priv fn action_panel(mut v: ui.View<Msg>, s: State) {
 
 fn look_tab(mut v: ui.View<Msg>, s: State) {
     let p = s.palette
-    let main_w = v.width() - 2.0 * SIDE - THEMES_W - 41.0
+    let tw = themes_w(v.width())
+    let aw = actions_w(v.width())
+    let main_w = v.width() - 2.0 * SIDE - tw - 41.0
     v.row("look", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
         // Room for the focus ring, which the scroll container would clip.
         let list_st = v.style(ui.Style.plain().with_pad_all(3.0))
-        v.scroll("themes", ui.Box { w: pt(THEMES_W), h: .Fill, gap: 3.0, style: list_st }) { mut v =>
+        v.scroll("themes", ui.Box { w: pt(tw), h: .Fill, gap: 3.0, style: list_st }) { mut v =>
             for i in 0..s.look.items.len() { theme_row(mut v, p, i, s.look.items[i], i == s.look.selected, s.look.items[i].info.id == s.look.active) }
         }
         divider(mut v, p, "split")
@@ -441,8 +445,8 @@ fn look_tab(mut v: ui.View<Msg>, s: State) {
             preview(mut v, s.look.clock, item, t)
             audit(mut v, p, t.roles)
             v.row("controls", ui.Box { gap: 28.0 }) { mut v =>
-                accent_panel(mut v, s, t, std.num.max(main_w - ACTIONS_W - 28.0, 300.0))
-                action_panel(mut v, s)
+                accent_panel(mut v, s, t, std.num.max(main_w - aw - 28.0, 260.0))
+                action_panel(mut v, s, aw)
             }
             write(mut v, "status", look_hint(s.look), 12.0, noctalia_ui.FACE_BODY, if s.look.failed { p.error } else { p.on_surface_variant })
             v.describe_live_polite()

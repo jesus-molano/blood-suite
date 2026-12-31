@@ -201,9 +201,14 @@ priv fn cli_error(args: [str]) -> str {
     ""
 }
 
-test "parse_cli handles window, toggle, screenshot, help, and rejects unknown flags" {
+test "parse_cli handles window, overlay, toggle, screenshot, help, and rejects unknown flags" {
     let a = parse_cli(["--window", "--toggle"])?
-    assert a.standard_window && a.toggle && !a.show_help && a.screenshot_path is .None
+    assert a.standard_window && !a.overlay && a.toggle && !a.show_help && a.screenshot_path is .None
+
+    let ov = parse_cli(["--overlay"])?
+    assert ov.overlay && !ov.standard_window
+
+    assert cli_error(["--window", "--overlay"]) == "Cannot combine --window and --overlay"
 
     let b = parse_cli(["--screenshot", "/tmp/out.png"])?
     assert b.screenshot_path == .Some("/tmp/out.png")
@@ -333,4 +338,31 @@ test "navigation mode supports Esc, j/k, g/G, o, d, u, y, c, and q without side 
     assert !s.editing
     send_key(mut w, mut sh, mut s, .Char { ch: 'q' }, ui.Mods {})
     assert s.quit_requested
+}
+
+test "auto-scroll reveals bottom row on long sheets and resizes cleanly" {
+    let lines: Vec<str> = []
+    for i in 1u64..26u64 { lines.push("$i + 1") }
+    let s = State.from_lines(lines.view_of(), cachy_kit.Palette {}, false)
+    s.editing = false
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, mut sh, s)
+
+    send_key(mut w, mut sh, mut s, .Char { ch: 'G' }, ui.Mods { shift: true })
+    assert s.active == 24 && s.reveal_active
+    let sheet_id = ui.key("desk").child("sheet")
+    assert noctalia_ui.reveal_child(mut w, mut s, sheet_id, sheet_id.index(s.active_id()), 6.0, draw, on) == .Some(true)
+    assert w.scroll_of(sheet_id) > 0.0
+
+    let sizes: [(f32, f32); 2] = [(480.0, 360.0), (1000.0, 700.0)]
+    for (vw, vh) in sizes {
+        let rw = ui.Scene.new<Msg>(vw, vh)
+        step_scene(mut rw, mut sh, s)
+        let .Some(ans) = rw.rect_of(sheet_id.index(s.active_id()).child("ans")) else {
+            assert false
+            return
+        }
+        assert ans.w >= 180.0 && ans.w <= 340.0
+    }
 }

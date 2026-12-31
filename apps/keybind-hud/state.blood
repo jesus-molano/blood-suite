@@ -26,6 +26,9 @@ pub enum Msg {
     Close
 }
 
+@derive(Copy, Eq, Show)
+pub enum ScrollReq { Top, Reveal(u64) }
+
 pub struct State {
     pub entries: Vec<Entry>
     pub source: Source = .Live
@@ -39,8 +42,8 @@ pub struct State {
     pub tab_counts: [u64; 6] = [0; 6]
     /// Position in `shown`.
     pub selected: u64 = 0
-    /// Offset the list should have. `sync_scroll` moves the scene there.
-    pub scroll_y: f32 = 0.0
+    /// Pending keyboard scroll request consumed by `sync_scroll` without reverting wheel input.
+    pub pending_scroll: Option<ScrollReq> = .None
     /// Whether the search input owns keyboard typing; `false` enables single-key navigation.
     pub searching: bool = true
     pub notice: str = ""
@@ -162,6 +165,7 @@ priv fn score_query(terms: Vec<Vec<u32>>, line: str) -> Option<i64> {
 pub fn State.new(move entries: Vec<Entry>, source: Source, palette: cachy_kit.Palette) -> State {
     let s = State { entries, source, palette }
     s.refilter()
+    s.pending_scroll = .None
     s
 }
 
@@ -216,7 +220,7 @@ pub fn State.refilter(mut s: State) {
     s.tab_counts = counts
     s.shown = move shown
     s.selected = 0
-    s.scroll_y = 0.0
+    s.pending_scroll = .Some(.Top)
     s.notice = ""
 }
 
@@ -235,19 +239,19 @@ priv fn State.choose(mut s: State) -> bool {
 fn list_id() -> ui.Id { ui.Id.root().child("root").child("list") }
 fn search_id() -> ui.Id { ui.Id.root().child("root").child("search_bar").child("search") }
 
-/// Offset that brings row `ix` fully into a list scrolled to `y`.
-pub fn scroll_for(ix: u64, y: f32) -> f32 {
+/// Offset that brings row `ix` fully into a list of height `list_h` scrolled to `y`.
+pub fn scroll_for_height(ix: u64, y: f32, list_h: f32) -> f32 {
     let top = ix.to_f32() * ROW_PITCH
     if top < y { return top }
     let bottom = top + ROW_H
-    if bottom > y + LIST_H { bottom - LIST_H } else { y }
+    if bottom > y + list_h { bottom - list_h } else { y }
 }
 
 priv fn State.move_to(mut s: State, ix: u64) {
     if s.shown.is_empty() { return }
     s.selected = std.num.min(ix, s.shown.len() - 1)
     s.notice = ""
-    s.scroll_y = scroll_for(s.selected, s.scroll_y)
+    s.pending_scroll = .Some(.Reveal(s.selected))
 }
 
 priv fn State.show_tab(mut s: State, tab: u64) {
@@ -255,14 +259,19 @@ priv fn State.show_tab(mut s: State, tab: u64) {
     s.refilter()
 }
 
-/// Scrolls the list to `s.scroll_y`; returns whether it had to move. `ui` 0.0.28 has no call that
-/// sets a scroll offset, and `Cmds.animate` with `Prop.Scroll` does not reach `View.scroll`, so
-/// this sends the exact distance as a precise wheel event over the list.
+/// Applies pending keyboard scroll requests without ever reverting user wheel scrolling.
 fn sync_scroll(mut w: ui.Scene<Msg>, mut s: State) -> bool {
-    let dy = s.scroll_y - w.scroll_of(list_id())
-    if dy == 0.0 { return false }
-    w.input_with(mut s, .Wheel { x: PANEL_W / 2.0, y: PANEL_H / 2.0, dy, precise: true }, draw, on)
-    true
+    let .Some(req) = std.mem.take(mut s.pending_scroll) else { return false }
+    let .Some(area) = w.rect_of(list_id()) else {
+        s.pending_scroll = .Some(req)
+        return false
+    }
+    let cur = w.scroll_of(list_id())
+    let target = match req {
+        .Top => 0.0
+        .Reveal(ix) => scroll_for_height(ix, cur, area.h)
+    }
+    noctalia_ui.scroll_to(mut w, mut s, list_id(), target, draw, on) == .Some(true)
 }
 
 pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {

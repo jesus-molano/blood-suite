@@ -8,7 +8,8 @@ const HELP_TEXT: str = """
       desk-pad [OPTIONS]
 
     Options:
-      --window             Open as a standard window instead of a layer-shell overlay
+      --window             Open as a resizable standard window (default)
+      --overlay            Open as a layer-shell overlay instead of a window
       --toggle             Close the running instance if one is already open
       --screenshot PATH    Render the demo sheet to a PNG (Retina 2x) and exit
       -h, --help           Show this help and exit
@@ -16,7 +17,8 @@ const HELP_TEXT: str = """
 
 @derive(Eq, Show)
 pub struct CliArgs {
-    pub standard_window: bool = false
+    pub standard_window: bool = true
+    pub overlay: bool = false
     pub toggle: bool = false
     pub screenshot_path: Option<str> = .None
     pub show_help: bool = false
@@ -26,12 +28,15 @@ pub struct BadCliArg { pub msg: str }
 
 pub fn parse_cli(args: [str]) -> CliArgs fails { BadCliArg } {
     let out = CliArgs {}
+    let saw_window = false
+    let saw_overlay = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
         match a {
             "-h" | "--help" => { out.show_help = true; i += 1 }
-            "--window" => { out.standard_window = true; i += 1 }
+            "--window" => { saw_window = true; out.standard_window = true; out.overlay = false; i += 1 }
+            "--overlay" => { saw_overlay = true; out.standard_window = false; out.overlay = true; i += 1 }
             "--toggle" => { out.toggle = true; i += 1 }
             "--screenshot" => {
                 if i + 1 >= args.len() || args[i + 1].is_empty() {
@@ -43,28 +48,10 @@ pub fn parse_cli(args: [str]) -> CliArgs fails { BadCliArg } {
             _ => fail BadCliArg { msg: "Unknown option: $a" }
         }
     }
-    out
-}
-
-/// Copies `text` via `wl-copy --sensitive`, falling back to the window clipboard.
-priv fn copy_to_clipboard(sh: ui.Window, text: str) needs { std.sys.Process, ui.WindowHost } {
-    let cmd = std.sys.command("wl-copy")
-    cmd.args.push("--sensitive")
-    let copied = try {
-        let child = std.sys.spawn_stdin(cmd)?
-        let write_res = try child.write_all(std.bytes.of_str(text))
-        child.close_stdin()
-        if write_res.is_err() {
-            child.abort()
-            false
-        } else {
-            let exit = child.close_exit()?
-            exit is .Code { code: 0 }
-        }
-    } catch { std.sys.IoError { .. } => false }
-    if !copied {
-        let _ = sh.clipboard_write(text)
+    if saw_window && saw_overlay {
+        fail BadCliArg { msg: "Cannot combine --window and --overlay" }
     }
+    out
 }
 
 priv fn load_initial_palette() -> (cachy_kit.Palette, cachy_kit.ThemeWatch, bool) needs { std.sys.Env, std.sys.Fs } {
@@ -124,7 +111,7 @@ priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     let persist_path = default_pad_path()
     let initial_lines: Vec<str> = if persist_path is .Some(p) { load_pad(p) } else { [""] }
 
-    let sh = noctalia_ui.open_overlay(WIDTH, HEIGHT, "Desk Pad", palette, ui.WaylandOptions {}, cli.standard_window)
+    let sh = noctalia_ui.open_panel(WIDTH, HEIGHT, 480.0, 360.0, "Desk Pad", palette, ui.WaylandOptions {}, cli.overlay)
     if !sh.is_open() { return 2 }
     defer sh.close()
 
@@ -149,12 +136,24 @@ priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
 
     loop {
         let kind = w.step_host_with(state, mut sh, draw)
-        if !(kind is .Idle) {
-            let _ = sh.present(mut w, kind, w.wants_frame())
+        if state.reveal_active && !state.lines.is_empty() {
+            let sheet_id = ui.key("desk").child("sheet")
+            let row_id = sheet_id.index(state.active_id())
+            if noctalia_ui.reveal_child(mut w, mut state, sheet_id, row_id, 6.0, draw, on) is .Some(moved) {
+                state.reveal_active = false
+                if moved { kind = w.step_host_with(state, mut sh, draw) }
+            }
+        }
+        let active = w.wants_frame() || state.reveal_active
+        if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            let _ = sh.present(mut w, kind, active)
         }
 
         if std.mem.take(mut state.pending_copy) is .Some(clip_text) {
-            copy_to_clipboard(sh, clip_text)
+            if !noctalia_ui.clipboard_copy(clip_text, true, sh) {
+                state.notice = "Could not copy"
+                w.invalidate()
+            }
         }
 
         if state.dirty {
@@ -172,7 +171,8 @@ priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             }
         }
 
-        if !sh.poll_inputs_with(16u64, mut ev_buf, mut w, mut state, text, draw, on) {
+        let wait_ms: u64 = if active { 16u64 } else { 100u64 }
+        if !sh.poll_inputs_with(wait_ms, mut ev_buf, mut w, mut state, text, draw, on) {
             break
         }
     }

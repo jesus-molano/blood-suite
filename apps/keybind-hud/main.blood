@@ -13,11 +13,11 @@ const NOTIFY_TIMEOUT_NS: u64 = 1_500_000_000
 const REFOCUS_MS: i64 = 120
 /// Search shown by `--screenshot` when none is given.
 const DEMO_QUERY: str = "open"
-const USAGE: str = "Usage: keybind-hud [--window] [--toggle] | --list | --screenshot PATH.png [FILTER] | --help"
+const USAGE: str = "Usage: keybind-hud [--window] [--overlay] [--toggle] | --list | --screenshot PATH.png [FILTER] | --help"
 
 @derive(Eq, Show)
 pub enum Cli {
-    Panel { standard: bool, toggle: bool }
+    Panel { overlay: bool, toggle: bool }
     List
     Screenshot { path: str, query: str }
     Help
@@ -25,7 +25,7 @@ pub enum Cli {
 
 /// Parses command-line flags without touching the environment or launching anything.
 pub fn parse_cli(args: Vec<str>) -> Result<Cli, str> {
-    if args.is_empty() { return .Ok(.Panel { standard: false, toggle: false }) }
+    if args.is_empty() { return .Ok(.Panel { overlay: false, toggle: false }) }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { return .Ok(.Help) }
     if args.len() == 1 && args[0] == "--list" { return .Ok(.List) }
     if args[0] == "--screenshot" {
@@ -33,16 +33,18 @@ pub fn parse_cli(args: Vec<str>) -> Result<Cli, str> {
         if args.len() == 3 { return .Ok(.Screenshot { path: args[1].clone(), query: args[2].clone() }) }
         return .Err(USAGE)
     }
-    let standard = false
+    let overlay = false
     let toggle = false
+    let window_seen = false
     for arg in args {
         match arg {
-            "--window" if !standard => standard = true
+            "--window" if !window_seen && !overlay => window_seen = true
+            "--overlay" if !overlay && !window_seen => overlay = true
             "--toggle" if !toggle => toggle = true
             _ => return .Err(USAGE)
         }
     }
-    .Ok(.Panel { standard, toggle })
+    .Ok(.Panel { overlay, toggle })
 }
 
 priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
@@ -133,7 +135,7 @@ priv fn fail_with(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn run_panel(standard: bool, toggle: bool) -> u8
+priv fn run_panel(overlay: bool, toggle: bool) -> u8
     needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let lock: Option<cachy_kit.InstanceLock> = .None
     if cachy_kit.runtime_dir() is .Some(rt_dir) {
@@ -149,7 +151,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8
     defer if lock is .Some(l) { l.release() }
 
     let (s, watch) = load()
-    let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, s.palette, ui.WaylandOptions {}, standard)
+    let sh = noctalia_ui.open_panel(PANEL_W, PANEL_H, 620.0, 400.0, TITLE, s.palette, ui.WaylandOptions {}, overlay)
     if !sh.is_open() { return fail_with("failed to open window (Wayland or Vulkan unavailable)") }
     let _ = noctalia_ui.load_fonts(mut sh)
     let _ = noctalia_ui.load_icons(mut sh)
@@ -173,8 +175,6 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8
         if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
             let _ = sh.present(mut w, kind, active)
         }
-        // The wheel may have moved the list; arrows continue from where it is.
-        s.scroll_y = w.scroll_of(list_id())
         let wait_ms: u64 = if active { FRAME_MS } else { IDLE_MS }
         if !sh.poll_inputs_with(wait_ms, mut events, mut w, mut s, ui.OutlineText {}, draw, on) { break }
         // Clicking the search field directly updates focus without emitting a message until typing.
@@ -227,7 +227,7 @@ priv fn run_list() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.s
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
         match parse_cli(std.os.args()) {
-            .Ok(.Panel { standard, toggle }) => run_panel(standard, toggle)
+            .Ok(.Panel { overlay, toggle }) => run_panel(overlay, toggle)
             .Ok(.List) => run_list()
             .Ok(.Screenshot { path, query }) => run_screenshot(path, query)
             .Ok(.Help) => {

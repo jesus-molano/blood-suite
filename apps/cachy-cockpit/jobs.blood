@@ -16,7 +16,6 @@ const SINK_TRIES: u64 = 30
 /// Time a stopped server gets to let go of its port, or to be started again by its supervisor.
 const RECHECK_NS: u64 = 2_000_000_000
 const SIGTERM: i32 = 15
-const COPY_WAIT_NS: u64 = 250_000_000
 
 enum Step {
     Run(Vec<str>)
@@ -199,23 +198,6 @@ fn launch(argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.
             kept.abort()
             false
         }
-    }
-}
-
-/// Copies through `wl-copy`, which keeps serving the clipboard after the panel closes. Answers
-/// `false` when the caller must use the window's own clipboard instead.
-fn copy_detached(text: str) -> bool needs { std.sys.Process } {
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
-    let child = std.sys.spawn_io(std.sys.argv_command(["wl-copy", "--", text.clone()]), options) catch { std.sys.IoError { .. } => return false }
-    // It leaves a copy of itself behind and exits as soon as it owns the clipboard.
-    let exit = child.wait_within(COPY_WAIT_NS) catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
-    match move child.detach() {
-        .Ok(_) => {}
-        .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
-    }
-    match exit {
-        .Some(code) => code is .Code(0)
-        .None => true
     }
 }
 

@@ -4,8 +4,6 @@ namespace dotf_studio
 
 /// Generous next to the script's own wait, so only a hung run reaches it.
 const APPLY_TIMEOUT_NS: u64 = 60_000_000_000
-/// `wl-copy` forks as soon as it owns the selection, so only a stuck compositor reaches it.
-const COPY_TIMEOUT_NS: u64 = 1_000_000_000
 
 priv fn theme_in(path: str, mode: str) -> Option<Theme> needs { std.sys.Fs } {
     let found: Option<Theme> = try parse_theme(read_or_empty(path), mode)
@@ -207,32 +205,4 @@ fn poll_apply(mut s: State, mut job: Option<std.sys.IoChild>) -> bool needs { st
     s.look.active = read_active(s.places)
     s.look.finish_apply(error)
     true
-}
-
-// ---- Clipboard ----
-
-pub fn copy_command(text: str) -> std.sys.Command {
-    let cmd = std.sys.command("wl-copy")
-    cmd.args = ["--sensitive", "--", text.clone()]
-    cmd.timeout_ns = COPY_TIMEOUT_NS
-    cmd
-}
-
-/// Runs a clipboard command and tells whether it succeeded.
-pub fn run_copy(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
-    try {
-        // `wl-copy` leaves a process serving the clipboard: a captured pipe would never close, and
-        // it has to outlive this window.
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Null
-            stdout: .Null
-            stderr: .Null
-            own_group: true
-            reset_sigpipe: true
-            detached: true
-        })?
-        child.wait()? is .Code(0)
-    } catch {
-        std.sys.IoError { .. } => false
-    }
 }

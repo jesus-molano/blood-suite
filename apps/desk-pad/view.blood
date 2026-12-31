@@ -2,7 +2,6 @@
 namespace desk_pad
 
 const ROW_H: f32 = 40.0
-const RESULT_W: f32 = 296.0
 const GUTTER_W: f32 = 30.0
 const RAIL_W: f32 = 2.0
 
@@ -181,6 +180,7 @@ priv fn draw_footer(s: State, mut v: ui.View<Msg>) {
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let p = s.palette
+    let result_w = std.num.clamp(v.width() * 0.40, 180.0, 340.0)
     let active_bg = cachy_kit.blend_rgb(p.surface, p.hover, 0.72)
     let rule_color = rgb(p.outline, 0.42)
     let border_color = rgb(p.outline, 0.58)
@@ -335,7 +335,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     v.row(
                         "ans",
                         ui.Box {
-                            w: .Fixed { pt: RESULT_W }
+                            w: .Fixed { pt: result_w }
                             h: .Fixed { pt: ROW_H }
                             align: .Center
                             justify: .End
@@ -368,7 +368,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.row("tail", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.rect("tl", ui.Box { w: .Fill, h: .Fill })
                 v.rect("tv", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st_vrule })
-                v.rect("tr", ui.Box { w: .Fixed { pt: RESULT_W }, h: .Fill })
+                v.rect("tr", ui.Box { w: .Fixed { pt: result_w }, h: .Fill })
             }
         }
 

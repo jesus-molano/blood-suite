@@ -367,6 +367,14 @@ pub enum Msg {
     NavMove(NavDir)
 }
 
+@derive(Copy, Eq, Show)
+pub enum RevealTarget {
+    Nav
+    Note
+    Markdown
+    Snippet(u64)
+}
+
 pub struct DeckState {
     pub palette: cachy_kit.Palette = cachy_kit.Palette {}
     pub shots: Vec<ShotItem> = []
@@ -387,6 +395,7 @@ pub struct DeckState {
     pub capturing: bool = false
     pub editing_note: bool = true
     pub nav_target: Option<NavTarget> = .None
+    pub reveal_target: Option<RevealTarget> = .None
     pub wishes: Vec<Wish> = []
 }
 
@@ -784,8 +793,15 @@ pub fn on(mut s: DeckState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 .Some(r) => .Some(r.index)
                 .None => .None
             }
+            let restored_id: Option<u64> = match s.last_removed_snippet {
+                .Some(r) => .Some(r.item.id)
+                .None => .None
+            }
             if s.undo_remove_snippet() {
                 s.say("Snippet restored", false)
+                if restored_id is .Some(id) {
+                    s.reveal_target = .Some(.Snippet(id))
+                }
                 if !s.editing_note {
                     if target_ix is .Some(ix) {
                         let clamped = if ix < s.snippets.len() { ix } else { s.snippets.len() - 1 }
@@ -800,6 +816,9 @@ pub fn on(mut s: DeckState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         }
         .ToggleMarkdown => {
             s.show_markdown = !s.show_markdown
+            if s.show_markdown {
+                s.reveal_target = .Some(.Markdown)
+            }
         }
         .ClearAll => {
             s.clear_all()
@@ -828,6 +847,7 @@ pub fn on(mut s: DeckState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         }
         .FocusNote => {
             s.editing_note = true
+            s.reveal_target = .Some(.Note)
             cmds.focus(note_field_id())
         }
         .NoteFocusChanged(focused) => {
@@ -841,6 +861,7 @@ pub fn on(mut s: DeckState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .NavMove(dir) => {
             s.editing_note = false
             let _ = s.step_nav(dir)
+            s.reveal_target = .Some(.Nav)
             cmds.focus(nav_focus_id(s))
         }
     }

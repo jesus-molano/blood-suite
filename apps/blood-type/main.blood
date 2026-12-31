@@ -144,7 +144,7 @@ priv fn run_window(cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> 
     while r.next(mut state,
         { a, mut sh =>
             sh.window_with(ui.app.MAIN, APP, ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.Size { w: WIDTH, h: HEIGHT }, min: .Some(ui.Size { w: 720.0, h: 494.0 }) }
+                kind: .Standard { initial_size: ui.Size { w: WIDTH, h: HEIGHT }, min: .Some(ui.Size { w: 640.0, h: 440.0 }) }
                 theme: noctalia_ui.window_theme(a.palette)
                 capacity: SCENE_NODES
             })

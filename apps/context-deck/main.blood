@@ -13,7 +13,8 @@ const HELP_TEXT: str = """
       context-deck [OPTIONS]
 
     Options:
-      --window                   Open as a standard window instead of layer-shell
+      --window                   Open as a resizable standard window (default)
+      --overlay                  Open as a layer-shell overlay instead of a window
       --toggle                   Close the running instance if one is already open
       --screenshot PATH.png      Render the panel with sample data (Retina 2x) and exit
       --screenshot-empty PATH    Render the empty panel (Retina 2x) and exit
@@ -22,7 +23,8 @@ const HELP_TEXT: str = """
 
 @derive(Eq, Show)
 pub struct CliArgs {
-    pub standard_window: bool = false
+    pub standard_window: bool = true
+    pub overlay: bool = false
     pub toggle: bool = false
     pub screenshot_path: Option<str> = .None
     pub screenshot_empty: bool = false
@@ -36,6 +38,8 @@ pub struct BadCliArg {
 /// Parses command-line arguments without side effects.
 pub fn parse_cli(args: [str]) -> CliArgs fails { BadCliArg } {
     let out = CliArgs {}
+    let saw_window = false
+    let saw_overlay = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -45,7 +49,15 @@ pub fn parse_cli(args: [str]) -> CliArgs fails { BadCliArg } {
                 i += 1
             }
             "--window" => {
+                saw_window = true
                 out.standard_window = true
+                out.overlay = false
+                i += 1
+            }
+            "--overlay" => {
+                saw_overlay = true
+                out.standard_window = false
+                out.overlay = true
                 i += 1
             }
             "--toggle" => {
@@ -76,6 +88,9 @@ pub fn parse_cli(args: [str]) -> CliArgs fails { BadCliArg } {
             }
             _ => fail BadCliArg { msg: "Unknown option: $a" }
         }
+    }
+    if saw_window && saw_overlay {
+        fail BadCliArg { msg: "Cannot combine --window and --overlay" }
     }
     out
 }
@@ -175,6 +190,9 @@ priv fn handle_wish(
             match read_clipboard(sh) {
                 .Text(raw) => {
                     if s.add_snippet(raw) {
+                        if !s.snippets.is_empty() {
+                            s.reveal_target = .Some(.Snippet(s.snippets[s.snippets.len() - 1].id))
+                        }
                         if !s.editing_note && s.nav_target is .None {
                             s.nav_target = .Some(.Snippet(0))
                         }
@@ -299,7 +317,7 @@ priv fn cleanup_capture_child(move capture_child: Option<std.sys.IoChild>) needs
     }
 }
 
-priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let lock_opt: Option<cachy_kit.InstanceLock> = .None
     if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let acq = cachy_kit.acquire(rt_dir, "context-deck", toggle) catch {
@@ -321,13 +339,15 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
     let draft_file = draft_path(rt_dir, home)
 
     let (initial_palette, watcher, has_watch) = load_initial_palette()
-    let sh = noctalia_ui.open_overlay(
+    let sh = noctalia_ui.open_panel(
         PANEL_W,
         PANEL_H,
+        440.0,
+        460.0,
         TITLE,
         initial_palette,
         ui.WaylandOptions { top: .Some(48), right: .Some(18) },
-        standard,
+        overlay,
     )
     if !sh.is_open() { return fail_with("could not open window (Wayland or Vulkan unavailable)") }
     defer sh.close()
@@ -395,7 +415,21 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
         if !keep_running { break }
 
         let kind = w.step_host_with(s, mut sh, draw)
-        let active = w.wants_frame()
+        if s.reveal_target is .Some(rt) {
+            let target = match rt {
+                .Nav => if s.editing_note { note_field_id() } else { nav_focus_id(s) }
+                .Note => note_field_id()
+                .Markdown => ui.key("root").child("body").child("markdown")
+                .Snippet(id) => snippet_pick_id(id)
+            }
+            if target == ui.Id.none() {
+                s.reveal_target = .None
+            } else if noctalia_ui.reveal_child(mut w, mut s, ui.key("root").child("body"), target, 8.0, draw, on) is .Some(moved) {
+                s.reveal_target = .None
+                if moved { kind = w.step_host_with(s, mut sh, draw) }
+            }
+        }
+        let active = w.wants_frame() || s.reveal_target.is_some()
         if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
             let _ = sh.present(mut w, kind, active)
         }
@@ -467,6 +501,6 @@ pub fn main() -> u8 {
         if cli.screenshot_path is .Some(png_path) {
             return run_screenshot(png_path, cli.screenshot_empty)
         }
-        run_panel(cli.standard_window, cli.toggle)
+        run_panel(cli.overlay, cli.toggle)
     }
 }

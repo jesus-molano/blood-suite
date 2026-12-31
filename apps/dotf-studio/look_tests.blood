@@ -406,11 +406,33 @@ test "a script is polled without blocking and reports its stderr" {
     }
 }
 
-test "copying passes the color as data and tells whether it worked" {
-    assert copy_command("#40d090").args == ["--sensitive", "--", "#40d090"]
-    provide { std.sys.Host } {
-        assert run_copy(shell("exit 0"))
-        assert !run_copy(shell("exit 1"))
-        assert !run_copy(std.sys.command("dotf-studio-no-such-program"))
+test "appearance list scrolls on keyboard navigation and all tabs resize cleanly" {
+    let s = sample_state(4, 2)
+    let items: Vec<Item> = []
+    for i in 0u64..18u64 {
+        items.push(sample_item("theme-$i", "#5ed3e6")?)
+    }
+    s.look.items = items
+    s.look.active = "theme-0"
+    s.look.open()
+    s.tab = TAB_LOOK
+    let d = Desk.open(s)
+    d.w.input_with(mut d.s, .Resize { width: 760.0, height: 520.0 }, draw, on)
+    d.frame()
+    d.w.input_with(mut d.s, .Key { key: .Char { ch: 'G' }, mods: ui.Mods { shift: true } }, draw, on)
+    assert d.s.look.selected == 17 && d.s.reveal
+    let _ = run_scroll(mut d.w, mut d.s)
+    assert !d.s.reveal
+    assert d.w.scroll_of(look_id().child("themes")) > 0.0
+
+    let tabs: [u64; 4] = [TAB_CENTER, TAB_DIFF, TAB_LOOK, TAB_BUNDLES]
+    let sizes: [(f32, f32); 2] = [(760.0, 520.0), (1400.0, 900.0)]
+    for t in tabs {
+        d.s.tab = t
+        for (vw, vh) in sizes {
+            d.w.input_with(mut d.s, .Resize { width: vw, height: vh }, draw, on)
+            d.frame()
+            assert d.w.rect_of(page_id().child("hints")).is_some()
+        }
     }
 }

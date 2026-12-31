@@ -7,7 +7,7 @@ const THEME_POLL_NS: u64 = 1_000_000_000
 
 @derive(Eq, Show)
 pub enum CliMode {
-    Run { standard: bool, toggle: bool }
+    Run { overlay: bool, toggle: bool }
     Screenshot { path: str, tab: Tab }
     Help
 }
@@ -16,16 +16,18 @@ pub struct CliError {
     pub message: str
 }
 
-/// Parses CLI arguments (`--window`, `--toggle`, `--screenshot PATH [snippets|transform]`, `--help`).
+/// Parses CLI arguments (`--window`, `--overlay`, `--toggle`, `--screenshot PATH [snippets|transform]`, `--help`).
 pub fn parse_cli(args: [str]) -> CliMode fails { CliError } {
-    let standard = false
+    let saw_window = false
+    let saw_overlay = false
     let toggle = false
     let i: u64 = 0
     while i < args.len {
         let a = args[i]
         match a {
             "-h" | "--help" => return .Help
-            "--window" => standard = true
+            "--window" => saw_window = true
+            "--overlay" => saw_overlay = true
             "--toggle" => toggle = true
             "--screenshot" => {
                 if i + 1 >= args.len {
@@ -57,11 +59,14 @@ pub fn parse_cli(args: [str]) -> CliMode fails { CliError } {
         }
         i += 1
     }
-    .Run { standard, toggle }
+    if saw_window && saw_overlay {
+        fail CliError { message: "Cannot combine --window and --overlay" }
+    }
+    .Run { overlay: saw_overlay, toggle }
 }
 
 priv fn help_text() -> str {
-    "clip-vault — permanent snippets and live clipboard transforms\n\nUsage:\n  clip-vault [--window] [--toggle]\n  clip-vault --screenshot PATH.png [snippets|transform]\n  clip-vault --help\n\nOptions:\n  --window      Open a regular window instead of a layer-shell panel\n  --toggle      Close the running instance if one is already open\n  --screenshot  Render a windowless screenshot using sample data\n  --help, -h    Show this help\n\nShortcuts:\n  1 / 2         Switch between Snippets and Transform\n  /             Focus snippet search (Ctrl+J/K or Ctrl+N/P to move)\n  j / k         Move selection (d/u to jump, g/G for first/last)\n  Enter         Copy the result with wl-copy --sensitive and close\n  y             Copy without closing\n  x             Share via local-share clipboard (non-blocking)\n  r             Reload the clipboard in Transform\n  Esc           Clear the filter, leave search, or close\n  q             Close (outside search)\n"
+    "clip-vault — permanent snippets and live clipboard transforms\n\nUsage:\n  clip-vault [--window | --overlay] [--toggle]\n  clip-vault --screenshot PATH.png [snippets|transform]\n  clip-vault --help\n\nOptions:\n  --window      Open a resizable window (default)\n  --overlay     Open as a layer-shell panel instead of a window\n  --toggle      Close the running instance if one is already open\n  --screenshot  Render a windowless screenshot using sample data\n  --help, -h    Show this help\n\nShortcuts:\n  1 / 2         Switch between Snippets and Transform\n  /             Focus snippet search (Ctrl+J/K or Ctrl+N/P to move)\n  j / k         Move selection (d/u to jump, g/G for first/last)\n  J / K         Scroll preview pane (also Ctrl+D/U)\n  Enter         Copy the result with wl-copy --sensitive and close\n  y             Copy without closing\n  x             Share via local-share clipboard (non-blocking)\n  r             Reload the clipboard in Transform\n  Esc           Clear the filter, leave search, or close\n  q             Close (outside search)\n"
 }
 
 priv fn load_initial_palette() -> (cachy_kit.Palette, Option<cachy_kit.ThemeWatch>) needs { std.sys.Env, std.sys.Fs } {
@@ -133,7 +138,7 @@ priv fn drain_actions(mut state: AppState, mut sh: ui.Window, mut w: ui.Scene<Ms
     }
 }
 
-priv fn run_live(standard: bool, toggle: bool) -> u8
+priv fn run_live(overlay: bool, toggle: bool) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, ui.WaylandHost } {
     let lock_opt: Option<cachy_kit.InstanceLock> = .None
     if cachy_kit.runtime_dir() is .Some(rt_dir) {
@@ -154,7 +159,7 @@ priv fn run_live(standard: bool, toggle: bool) -> u8
     }
 
     let (palette, watcher_opt) = load_initial_palette()
-    let sh = noctalia_ui.open_overlay(WIN_W, WIN_H, APP_TITLE, palette, ui.WaylandOptions {}, standard)
+    let sh = noctalia_ui.open_panel(WIN_W, WIN_H, 580.0, 420.0, APP_TITLE, palette, ui.WaylandOptions {}, overlay)
     if !sh.is_open() {
         std.sys.Stdio.eprintln("clip-vault: could not open the window")
         return 2
@@ -177,13 +182,54 @@ priv fn run_live(standard: bool, toggle: bool) -> u8
 
     loop {
         let kind = w.step_host_with(state, mut sh, draw)
-        let active = w.wants_frame()
-        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+        let split_id = ui.key("root").child("body").child("split")
+        let has_items = match state.tab {
+            .Snippets => !state.filtered.is_empty()
+            .Transform => !state.analysis.items.is_empty()
+        }
+        let scrolled = false
+        if !has_items {
+            state.reveal_list = false
+            state.preview_scroll = 0
+        } else {
+            if state.reveal_list {
+                let (list_id, row_id) = match state.tab {
+                    .Snippets => {
+                        let lid = split_id.child("snip_list")
+                        (lid, lid.child("srow_${state.snippet_sel}"))
+                    }
+                    .Transform => {
+                        let lid = split_id.child("tx_list")
+                        (lid, lid.child("trow_${state.transform_sel}"))
+                    }
+                }
+                if noctalia_ui.reveal_child(mut w, mut state, list_id, row_id, 6.0, draw, on) is .Some(moved) {
+                    state.reveal_list = false
+                    if moved { scrolled = true }
+                }
+            }
+            if state.preview_scroll != 0 {
+                let code_id = match state.tab {
+                    .Snippets => split_id.child("preview").child("p_code")
+                    .Transform => split_id.child("tx_preview").child("tp_code")
+                }
+                if noctalia_ui.scroll_by(mut w, mut state, code_id, state.preview_scroll.to_f32(), draw, on) is .Some(moved) {
+                    state.preview_scroll = 0
+                    if moved { scrolled = true }
+                }
+            }
+        }
+        if scrolled {
+            kind = w.step_host_with(state, mut sh, draw)
+        }
+        let active = w.wants_frame() || state.reveal_list || state.preview_scroll != 0
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
             let _ = sh.present(mut w, kind, active)
         }
         if state.wants_quit { break }
+        let wait_ms: u64 = if active { 16 } else { 100 }
         let alive = sh.poll_inputs_with(
-            32,
+            wait_ms,
             mut ev.items.slice_mut(0, ev.len()),
             mut w,
             mut state,
@@ -230,7 +276,7 @@ pub fn main() -> u8 {
                 0
             }
             .Screenshot { path, tab } => run_screenshot(path, tab)
-            .Run { standard, toggle } => run_live(standard, toggle)
+            .Run { overlay, toggle } => run_live(overlay, toggle)
         }
     }
 }

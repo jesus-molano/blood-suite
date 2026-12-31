@@ -3,8 +3,6 @@ namespace agent_hub
 
 const PANEL_W: f32 = 880.0
 const PANEL_H: f32 = 640.0
-/// The window less its 16 pt margins.
-const INNER_W: f32 = 848.0
 /// How far `j` and `k` scroll the transcript, and `J` and `K` the diff.
 const TALK_STEP: f32 = 42.0
 const DIFF_STEP: f32 = 51.0
@@ -84,27 +82,35 @@ fn show_latest(mut w: ui.Scene<Msg>, mut s: Session) {
 }
 
 /// Scrolls the list of repositories just enough to show the selected one.
-priv fn reveal_repo(mut w: ui.Scene<Msg>, mut s: Session) {
-    let .Some(i) = s.trees.current() else { return }
+priv fn reveal_repo(mut w: ui.Scene<Msg>, mut s: Session) -> Option<bool> {
+    let .Some(i) = s.trees.current() else { return .Some(false) }
     let group = repos_id().child(group_title(s.trees.repos[i].is_worktree))
-    let .Some(area) = w.rect_of(repos_id()) else { return }
-    let .Some(row) = w.rect_of(group.child("repo").index(i)) else { return }
-    let above = row.y - area.y
-    let below = row.y + row.h - (area.y + area.h)
-    let dy = if above < 0.0 { above } else if below > 0.0 { below } else { return }
-    w.input_with(mut s, .Wheel { x: area.x + area.w * 0.5, y: area.y + area.h * 0.5, dy, precise: true }, draw, on)
+    noctalia_ui.reveal_child(mut w, mut s, repos_id(), group.child("repo").index(i), 6.0, draw, on)
 }
 
-/// Runs the pending scroll steps over the last frame's layout. Returns whether there were any.
+/// Runs the pending scroll steps over the last frame's layout. Returns whether any ran or moved.
 fn apply_moves(mut w: ui.Scene<Msg>, mut s: Session) -> bool {
     let steps = std.mem.take(mut s.moves)
+    if steps.is_empty() { return false }
+    let pending: Vec<Move> = []
+    let ran = false
     let voice = s.tab == .Voice
     let id = if voice { talk_id() } else { diff_id() }
-    let .Some(area) = w.rect_of(id) else { return false }
     let step_h = if voice { TALK_STEP } else { DIFF_STEP }
     for step in steps {
         if step == .Reveal {
-            reveal_repo(mut w, mut s)
+            match reveal_repo(mut w, mut s) {
+                .Some(moved) => if moved { ran = true }
+                .None => pending.push(.Reveal)
+            }
+            continue
+        }
+        let .Some(area) = w.rect_of(id) else {
+            let clean_tree = !voice && match s.trees.current() {
+                .Some(ci) => s.trees.repos[ci].diff_lines.is_empty()
+                .None => true
+            }
+            if !clean_tree { pending.push(step) }
             continue
         }
         let dy = match step {
@@ -117,9 +123,10 @@ fn apply_moves(mut w: ui.Scene<Msg>, mut s: Session) -> bool {
             .Bottom => 100_000.0
             .Line(i) => i.to_f32() * DIFF_LINE_H - w.scroll_of(id)
         }
-        w.input_with(mut s, .Wheel { x: area.x + area.w * 0.5, y: area.y + area.h * 0.5, dy, precise: true }, draw, on)
+        if noctalia_ui.scroll_by(mut w, mut s, id, dy, draw, on).is_some() { ran = true }
     }
-    !steps.is_empty()
+    s.moves = pending
+    ran
 }
 
 /// Shortcuts of the conversation. A focused text field takes letters, digits and the space bar
@@ -136,6 +143,7 @@ priv fn voice_keys(mut v: ui.View<Msg>, s: Session) {
     v.key(.Char { ch: 'u' }, plain, .Scroll(.HalfUp))
     v.key(.Char { ch: 'g' }, plain, .Scroll(.Top))
     v.key(.Char { ch: 'G' }, ui.Mods { shift: true }, .Scroll(.Bottom))
+    v.key(.Char { ch: 'G' }, plain, .Scroll(.Bottom))
     v.key(.Char { ch: 'y' }, plain, .CopyAnswer)
     v.key(.Char { ch: 'l' }, plain, .AutoLanguage(!s.auto_language))
     if s.linked.is_some() { v.key(.Char { ch: 'x' }, plain, .Unlink) }

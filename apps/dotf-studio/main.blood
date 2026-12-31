@@ -58,8 +58,7 @@ priv fn run_errand(mut s: State, mut job: Option<std.sys.IoChild>, mut sh: ui.Wi
         .AdoptAccent => adopt_accent(mut s)
         .CopyAccent => {
             let text = hex(s.look.accent)
-            // Without `wl-copy`, the window's own clipboard lasts as long as the window.
-            s.look.finish_copy(run_copy(copy_command(text)) || sh.clipboard_write(text))
+            s.look.finish_copy(noctalia_ui.clipboard_copy(text, true, sh))
         }
     }
     true
@@ -74,7 +73,7 @@ priv fn run_window(at: Places) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys
     defer loader.close()
     let job: Option<std.sys.IoChild> = .None
     defer finish_job(move job)
-    let sh = ui.Window.open(WIDTH, HEIGHT, TITLE, noctalia_ui.window_theme(s.palette), .Standard { min_w_pt: WIDTH, min_h_pt: HEIGHT })
+    let sh = ui.Window.open(WIDTH, HEIGHT, TITLE, noctalia_ui.window_theme(s.palette), .Standard { min_w_pt: 760.0, min_h_pt: 520.0 })
     if !sh.is_open() { return fail_with("could not open the window (Wayland or Vulkan unavailable)") }
     defer sh.close()
     load_faces(mut sh)

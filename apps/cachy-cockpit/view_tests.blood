@@ -356,14 +356,6 @@ test "the footer only lists keys that work here" {
     assert keys(s) == ["Enter", "Esc"]
 }
 
-test "window_start keeps the selection in sight" {
-    assert window_start(0, 3, 4) == 0
-    assert window_start(3, 10, 4) == 0
-    assert window_start(4, 10, 4) == 1
-    assert window_start(9, 10, 4) == 6
-    assert window_start(0, 0, 0) == 0
-}
-
 /// Everything at once: the tallest version of each section.
 priv fn crowded() -> Snapshot {
     let s = sample_state(cachy_kit.Palette {})
@@ -384,15 +376,40 @@ test "nothing leaves its place, empty, busy or crowded" {
         let root = ui.key("root")
         let .Some(foot) = w.rect_of(root.child("footer")) else { fail NotFound {} }
         assert foot.y + foot.h <= PANEL_H
-        for (column, last) in [("left", "ports"), ("right", "ai")] {
-            let id = root.child("body").child(column).child(last)
-            let .Some(r) = w.rect_of(id) else { fail NotFound {} }
+        for column in ["left", "right"] {
+            let .Some(r) = w.rect_of(root.child("body").child(column)) else { fail NotFound {} }
             assert r.y + r.h <= foot.y
         }
-        for i in 0..s.ports().len() {
-            if w.rect_of(root.child("body").child("left").child("ports").child("slot").index(i)) is .Some(r) { assert r.y + r.h <= foot.y }
-        }
         assert w.a11y_count() > 0
+    }
+}
+
+test "both columns scroll and resize cleanly when crowded" {
+    let s = crowded()
+    for i in 0..15 {
+        s.dev_ports.push(Port { number: 4000 + i, pid: 1000 + i, process: "dev$i", project: "proj$i", address: "127.0.0.1", guard: .Allowed, start: 10 + i })
+    }
+    let w = opened(s)
+    let left = ui.key("root").child("body").child("left")
+    let right = ui.key("root").child("body").child("right")
+    let .Some(lr) = w.rect_of(left) else { fail NotFound {} }
+    w.input_with(mut s, .Wheel { x: lr.x + lr.w * 0.5, y: lr.y + lr.h * 0.5, dy: 120.0, precise: true }, draw, on)
+    assert w.scroll_of(left) > 0.0
+    s.section = .Ports
+    s.rows[2] = s.ports().len() - 1
+    s.reveal_needed = true
+    assert reveal_selected(mut w, mut s)
+    assert w.scroll_of(left) > 120.0
+
+    let sizes: [(f32, f32); 2] = [(680.0, 500.0), (1200.0, 800.0)]
+    for (vw, vh) in sizes {
+        let sh = ui.FakeShell {}
+        w.input_with(mut s, .Resize { width: vw, height: vh }, draw, on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let .Some(foot) = w.rect_of(ui.key("root").child("footer")) else { fail NotFound {} }
+        let .Some(r_col) = w.rect_of(right) else { fail NotFound {} }
+        assert foot.y + foot.h <= vh + 0.5
+        assert r_col.y + r_col.h <= foot.y + 0.5
     }
 }
 
