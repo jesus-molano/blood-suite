@@ -1,0 +1,191 @@
+/// The window's frame: the two tabs, the shortcuts of each one and the scrolling they ask for.
+namespace agent_hub
+
+const PANEL_W: f32 = 880.0
+const PANEL_H: f32 = 640.0
+/// The window less its 16 pt margins.
+const INNER_W: f32 = 848.0
+/// How far `j` and `k` scroll the transcript, and `J` and `K` the diff.
+const TALK_STEP: f32 = 42.0
+const DIFF_STEP: f32 = 51.0
+
+fn talk_id() -> ui.Id { ui.Id.root().child("root").child("talk") }
+fn draft_id() -> ui.Id { ui.Id.root().child("root").child("composer").child("draft") }
+fn diff_id() -> ui.Id { ui.Id.root().child("root").child("trees").child("detail").child("diff") }
+
+fn repos_id() -> ui.Id { ui.Id.root().child("root").child("trees").child("repos") }
+
+priv fn tab_button(mut v: ui.View<Msg>, s: Session, key: str, to: Tab) {
+    let p = s.palette
+    let (digit, label, glyph) = match to {
+        .Voice => ("1", "Voice & Threads", noctalia_ui.ICON_MIC)
+        .Trees => ("2", "Worktrees & Diffs", noctalia_ui.ICON_WORKTREE)
+    }
+    let on = s.tab == to
+    let fg = if on { p.on_surface } else { p.on_surface_variant }
+    let hit = v.style(ui.Style {
+        bg: .Some(ink(p.surface)), hover_bg: .Some(wash(p.surface, p.on_surface, 0.05)), pressed_bg: .Some(wash(p.surface, p.on_surface, 0.09))
+        focus_for: v.scope_id().child(key)
+    })
+    v.col(key, ui.Box { w: .Hug, style: hit }) { mut v =>
+        v.on_click(.ShowTab(to))
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Tab")
+        v.describe_label(label)
+        v.row("label", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            write(mut v, "digit", digit, 11.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+            if s.glyph(glyph) is .Some(sign) { icon(mut v, sign, 15.0, if on { p.primary } else { fg }) }
+            write(mut v, "text", label, 13.5, if on { noctalia_ui.FACE_TITLE } else { noctalia_ui.FACE_STRONG }, fg)
+        }
+        let line = v.style(ui.Style { bg: .Some(ink(if on { p.primary } else { p.surface })) })
+        v.rect("line", ui.Box { h: .Fixed(2.0), style: line })
+    }
+}
+
+/// What the worktrees tab says at the right of the tabs: the voice step still running behind it,
+/// the result of an action, or how the repositories are.
+priv fn trees_status(s: Session) -> (str, u32) {
+    let p = s.palette
+    if s.phase.is_busy() { return ("${s.phase.label()} · ${counter(s.elapsed())}", p.primary) }
+    if !s.notice.is_empty() { return (s.notice.clone(), if s.notice == COPIED { p.on_surface_variant } else { p.error }) }
+    let errors = s.trees.errors()
+    let changed = s.trees.active() - errors
+    let parts: Vec<str> = []
+    if changed > 0 { parts.push("$changed with changes") }
+    if errors > 0 { parts.push("$errors unreadable") }
+    if parts.is_empty() && s.trees.loaded { parts.push("All up to date") }
+    (std.text.join(parts, " · "), p.on_surface_variant)
+}
+
+priv fn header(mut v: ui.View<Msg>, s: Session) {
+    v.col("header", ui.Box {}) { mut v =>
+        v.row("tabs", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+            tab_button(mut v, s, "voice", .Voice)
+            tab_button(mut v, s, "worktrees", .Trees)
+            v.space()
+            if s.tab == .Trees {
+                let (text, rgb) = trees_status(s)
+                write(mut v, "status", text, 12.0, noctalia_ui.FACE_STRONG, rgb)
+            }
+        }
+        hairline(mut v, "rule", s.palette)
+    }
+}
+
+/// Changes whenever the transcript gains or loses something at its end.
+pub fn Session.talk_mark(s: Session) -> u64 {
+    s.history.len() * 4 + (if s.heard.is_empty() { 0 } else { 2 }) + (if s.error.is_empty() { 0 } else { 1 })
+}
+
+/// Scrolls the transcript to its end, over the last frame's layout.
+fn show_latest(mut w: ui.Scene<Msg>, mut s: Session) {
+    if s.tab != .Voice { return }
+    s.moves.push(.Bottom)
+    let _ = apply_moves(mut w, mut s)
+}
+
+/// Scrolls the list of repositories just enough to show the selected one.
+priv fn reveal_repo(mut w: ui.Scene<Msg>, mut s: Session) {
+    let .Some(i) = s.trees.current() else { return }
+    let group = repos_id().child(group_title(s.trees.repos[i].is_worktree))
+    let .Some(area) = w.rect_of(repos_id()) else { return }
+    let .Some(row) = w.rect_of(group.child("repo").index(i)) else { return }
+    let above = row.y - area.y
+    let below = row.y + row.h - (area.y + area.h)
+    let dy = if above < 0.0 { above } else if below > 0.0 { below } else { return }
+    w.input_with(mut s, .Wheel { x: area.x + area.w * 0.5, y: area.y + area.h * 0.5, dy, precise: true }, draw, on)
+}
+
+/// Runs the pending scroll steps over the last frame's layout. Returns whether there were any.
+fn apply_moves(mut w: ui.Scene<Msg>, mut s: Session) -> bool {
+    let steps = std.mem.take(mut s.moves)
+    let voice = s.tab == .Voice
+    let id = if voice { talk_id() } else { diff_id() }
+    let .Some(area) = w.rect_of(id) else { return false }
+    let step_h = if voice { TALK_STEP } else { DIFF_STEP }
+    for step in steps {
+        if step == .Reveal {
+            reveal_repo(mut w, mut s)
+            continue
+        }
+        let dy = match step {
+            .Reveal => 0.0
+            .Up => 0.0 - step_h
+            .Down => step_h
+            .HalfUp => area.h * -0.5
+            .HalfDown => area.h * 0.5
+            .Top => -100_000.0
+            .Bottom => 100_000.0
+            .Line(i) => i.to_f32() * DIFF_LINE_H - w.scroll_of(id)
+        }
+        w.input_with(mut s, .Wheel { x: area.x + area.w * 0.5, y: area.y + area.h * 0.5, dy, precise: true }, draw, on)
+    }
+    !steps.is_empty()
+}
+
+/// Shortcuts of the conversation. A focused text field takes letters, digits and the space bar
+/// first, so typing never triggers one.
+priv fn voice_keys(mut v: ui.View<Msg>, s: Session) {
+    let plain = ui.Mods {}
+    v.key(.Char { ch: 'i' }, plain, .Write(true))
+    noctalia_ui.bind_slash(mut v, .Write(true))
+    v.key(.Char { ch: 'j' }, plain, .Scroll(.Down))
+    v.key(.Char { ch: 'k' }, plain, .Scroll(.Up))
+    v.key(.Down, plain, .Scroll(.Down))
+    v.key(.Up, plain, .Scroll(.Up))
+    v.key(.Char { ch: 'd' }, plain, .Scroll(.HalfDown))
+    v.key(.Char { ch: 'u' }, plain, .Scroll(.HalfUp))
+    v.key(.Char { ch: 'g' }, plain, .Scroll(.Top))
+    v.key(.Char { ch: 'G' }, ui.Mods { shift: true }, .Scroll(.Bottom))
+    v.key(.Char { ch: 'y' }, plain, .CopyAnswer)
+    v.key(.Char { ch: 'l' }, plain, .AutoLanguage(!s.auto_language))
+    if s.linked.is_some() { v.key(.Char { ch: 'x' }, plain, .Unlink) }
+    for i in 0..MODEL_LABELS.len() { noctalia_ui.bind_ctrl(mut v, '1' + i.to_u32(), .PickModel(i)) }
+}
+
+priv fn trees_keys(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(.Char { ch: 'j' }, plain, .StepRepo(1))
+    v.key(.Char { ch: 'k' }, plain, .StepRepo(-1))
+    v.key(.Down, plain, .StepRepo(1))
+    v.key(.Up, plain, .StepRepo(-1))
+    v.key(.Char { ch: 'J' }, shift, .Scroll(.Down))
+    v.key(.Char { ch: 'K' }, shift, .Scroll(.Up))
+    // The Linux host drops AltGr, which types the brackets on a Spanish keyboard.
+    v.key(.Char { ch: ']' }, plain, .StepFile(1))
+    v.key(.Char { ch: '[' }, plain, .StepFile(-1))
+    v.key(.Char { ch: 'c' }, plain, .FoldClean)
+    v.key(.Char { ch: 'r' }, plain, .MarkReviewed)
+    v.key(.Char { ch: 'R' }, shift, .Reload)
+    v.key(.Enter, plain, .OpenTerminal)
+    v.key(.Char { ch: 'n' }, plain, .OpenEditor)
+    v.key(.Char { ch: 'a' }, plain, .LinkRepo)
+}
+
+/// Alt, Super and Ctrl+G belong to Hyprland and Zellij.
+priv fn shortcuts(mut v: ui.View<Msg>, s: Session) {
+    let plain = ui.Mods {}
+    v.key(.Escape, plain, .Quit)
+    v.key(.Char { ch: 'q' }, plain, .Quit)
+    v.key(.Char { ch: '1' }, plain, .ShowTab(.Voice))
+    v.key(.Char { ch: '2' }, plain, .ShowTab(.Trees))
+    v.key(.Char { ch: 'w' }, plain, .OtherTab)
+    v.key(.Tab, plain, .OtherTab)
+    v.key(.Space, plain, .Space)
+    noctalia_ui.bind_ctrl(mut v, 'd', .Scroll(.HalfDown))
+    noctalia_ui.bind_ctrl(mut v, 'u', .Scroll(.HalfUp))
+    if s.tab == .Voice { voice_keys(mut v, s) } else { trees_keys(mut v) }
+}
+
+pub fn draw(s: Session, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let root = v.style(ui.Style {
+        bg: .Some(ink(p.surface)), border: .Some(ink(p.outline)), border_w: 1.0
+        pad: ui.Insets { left: 16.0, right: 16.0, top: 8.0, bottom: 14.0 }
+    })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        header(mut v, s)
+        if s.tab == .Voice { draw_voice(mut v, s) } else { draw_trees(mut v, s) }
+    }
+    shortcuts(mut v, s)
+}

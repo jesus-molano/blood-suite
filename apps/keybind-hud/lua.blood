@@ -1,0 +1,396 @@
+/// A reader for the subset of Lua that the Hyprland bind files use: constants, table literals,
+/// `for ... in pairs/ipairs(table)` loops and `bind(...)` calls. Nothing is executed: loops are
+/// unrolled and names are replaced by their literals.
+namespace keybind_hud
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind { Name, Text, Number, Symbol }
+
+pub struct Token {
+    pub kind: TokenKind
+    /// Source spelling; `Text` keeps its quotes.
+    pub raw: str
+}
+
+/// One `bind` call with its keys and description resolved.
+pub struct LuaBind {
+    pub keys: str
+    pub description: str
+    /// Self-contained `hl.dsp...` expression, or "" when it depends on something unresolved.
+    pub action: str
+    pub mouse: bool
+}
+
+/// A resolved name: `path` is dotted (`directions.H.focus`) and `value` is a Lua literal.
+struct Known {
+    path: str
+    value: str
+}
+
+/// Constants visible to a file, in declaration order.
+pub struct Scope {
+    list: Vec<Known>
+}
+
+pub fn Scope.new() -> Scope { Scope { list: [] } }
+
+fn Scope.find(s: Scope, path: str) -> Option<str> {
+    // Later declarations shadow earlier ones.
+    let i = s.list.len()
+    while i > 0 {
+        i -= 1
+        if s.list[i].path == path { return .Some(s.list[i].value.clone()) }
+    }
+    .None
+}
+
+fn Scope.set(mut s: Scope, path: str, value: str) {
+    s.list.push(Known { path: path.clone(), value: value.clone() })
+}
+
+fn Scope.copy_of(s: Scope) -> Scope {
+    let out = Scope.new()
+    for k in s.list { out.set(k.path, k.value) }
+    out
+}
+
+/// Direct child names of table `path`, in source order.
+fn Scope.children(s: Scope, path: str) -> Vec<str> {
+    let prefix = "$path."
+    let out: Vec<str> = []
+    for k in s.list {
+        if !k.path.starts_with(prefix) { continue }
+        let rest: view str = k.path[prefix.len()..k.path.len()]
+        let name = rest.to_owned().split(".")[0].clone()
+        if !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// Makes `alias` mean what `path` means, including every nested field.
+fn Scope.alias(mut s: Scope, alias: str, path: str) {
+    let prefix = "$path."
+    let found: Vec<Known> = []
+    for k in s.list {
+        if k.path == path {
+            found.push(Known { path: alias.clone(), value: k.value.clone() })
+        } else if k.path.starts_with(prefix) {
+            let rest: view str = k.path[prefix.len()..k.path.len()]
+            found.push(Known { path: "$alias.$rest", value: k.value.clone() })
+        }
+    }
+    s.list.append_move(move found)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || is_digit(c)
+}
+
+priv fn take(text: str, from: u64, to: u64, kind: TokenKind) -> Token {
+    let raw: view str = text[from..to]
+    Token { kind, raw: raw.to_owned() }
+}
+
+/// Splits Lua source into tokens, dropping comments.
+pub fn lex(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        let start = i
+        if c == '-' && i + 1 < n && text.byte(i + 1) == '-' {
+            let block = i + 3 < n && text.byte(i + 2) == '[' && text.byte(i + 3) == '['
+            let stop = if block { "]]" } else { "\n" }
+            i = text.find_from(stop, i) catch { NotFound => n }
+            i = std.num.min(i + stop.len(), n)
+        } else if c == '"' || c == '\'' {
+            i += 1
+            while i < n && text.byte(i) != c { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            // An unterminated string ends the file.
+            if i >= n { return out }
+            i += 1
+            out.push(take(text, start, i, .Text))
+        } else if is_digit(c) {
+            while i < n && (is_name_byte(text.byte(i)) || (text.byte(i) == '.' && i + 1 < n && is_digit(text.byte(i + 1)))) { i += 1 }
+            out.push(take(text, start, i, .Number))
+        } else if is_name_byte(c) {
+            while i < n && is_name_byte(text.byte(i)) { i += 1 }
+            out.push(take(text, start, i, .Name))
+        } else if c <= ' ' || c >= 128 {
+            // Outside strings and comments, non-ASCII bytes are not valid Lua.
+            i += 1
+        } else {
+            i += if i + 1 < n && (text[i..i + 2] == ".." || text[i..i + 2] == "==") { 2 } else { 1 }
+            out.push(take(text, start, i, .Symbol))
+        }
+    }
+    out
+}
+
+priv fn at(t: Vec<Token>, i: u64, raw: str) -> bool { i < t.len() && t[i].raw == raw }
+
+priv fn is_name(t: Vec<Token>, i: u64) -> bool { i < t.len() && t[i].kind == .Name }
+
+priv fn is_open(raw: str) -> bool { raw == "(" || raw == "{" || raw == "[" }
+priv fn is_close(raw: str) -> bool { raw == ")" || raw == "}" || raw == "]" }
+
+/// Index just past the bracket that closes the one at `i`.
+priv fn past_bracket(t: Vec<Token>, i: u64) -> u64 {
+    let depth: u64 = 0
+    for k in i..t.len() {
+        if is_open(t[k].raw) { depth += 1 }
+        if is_close(t[k].raw) {
+            if depth <= 1 { return k + 1 }
+            depth -= 1
+        }
+    }
+    t.len()
+}
+
+/// Index of the `end` that closes the block opened at `i` by `function`, `if` or `do`.
+priv fn block_end(t: Vec<Token>, i: u64) -> u64 {
+    let depth: u64 = 0
+    for k in i..t.len() {
+        match t[k].raw {
+            "function" | "if" | "do" => depth += 1
+            "end" => {
+                if depth <= 1 { return k }
+                depth -= 1
+            }
+            _ => {}
+        }
+    }
+    t.len()
+}
+
+/// Splits `from..to` at top-level commas into `(start, end)` ranges.
+priv fn split_args(t: Vec<Token>, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start = from
+    let i = from
+    while i < to {
+        if is_open(t[i].raw) {
+            i = past_bracket(t, i)
+            continue
+        }
+        if t[i].raw == "," {
+            out.push((start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < to { out.push((start, to)) }
+    out
+}
+
+/// Text of a Lua string or number literal.
+priv fn literal_text(raw: str) -> str {
+    if !(raw.starts_with("\"") || raw.starts_with("'")) { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i + 1 < raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' && i + 2 < raw.len() {
+            i += 1
+            c = match raw.byte(i) { 'n' => '\n', 't' => '\t', other => other }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Reads the dotted name starting at `i`; returns it with the index after it.
+priv fn dotted(t: Vec<Token>, i: u64) -> (str, u64) {
+    let path = t[i].raw.clone()
+    let k = i + 1
+    while at(t, k, ".") && is_name(t, k + 1) {
+        path.push(".")
+        path.push(t[k + 1].raw)
+        k += 2
+    }
+    (path, k)
+}
+
+/// Rewrites `from..to` with every known name replaced by its literal. `.None` when it uses a
+/// name that is neither known nor part of Hyprland's `hl` API.
+priv fn resolve(t: Vec<Token>, from: u64, to: u64, s: Scope) -> Option<str> {
+    let out = ""
+    let i = from
+    while i < to {
+        if t[i].kind != .Name {
+            let raw = t[i].raw.clone()
+            out.push(match raw { ".." | "=" | "==" => " $raw ", "," => ", ", _ => raw })
+            i += 1
+            continue
+        }
+        let field = i > from && (at(t, i - 1, "{") || at(t, i - 1, ",")) && at(t, i + 1, "=")
+        let (path, next) = dotted(t, i)
+        if field || path.starts_with("hl.") || path == "true" || path == "false" || path == "nil" {
+            out.push(path)
+        } else if s.find(path) is .Some(value) {
+            out.push(value)
+        } else {
+            return .None
+        }
+        i = next
+    }
+    .Some(out)
+}
+
+/// Value of a `..` chain of literals and known constants.
+priv fn eval_text(t: Vec<Token>, from: u64, to: u64, s: Scope) -> Option<str> {
+    let out = ""
+    let i = from
+    while i < to {
+        let next = i + 1
+        if t[i].kind == .Name {
+            let (path, after) = dotted(t, i)
+            let .Some(value) = s.find(path) else { return .None }
+            out.push(literal_text(value))
+            next = after
+        } else if t[i].kind == .Symbol {
+            return .None
+        } else {
+            out.push(literal_text(t[i].raw))
+        }
+        if next < to && !at(t, next, "..") { return .None }
+        i = next + 1
+    }
+    .Some(out)
+}
+
+/// Records every literal of the table at `from..to` (braces included) under `path`.
+priv fn read_table(t: Vec<Token>, from: u64, to: u64, path: str, mut s: Scope) {
+    let position: u64 = 0
+    for (a, b) in split_args(t, from + 1, to - 1) {
+        let named = is_name(t, a) && at(t, a + 1, "=")
+        if !named { position += 1 }
+        let child = if named { "$path.${t[a].raw}" } else { "$path.$position" }
+        read_value(t, if named { a + 2 } else { a }, b, child, mut s)
+    }
+}
+
+priv fn read_value(t: Vec<Token>, from: u64, to: u64, path: str, mut s: Scope) {
+    if from >= to { return }
+    if t[from].raw == "{" {
+        read_table(t, from, to, path, mut s)
+    } else if to == from + 1 && t[from].kind == .Number {
+        s.set(path, t[from].raw)
+    } else if to == from + 2 && t[from].raw == "-" && t[from + 1].kind == .Number {
+        s.set(path, "-${t[from + 1].raw}")
+    } else if eval_text(t, from, to, s) is .Some(text) {
+        s.set(path, quote(text))
+    }
+}
+
+/// `text` as a double-quoted Lua literal.
+fn quote(text: str) -> str {
+    let body = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+    "\"$body\""
+}
+
+/// Index after the value that starts at `i`: a table, or a chain joined by `..`.
+priv fn past_value(t: Vec<Token>, i: u64) -> u64 {
+    let k = i
+    while k < t.len() {
+        if t[k].raw == "{" { return past_bracket(t, k) }
+        if t[k].raw == "-" { k += 1 }
+        if k < t.len() && t[k].kind == .Name {
+            let (_, after) = dotted(t, k)
+            k = after
+        } else {
+            k += 1
+        }
+        // A call or an operator other than `..` is not a constant.
+        if at(t, k, "(") || at(t, k, ":") { return i }
+        if !at(t, k, "..") { return k }
+        k += 1
+    }
+    std.num.min(k, t.len())
+}
+
+/// Whether the table at `from..to` sets `mouse = true`, which marks a drag bind.
+priv fn has_mouse(t: Vec<Token>, from: u64, to: u64) -> bool {
+    for i in from..to {
+        if at(t, i, "mouse") && at(t, i + 1, "=") && at(t, i + 2, "true") { return true }
+    }
+    false
+}
+
+priv fn read_bind(t: Vec<Token>, open: u64, close: u64, s: Scope, mut out: Vec<LuaBind>) {
+    let args = split_args(t, open + 1, close - 1)
+    if args.len() < 2 { return }
+    let .Some(keys) = eval_text(t, args[0].0, args[0].1, s) else { return }
+    let description = ""
+    if args.len() > 2 {
+        let (a, b) = args[2]
+        if at(t, a, "{") {
+            let options = s.copy_of()
+            read_table(t, a, b, "@options", mut options)
+            description = literal_text(options.find("@options.description") ?? "")
+        } else {
+            description = eval_text(t, a, b, s) ?? ""
+        }
+    }
+    let action = ""
+    if resolve(t, args[1].0, args[1].1, s) is .Some(text) {
+        if text.starts_with("hl.dsp.") { action = text.clone() }
+    }
+    out.push(LuaBind { keys, description, action, mouse: has_mouse(t, args[1].1, close) })
+}
+
+priv fn walk(t: Vec<Token>, from: u64, to: u64, mut s: Scope, mut out: Vec<LuaBind>) {
+    let i = from
+    while i < to {
+        let raw = t[i].raw.clone()
+        if raw == "function" {
+            i = block_end(t, i) + 1
+        } else if raw == "for" {
+            i = read_loop(t, i, s, mut out)
+        } else if (raw == "bind" || raw == "HYPR_BIND") && at(t, i + 1, "(") {
+            let close = past_bracket(t, i + 1)
+            read_bind(t, i + 1, close, s, mut out)
+            i = close
+        } else if is_name(t, i) && at(t, i + 1, "=") && !(i > 0 && at(t, i - 1, ".")) {
+            let end = past_value(t, i + 2)
+            read_value(t, i + 2, end, raw, mut s)
+            i = std.num.max(end, i + 2)
+        } else if is_open(raw) {
+            // Arguments of other calls hold no binds or file-level constants.
+            i = past_bracket(t, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Unrolls `for key, value in pairs(table) do ... end`; returns the index after it.
+priv fn read_loop(t: Vec<Token>, i: u64, s: Scope, mut out: Vec<LuaBind>) -> u64 {
+    let start = i
+    while start < t.len() && t[start].raw != "do" { start += 1 }
+    let end = block_end(t, start)
+    let over_table = is_name(t, i + 1) && at(t, i + 2, ",") && is_name(t, i + 3) && at(t, i + 4, "in")
+        && (at(t, i + 5, "pairs") || at(t, i + 5, "ipairs")) && at(t, i + 6, "(") && is_name(t, i + 7)
+    if !over_table { return end + 1 }
+    let (table, _) = dotted(t, i + 7)
+    for name in s.children(table) {
+        let inner = s.copy_of()
+        let numeric = is_digit(name.byte(0))
+        inner.set(t[i + 1].raw, if numeric { name.clone() } else { quote(name) })
+        inner.alias(t[i + 3].raw, "$table.$name")
+        walk(t, start + 1, end, mut inner, mut out)
+    }
+    end + 1
+}
+
+/// Every bind declared in one Lua file. Constants it declares stay in `s` for the next file.
+pub fn parse_lua(text: str, mut s: Scope) -> Vec<LuaBind> {
+    let out: Vec<LuaBind> = []
+    let t = lex(text)
+    walk(t, 0, t.len(), mut s, mut out)
+    out
+}

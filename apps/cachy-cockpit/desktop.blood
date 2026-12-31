@@ -1,0 +1,145 @@
+/// Desktop modes, their controls, and what deserves the user's attention.
+namespace cachy_cockpit
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Normal, Focus, Demo }
+
+@derive(Copy, Eq, Show)
+pub enum Scanout { Auto, On, Off }
+
+const MODE_LABELS: [str; 3] = ["Normal", "Focus", "Demo"]
+const POWER_IDS: [str; 3] = ["power-saver", "balanced", "performance"]
+const POWER_LABELS: [str; 3] = ["Saver", "Balanced", "Perf"]
+
+fn Mode.index(m: Mode) -> u64 {
+    match m { .Normal => 0, .Focus => 1, .Demo => 2 }
+}
+
+/// Reads the state file of `desktop-focus-mode`, which only exists while a mode is on. Files from
+/// before Demo existed have no `mode` line and always meant Focus.
+pub fn parse_mode(text: str) -> Mode {
+    for line in text.lines() {
+        if line.trim() == "mode=demo" { return .Demo }
+    }
+    .Focus
+}
+
+pub fn power_index(id: str) -> Option<u64> {
+    for i in 0..POWER_IDS.len() {
+        if POWER_IDS[i] == id.trim() { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether Noctalia holds its Caffeine lock, from `systemd-inhibit --list --json=short`. The match
+/// is the one `desktop-focus-mode` uses.
+pub fn parse_caffeine(text: str) -> bool fails { std.json.Bad } {
+    let walk = std.json.Cursor.new(std.bytes.of_str(text))
+    while walk.next_elem()? is .Some(c) {
+        let who = std.text.ascii_lower_str(c.opt_str("who")? ?? "")
+        let why = std.text.ascii_lower_str(c.opt_str("why")? ?? "")
+        let what = c.opt_str("what")? ?? ""
+        if who == "noctalia" && why == "caffeine" && what.split(":").contains("idle") { return true }
+    }
+    false
+}
+
+pub fn parse_on_off(text: str) -> Option<bool> {
+    match text.trim() {
+        "on" => .Some(true)
+        "off" => .Some(false)
+        _ => .None
+    }
+}
+
+/// Decodes `hyprctl -j getoption render:direct_scanout`.
+pub fn parse_scanout(text: str) -> Option<Scanout> {
+    let value = try { std.json.Cursor.new(std.bytes.of_str(text)).field("int")?.as_i64()? } catch { std.json.Bad { .. } => return .None }
+    match value {
+        0 => .Some(.Off)
+        1 => .Some(.On)
+        2 => .Some(.Auto)
+        _ => .None
+    }
+}
+
+// ---- Attention ----
+
+@derive(Eq)
+pub enum Alert {
+    /// Demo mode is still on, with the day or time it started.
+    Demo(str)
+    UnitFailed(str)
+    BackupFailed
+}
+
+/// Unit names from `systemctl --user list-units --failed --plain --no-legend`.
+pub fn parse_failed_units(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        // Some versions put a bullet before the name even with `--plain`.
+        for col in cols {
+            if col.contains(".") {
+                out.push(col.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Whether the backup's last run failed, from `systemctl show`. A missing unit is not a failure.
+pub fn backup_failed(text: str) -> bool {
+    let loaded = false
+    let bad = false
+    for line in text.lines() {
+        match line.trim() {
+            "LoadState=loaded" => loaded = true
+            "ActiveState=failed" => bad = true
+            _ => if line.starts_with("Result=") && line.trim() != "Result=success" { bad = true }
+        }
+    }
+    loaded && bad
+}
+
+/// `org.deskflow.deskflow` from `app-org.deskflow.deskflow@cd2b….service`: the parts systemd adds
+/// to an app's name say nothing to the user.
+pub fn unit_title(unit: str) -> str {
+    let name = unit.clone()
+    if name.ends_with(".service") { name = name[0..name.len() - 8].clone() }
+    name = name.split("@")[0].clone()
+    if name.starts_with("app-") { name = name[4..name.len()].clone() }
+    name = name.replace("\\x2d", "-")
+    if name.is_empty() { unit.clone() } else { name }
+}
+
+pub fn Alert.text(a: Alert) -> str {
+    match a {
+        .Demo(since) => "Demo mode on since $since"
+        .UnitFailed(unit) => "${unit_title(unit)} failed"
+        .BackupFailed => "Last backup failed"
+    }
+}
+
+/// Single quotes keep `\x2d` in a unit name intact when the command is pasted into a shell.
+priv fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The command that shows why it failed, or "" when there are no logs to look at.
+pub fn Alert.log_command(a: Alert) -> str {
+    match a {
+        .Demo(_) => ""
+        .UnitFailed(unit) => {
+            let arg = if unit.contains("\\") || unit.contains("'") { quoted(unit) } else { unit.clone() }
+            "journalctl --user -u $arg -n 40"
+        }
+        .BackupFailed => "journalctl -u restic-backup.service -n 40"
+    }
+}
+
+/// `14:32` for today and `Dec 25` for any other day.
+pub fn since_text(then: std.time.DateTime, now: std.time.DateTime) -> str {
+    if then.date == now.date { return std.time.format_civil(then, "%H:%M") }
+    let day: u8 = then.date.day
+    "${std.time.month_short(then.date.month)} $day"
+}

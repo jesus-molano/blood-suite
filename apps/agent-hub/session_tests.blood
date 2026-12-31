@@ -1,0 +1,180 @@
+namespace agent_hub
+
+priv fn send(mut s: Session, move msg: Msg) {
+    let _ = on(mut s, move msg, ui.Cmds.new<Msg>())
+}
+
+test "a voice order goes through every phase" {
+    let s = Session {}
+    send(mut s, .Talk)
+    assert s.phase == .Listening
+    send(mut s, .Talk)
+    s.recorded()
+    assert s.phase == .Transcribing
+    s.transcribed(.Some("Thread status"))
+    assert s.phase == .Thinking
+    assert s.heard == "Thread status"
+    s.replied(" All green.\n")
+    assert s.phase == .Answered
+    assert s.history.len() == 1
+    assert s.history[0].answer == "All green."
+    assert s.heard.is_empty()
+    assert s.wishes == [Wish.Record, .StopRecording, .Ask { text: "Thread status", linked: .None }]
+}
+
+test "silence, missing access and empty replies end in Failed" {
+    let s = Session { phase: .Transcribing }
+    s.transcribed(.None)
+    assert s.phase == .Failed
+    assert !s.error.is_empty()
+    s = Session { phase: .Thinking }
+    s.replied("NO_T3_ACCESS")
+    assert s.phase == .Failed
+    assert s.error.contains("MCP")
+    s = Session { phase: .Thinking }
+    s.replied("  ")
+    assert s.phase == .Failed
+    assert s.history.is_empty()
+}
+
+test "typing sends once, and a busy session keeps the draft" {
+    let s = Session {}
+    send(mut s, .Submit)
+    assert s.phase == .Ready
+    send(mut s, .Draft("Summarize today"))
+    send(mut s, .Submit)
+    assert s.phase == .Thinking
+    assert s.draft.is_empty()
+    send(mut s, .Draft("Another"))
+    send(mut s, .Submit)
+    send(mut s, .Quick(0))
+    assert s.draft == "Another"
+    assert s.wishes.len() == 1
+}
+
+test "cancelling returns to Ready and late results are ignored" {
+    let s = Session { phase: .Thinking }
+    send(mut s, .Talk)
+    assert s.phase == .Ready
+    assert s.wishes == [Wish.Cancel]
+    s.replied("late")
+    s.transcribed(.Some("late"))
+    assert s.phase == .Ready
+    assert s.is_blank()
+}
+
+test "history keeps the last turns" {
+    let s = Session {}
+    for i in 0..HISTORY_LIMIT + 3 {
+        s.ask("order $i")
+        s.replied("reply $i")
+    }
+    assert s.history.len() == HISTORY_LIMIT
+    assert s.history[0].user == "order 3"
+}
+
+test "linking goes back to the conversation and every question carries the context until it is dropped" {
+    let s = Session {}
+    send(mut s, .ShowTab(.Trees))
+    assert s.wishes == [Wish.Scan]
+    s.wishes = []
+    s.scanned([sample_repo("demo", 2)], ReviewedStore {})
+    send(mut s, .LinkRepo)
+    assert s.tab == .Voice
+    let c = s.trees.repos[0].context()
+    assert c.title() == "Context: demo (main)"
+    s.ask("one")
+    // Dropping the context does not change a question already sent.
+    send(mut s, .Unlink)
+    assert s.wishes == [Wish.Ask { text: "one", linked: .Some(c) }]
+    s.replied("done")
+    s.wishes = []
+    s.ask("two")
+    assert s.wishes == [Wish.Ask { text: "two", linked: .None }]
+}
+
+test "the linked context follows new readings of its repository" {
+    let s = Session {}
+    s.scanned([sample_repo("demo", 2)], ReviewedStore {})
+    s.linked = .Some(s.trees.repos[0].context())
+    s.scanned([sample_repo("demo", 5)], ReviewedStore {})
+    assert s.linked is .Some(c) && c.changed == 5
+    // One that can no longer be read keeps the last good details.
+    let broken = sample_repo("demo", 0)
+    broken.open_error = "missing HEAD"
+    s.scanned([broken], ReviewedStore {})
+    assert s.linked is .Some(c) && c.changed == 5
+}
+
+test "a broken repository cannot be linked" {
+    let broken = sample_repo("broken", 0)
+    broken.open_error = "missing HEAD"
+    let s = Session { tab: .Trees, trees: Trees { loaded: true, repos: [broken] } }
+    send(mut s, .LinkRepo)
+    assert s.tab == .Trees
+    assert s.linked.is_none()
+    assert s.notice == "Can't link an unreadable repository"
+}
+
+test "repositories are read again only when old, needed and nothing is running" {
+    let s = Session { tab: .Trees }
+    assert !s.wants_scan(RESCAN_NS)
+    s.trees.loaded = true
+    assert s.wants_scan(RESCAN_NS)
+    assert !s.wants_scan(RESCAN_NS - 1)
+    s.phase = .Thinking
+    assert !s.wants_scan(RESCAN_NS)
+    s.phase = .Ready
+    s.tab = .Voice
+    assert !s.wants_scan(RESCAN_NS)
+    s.linked = .Some(sample_repo("demo", 1).context())
+    assert s.wants_scan(RESCAN_NS)
+}
+
+test "chimes, the normal window and the tabs are options, off by default" {
+    assert parse_args([]) == .Some(Launch {})
+    assert parse_args(["--chimes"]) == .Some(Launch { chimes: true })
+    assert parse_args(["--worktrees", "--window", "--toggle"]) == .Some(Launch { tab: .Trees, standard: true, toggle: true })
+    assert parse_args(["--other"]).is_none()
+    assert !Tools { whisper_model: "", t3: "" }.chimes
+}
+
+priv fn key(code: i32, mods: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0, t_ns: 0 }
+}
+
+priv fn space(mut w: ui.Scene<Msg>, mut s: Session, mods: u32) {
+    let shell = ui.FakeShell {}
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    let press = [key(32, mods)]
+    let _ = ui.engine.dispatch_host_event_with(press[0], mut w, mut s, draw, on)
+    s.press_space(space_presses(press))
+}
+
+test "a quick second press of the space bar stops at once and a held bar counts once" {
+    let s = Session {}
+    let w = ui.Scene.new<Msg>(PANEL_W, PANEL_H)
+    space(mut w, mut s, 0)
+    assert s.phase == .Listening
+    for _ in 0..40 { space(mut w, mut s, ui.engine.MOD_REPEAT) }
+    assert s.wishes == [Wish.Record]
+    // The clock has not moved: no delay is needed between presses.
+    space(mut w, mut s, 0)
+    assert s.wishes == [Wish.Record, .StopRecording]
+    s.recorded()
+    space(mut w, mut s, 0)
+    assert s.phase == .Ready
+    assert s.wishes == [Wish.Record, .StopRecording, .Cancel]
+}
+
+test "the space bar links the repository, and holding it does not start a recording" {
+    let s = Session { tab: .Trees, trees: Trees { loaded: true, repos: [sample_repo("demo", 1)] } }
+    let w = ui.Scene.new<Msg>(PANEL_W, PANEL_H)
+    space(mut w, mut s, 0)
+    assert s.tab == .Voice
+    assert s.linked.is_some()
+    w.invalidate()
+    for _ in 0..10 { space(mut w, mut s, ui.engine.MOD_REPEAT) }
+    assert s.phase == .Ready
+    assert s.wishes.is_empty()
+}

@@ -1,0 +1,819 @@
+/// Pure exact evaluation engine for Desk Pad backed by `decimal.Decimal` and `std.time`.
+namespace desk_pad
+
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Empty
+    Note
+    Value
+    Error
+}
+
+@derive(Eq, Show)
+pub struct EvalRow {
+    pub kind: LineKind = .Empty
+    pub display: str = ""
+    pub copy_text: str = ""
+    pub numeric: Option<decimal.Decimal> = .None
+    pub summable: bool = false
+    pub swatch: Option<u32> = .None
+}
+
+@derive(Eq, Show)
+pub struct SheetEval {
+    pub rows: Vec<EvalRow> = []
+    pub total: Option<decimal.Decimal> = .None
+    pub total_text: str = "—"
+}
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Num
+    Hex
+    Bin
+    Ident
+    Plus
+    Minus
+    Star
+    Slash
+    Caret
+    Percent
+    LParen
+    RParen
+    Eq
+}
+
+priv struct Tok {
+    kind: TokKind
+    text: str
+}
+
+priv struct EvalErr {
+    msg: str
+    /// True when the line is prose/non-math and should stay a calm note instead of an error.
+    is_note: bool = false
+}
+
+priv fn note_err() -> EvalErr { EvalErr { msg: "", is_note: true } }
+priv fn math_err(msg: str) -> EvalErr { EvalErr { msg: msg.clone(), is_note: false } }
+
+priv struct EvalCtx {
+    vars: Map<str, decimal.Decimal>
+    ans: Option<decimal.Decimal>
+    sum: decimal.Decimal
+}
+
+@derive(Copy)
+priv struct ExprVal {
+    val: decimal.Decimal
+    is_pct: bool = false
+}
+
+// --- Character Helpers ---
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+priv fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10u8).to_u64()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10u8).to_u64()) }
+    .None
+}
+
+priv fn is_connector(word: str) -> bool {
+    let lo = std.text.ascii_lower_str(word)
+    lo == "a" || lo == "en" || lo == "in" || lo == "to"
+}
+
+priv fn is_of_word(word: str) -> bool {
+    let lo = std.text.ascii_lower_str(word)
+    lo == "de" || lo == "of"
+}
+
+priv fn is_ident_str(s: str) -> bool {
+    if s.is_empty() || !is_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        if !is_alnum(s.byte(i)) { return false }
+    }
+    true
+}
+
+// --- Exact Decimal Helpers ---
+
+priv fn dec_zero() -> decimal.Decimal { decimal.Decimal.ZERO }
+priv fn dec_one() -> decimal.Decimal { decimal.Decimal.ONE }
+priv fn dec_hundred() -> decimal.Decimal { decimal.Decimal.ONE_HUNDRED }
+
+/// Exact division when terminating, otherwise cleanly rounded to `dp` places.
+priv fn dec_div_bounded(a: decimal.Decimal, b: decimal.Decimal, dp: u8) -> decimal.Decimal fails { EvalErr } {
+    if b.is_zero() { fail math_err("÷ 0") }
+    let exact = a.div_exact(b) catch {
+        std.DivByZero {} => fail math_err("÷ 0")
+        std.Overflow {} => fail math_err("overflow")
+        decimal.Inexact {} => {
+            let rounded = a.div_rounded(b, dp, .HalfAwayFromZero) catch {
+                std.DivByZero {} => fail math_err("÷ 0")
+                std.Overflow {} | decimal.InvalidScale {} => fail math_err("overflow")
+            }
+            return rounded.normalize()
+        }
+    }
+    if exact.scale() > dp {
+        let rounded = exact.round_dp_with(dp, .HalfAwayFromZero) catch {
+            std.Overflow {} => fail math_err("overflow")
+        }
+        return rounded.normalize()
+    }
+    exact.normalize()
+}
+
+priv fn dec_add(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalErr } {
+    a.checked_add(b) catch { std.Overflow {} => fail math_err("overflow") }
+}
+
+priv fn dec_sub(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalErr } {
+    a.checked_sub(b) catch { std.Overflow {} => fail math_err("overflow") }
+}
+
+priv fn dec_mul(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalErr } {
+    a.checked_mul(b) catch { std.Overflow {} => fail math_err("overflow") }
+}
+
+priv fn dec_pow(base: decimal.Decimal, exp: decimal.Decimal) -> decimal.Decimal fails { EvalErr } {
+    if !exp.is_integer() { fail math_err("invalid exponent") }
+    let n = exp.to_i64_trunc() catch { std.Overflow {} => fail math_err("invalid exponent") }
+    if n < -32 || n > 64 { fail math_err("invalid exponent") }
+    if n == 0 { return dec_one() }
+    let neg = n < 0
+    let k: u64 = (if neg { -n } else { n }).to_u64()
+    let acc = dec_one()
+    let cur = base
+    while k > 0 {
+        if (k & 1u64) != 0u64 {
+            acc = dec_mul(acc, cur)?
+        }
+        k = k >> 1u64
+        if k > 0 {
+            cur = dec_mul(cur, cur)?
+        }
+    }
+    if neg {
+        dec_div_bounded(dec_one(), acc, 8u8)?
+    } else {
+        acc.normalize()
+    }
+}
+
+pub fn format_decimal(x: decimal.Decimal) -> str {
+    let n = x.normalize()
+    if n.is_zero() { return "0" }
+    n.to_str()
+}
+
+// --- Base Parsing and Formatting ---
+
+priv fn parse_hex_u64(raw: str) -> (u64, u64) fails { EvalErr } {
+    if raw.len() < 3 { fail note_err() }
+    let val: u64 = 0
+    let digits: u64 = 0
+    for i in 2..raw.len() {
+        let b = raw.byte(i)
+        if b == '_' { continue }
+        let .Some(d) = hex_val(b) else { fail note_err() }
+        if digits >= 16 { fail math_err("overflow") }
+        val = (val << 4u64) | d
+        digits += 1
+    }
+    if digits == 0 { fail note_err() }
+    (val, digits)
+}
+
+priv fn parse_bin_u64(raw: str) -> u64 fails { EvalErr } {
+    if raw.len() < 3 { fail note_err() }
+    let val: u64 = 0
+    let digits: u64 = 0
+    for i in 2..raw.len() {
+        let b = raw.byte(i)
+        if b == '_' { continue }
+        if b != '0' && b != '1' { fail note_err() }
+        if digits >= 64 { fail math_err("overflow") }
+        val = (val << 1u64) | (b - '0').to_u64()
+        digits += 1
+    }
+    if digits == 0 { fail note_err() }
+    val
+}
+
+priv fn format_hex_u64(v: u64) -> str {
+    if v == 0 { return "0x0" }
+    let hex_chars: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let rev: Vec<u8> = []
+    let x = v
+    while x > 0 {
+        rev.push(hex_chars[x & 15u64])
+        x = x >> 4u64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev[i])
+    }
+    out.to_str() ?? "0x0"
+}
+
+priv fn format_bin_u64(v: u64) -> str {
+    if v == 0 { return "0b0" }
+    let rev: Vec<u8> = []
+    let x = v
+    while x > 0 {
+        rev.push(if (x & 1u64) != 0u64 { '1' } else { '0' })
+        x = x >> 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("0b")
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev[i])
+    }
+    out.to_str() ?? "0b0"
+}
+
+// --- Tokenizer ---
+
+priv fn tokenize(src: str) -> Vec<Tok> fails { EvalErr } {
+    let out: Vec<Tok> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        if b == '+' { out.push(Tok { kind: .Plus, text: "+" }); i += 1; continue }
+        if b == '-' { out.push(Tok { kind: .Minus, text: "-" }); i += 1; continue }
+        if b == '*' { out.push(Tok { kind: .Star, text: "*" }); i += 1; continue }
+        if b == '/' { out.push(Tok { kind: .Slash, text: "/" }); i += 1; continue }
+        if b == '^' { out.push(Tok { kind: .Caret, text: "^" }); i += 1; continue }
+        if b == '%' { out.push(Tok { kind: .Percent, text: "%" }); i += 1; continue }
+        if b == '(' { out.push(Tok { kind: .LParen, text: "(" }); i += 1; continue }
+        if b == ')' { out.push(Tok { kind: .RParen, text: ")" }); i += 1; continue }
+        if b == '=' { out.push(Tok { kind: .Eq, text: "=" }); i += 1; continue }
+
+        // Hex or binary literal: 0x... / 0b...
+        if b == '0' && i + 1 < n && (src.byte(i + 1) == 'x' || src.byte(i + 1) == 'X') {
+            let start = i
+            i += 2
+            while i < n && (hex_val(src.byte(i)).is_some() || src.byte(i) == '_') { i += 1 }
+            // Reject trailing non-hex letters like `0xzz`.
+            if i < n && is_alpha(src.byte(i)) { fail note_err() }
+            out.push(Tok { kind: .Hex, text: src[start..i].clone() })
+            continue
+        }
+        if b == '0' && i + 1 < n && (src.byte(i + 1) == 'b' || src.byte(i + 1) == 'B') {
+            let start = i
+            i += 2
+            while i < n && (src.byte(i) == '0' || src.byte(i) == '1' || src.byte(i) == '_') { i += 1 }
+            if i < n && is_alnum(src.byte(i)) { fail note_err() }
+            out.push(Tok { kind: .Bin, text: src[start..i].clone() })
+            continue
+        }
+
+        // Decimal number literal
+        if is_digit(b) || (b == '.' && i + 1 < n && is_digit(src.byte(i + 1))) {
+            let start = i
+            let saw_dot = false
+            while i < n {
+                let c = src.byte(i)
+                if is_digit(c) {
+                    i += 1
+                } else if c == '.' && !saw_dot {
+                    saw_dot = true
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            out.push(Tok { kind: .Num, text: src[start..i].clone() })
+            continue
+        }
+
+        // Identifier or unit word
+        if is_alpha(b) {
+            let start = i
+            while i < n && is_alnum(src.byte(i)) { i += 1 }
+            out.push(Tok { kind: .Ident, text: src[start..i].clone() })
+            continue
+        }
+
+        fail note_err()
+    }
+    out
+}
+
+// --- Recursive-Descent Exact Expression Parser ---
+
+priv struct Parser {
+    toks: Vec<Tok>
+    pos: u64 = 0
+}
+
+priv fn Parser.peek(p: Parser) -> Option<TokKind> {
+    if p.pos < p.toks.len() { .Some(p.toks[p.pos].kind) } else { .None }
+}
+
+priv fn Parser.peek_text(p: Parser) -> str {
+    if p.pos < p.toks.len() { p.toks[p.pos].text.clone() } else { "" }
+}
+
+priv fn Parser.peek_next_text(p: Parser) -> str {
+    if p.pos + 1 < p.toks.len() { p.toks[p.pos + 1].text.clone() } else { "" }
+}
+
+priv fn materialize(v: ExprVal) -> decimal.Decimal fails { EvalErr } {
+    if v.is_pct { dec_div_bounded(v.val, dec_hundred(), 8u8)? } else { v.val }
+}
+
+priv fn parse_expr(mut p: Parser, ctx: EvalCtx) -> ExprVal fails { EvalErr } {
+    parse_add(mut p, ctx)?
+}
+
+priv fn parse_add(mut p: Parser, ctx: EvalCtx) -> ExprVal fails { EvalErr } {
+    let lhs = parse_mul(mut p, ctx)?
+    loop {
+        let .Some(k) = p.peek() else { break }
+        if k != .Plus && k != .Minus { break }
+        p.pos += 1
+        let rhs = parse_mul(mut p, ctx)?
+        if rhs.is_pct && !lhs.is_pct {
+            // `A + B%` == `A + A * (B / 100)`
+            let delta = dec_div_bounded(dec_mul(lhs.val, rhs.val)?, dec_hundred(), 8u8)?
+            let next = if k == .Plus { dec_add(lhs.val, delta)? } else { dec_sub(lhs.val, delta)? }
+            lhs = ExprVal { val: next.normalize(), is_pct: false }
+        } else if lhs.is_pct && rhs.is_pct {
+            let next = if k == .Plus { dec_add(lhs.val, rhs.val)? } else { dec_sub(lhs.val, rhs.val)? }
+            lhs = ExprVal { val: next.normalize(), is_pct: true }
+        } else {
+            let a = materialize(lhs)?
+            let b = materialize(rhs)?
+            let next = if k == .Plus { dec_add(a, b)? } else { dec_sub(a, b)? }
+            lhs = ExprVal { val: next.normalize(), is_pct: false }
+        }
+    }
+    lhs
+}
+
+priv fn parse_mul(mut p: Parser, ctx: EvalCtx) -> ExprVal fails { EvalErr } {
+    let lhs = parse_pow(mut p, ctx)?
+    loop {
+        let .Some(k) = p.peek() else { break }
+        if k != .Star && k != .Slash { break }
+        p.pos += 1
+        let rhs = parse_pow(mut p, ctx)?
+        let a = materialize(lhs)?
+        let b = materialize(rhs)?
+        let next = if k == .Star { dec_mul(a, b)? } else { dec_div_bounded(a, b, 8u8)? }
+        lhs = ExprVal { val: next.normalize(), is_pct: false }
+    }
+    lhs
+}
+
+priv fn parse_pow(mut p: Parser, ctx: EvalCtx) -> ExprVal fails { EvalErr } {
+    let lhs = parse_unary(mut p, ctx)?
+    if p.peek() == .Some(.Caret) {
+        p.pos += 1
+        let rhs = parse_pow(mut p, ctx)?
+        let a = materialize(lhs)?
+        let b = materialize(rhs)?
+        return ExprVal { val: dec_pow(a, b)?, is_pct: false }
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: Parser, ctx: EvalCtx) -> ExprVal fails { EvalErr } {
+    if p.peek() == .Some(.Plus) {
+        p.pos += 1
+        return parse_unary(mut p, ctx)?
+    }
+    if p.peek() == .Some(.Minus) {
+        p.pos += 1
+        let v = parse_unary(mut p, ctx)?
+        return ExprVal { val: v.val.neg(), is_pct: v.is_pct }
+    }
+    parse_primary(mut p, ctx)?
+}
+
+priv fn lookup_ident(name: str, ctx: EvalCtx) -> decimal.Decimal fails { EvalErr } {
+    if ctx.vars.get_cloned(name) is .Some(v) { return v }
+    let lo = std.text.ascii_lower_str(name)
+    if lo == "ans" || lo == "prev" {
+        let .Some(v) = ctx.ans else { fail note_err() }
+        return v
+    }
+    if lo == "sum" || lo == "suma" {
+        return ctx.sum
+    }
+    fail note_err()
+}
+
+priv fn parse_primary(mut p: Parser, ctx: EvalCtx) -> ExprVal fails { EvalErr } {
+    let .Some(k) = p.peek() else { fail note_err() }
+    let base: ExprVal = match k {
+        .Num => {
+            let txt = p.peek_text()
+            p.pos += 1
+            let d = decimal.Decimal.parse(txt) catch {
+                std.Malformed { .. } => fail note_err()
+                std.Overflow {} => fail math_err("overflow")
+            }
+            ExprVal { val: d }
+        }
+        .Hex => {
+            let txt = p.peek_text()
+            p.pos += 1
+            let (v, _) = parse_hex_u64(txt)?
+            ExprVal { val: decimal.Decimal.from_u64(v) }
+        }
+        .Bin => {
+            let txt = p.peek_text()
+            p.pos += 1
+            let v = parse_bin_u64(txt)?
+            ExprVal { val: decimal.Decimal.from_u64(v) }
+        }
+        .Ident => {
+            let name = p.peek_text()
+            p.pos += 1
+            let v = lookup_ident(name, ctx)?
+            ExprVal { val: v }
+        }
+        .LParen => {
+            p.pos += 1
+            let inner = parse_expr(mut p, ctx)?
+            if p.peek() != .Some(.RParen) { fail note_err() }
+            p.pos += 1
+            inner
+        }
+        _ => fail note_err()
+    }
+
+    // Handle postfix `%` and `X% de Y` / `X% of Y`.
+    if p.peek() == .Some(.Percent) {
+        if p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].kind == .Ident && is_of_word(p.peek_next_text()) {
+            p.pos += 2
+            let target = parse_unary(mut p, ctx)?
+            let pct = materialize(base)?
+            let rhs = materialize(target)?
+            let res = dec_div_bounded(dec_mul(pct, rhs)?, dec_hundred(), 8u8)?
+            return ExprVal { val: res.normalize(), is_pct: false }
+        }
+        p.pos += 1
+        return ExprVal { val: base.val, is_pct: true }
+    }
+    base
+}
+
+priv fn eval_scalar_toks(toks: Vec<Tok>, ctx: EvalCtx) -> decimal.Decimal fails { EvalErr } {
+    if toks.is_empty() { fail note_err() }
+    let p = Parser { toks: toks.clone() }
+    let v = parse_expr(mut p, ctx)?
+    if p.pos != p.toks.len() { fail note_err() }
+    materialize(v)?.normalize()
+}
+
+// --- Specialized Unit & Domain Evaluators ---
+
+priv struct ByteUnit {
+    label: str
+    bytes: u64
+}
+
+priv fn parse_byte_unit(word: str) -> Option<ByteUnit> {
+    match word {
+        "B" | "b" => .Some(ByteUnit { label: "B", bytes: 1u64 })
+        "KB" | "kb" | "kB" => .Some(ByteUnit { label: "KB", bytes: 1_000u64 })
+        "KiB" | "kib" | "KIB" => .Some(ByteUnit { label: "KiB", bytes: 1_024u64 })
+        "MB" | "mb" | "mB" => .Some(ByteUnit { label: "MB", bytes: 1_000_000u64 })
+        "MiB" | "mib" | "MIB" => .Some(ByteUnit { label: "MiB", bytes: 1_048_576u64 })
+        "GB" | "gb" | "gB" => .Some(ByteUnit { label: "GB", bytes: 1_000_000_000u64 })
+        "GiB" | "gib" | "GIB" => .Some(ByteUnit { label: "GiB", bytes: 1_073_741_824u64 })
+        "TB" | "tb" | "tB" => .Some(ByteUnit { label: "TB", bytes: 1_000_000_000_000u64 })
+        "TiB" | "tib" | "TIB" => .Some(ByteUnit { label: "TiB", bytes: 1_099_511_627_776u64 })
+        _ => .None
+    }
+}
+
+priv struct DurUnit {
+    label: str
+    ms: u64
+}
+
+priv fn parse_dur_unit(word: str) -> Option<DurUnit> {
+    let lo = std.text.ascii_lower_str(word)
+    match lo {
+        "ms" => .Some(DurUnit { label: "ms", ms: 1u64 })
+        "s" | "sec" | "seg" => .Some(DurUnit { label: "s", ms: 1_000u64 })
+        "m" | "min" => .Some(DurUnit { label: "m", ms: 60_000u64 })
+        "h" | "hr" => .Some(DurUnit { label: "h", ms: 3_600_000u64 })
+        "d" => .Some(DurUnit { label: "d", ms: 86_400_000u64 })
+        _ => .None
+    }
+}
+
+priv fn try_eval_func_base(toks: Vec<Tok>, ctx: EvalCtx) -> Option<EvalRow> fails { EvalErr } {
+    if toks.len() < 4 || toks[0].kind != .Ident || toks[1].kind != .LParen || toks[toks.len() - 1].kind != .RParen {
+        return .None
+    }
+    let fn_name = std.text.ascii_lower_str(toks[0].text)
+    if fn_name != "hex" && fn_name != "bin" { return .None }
+    let inner: Vec<Tok> = []
+    for i in 2..(toks.len() - 1) { inner.push(Tok { kind: toks[i].kind, text: toks[i].text.clone() }) }
+    let val = eval_scalar_toks(inner, ctx)?
+    if !val.is_integer() { fail math_err("integer required") }
+    let neg = val.is_negative()
+    let mag = val.abs().to_u64_trunc() catch { std.Overflow {} => fail math_err("overflow") }
+    let body = if fn_name == "hex" { format_hex_u64(mag) } else { format_bin_u64(mag) }
+    let text = if neg && mag > 0 { "-$body" } else { body }
+    .Some(EvalRow { kind: .Value, display: text.clone(), copy_text: text, numeric: .Some(val), summable: false })
+}
+
+priv fn try_eval_timestamp(toks: Vec<Tok>, ctx: EvalCtx) -> Option<EvalRow> fails { EvalErr } {
+    if toks.len() < 2 || toks[0].kind != .Ident { return .None }
+    let kw = std.text.ascii_lower_str(toks[0].text)
+    if kw != "ts" && kw != "timestamp" { return .None }
+    let inner: Vec<Tok> = []
+    for i in 1..toks.len() { inner.push(Tok { kind: toks[i].kind, text: toks[i].text.clone() }) }
+    let val = eval_scalar_toks(inner, ctx)?
+    if !val.is_integer() { fail math_err("integer required") }
+    let secs = val.to_i64_trunc() catch { std.Overflow {} => fail math_err("out of range") }
+    // Guard `secs * 1e9` before calling `std.time.seconds`, which traps on i64 overflow.
+    if secs < -9_223_372_036 || secs > 9_223_372_036 { fail math_err("out of range") }
+    let ts = std.time.add(std.time.Timestamp { ns: 0 }, std.time.seconds(secs)) catch {
+        std.Overflow {} => fail math_err("out of range")
+    }
+    let iso = std.time.format_rfc3339(ts)
+    .Some(EvalRow { kind: .Value, display: iso.clone(), copy_text: iso, numeric: .None, summable: false })
+}
+
+priv fn try_eval_unit_conversion(toks: Vec<Tok>, ctx: EvalCtx) -> Option<EvalRow> fails { EvalErr } {
+    // Pattern: `<expr> <src_unit> (a|en|in|to) <dst_unit>`
+    let n = toks.len()
+    if n < 4 { return .None }
+    if toks[n - 1].kind != .Ident || toks[n - 2].kind != .Ident || toks[n - 3].kind != .Ident {
+        return .None
+    }
+    if !is_connector(toks[n - 2].text) { return .None }
+    let src_u = toks[n - 3].text
+    let dst_u = toks[n - 1].text
+
+    // Check px <-> rem first (base 16).
+    let src_lo = std.text.ascii_lower_str(src_u)
+    let dst_lo = std.text.ascii_lower_str(dst_u)
+    if (src_lo == "px" && dst_lo == "rem") || (src_lo == "rem" && dst_lo == "px") {
+        let lhs_toks: Vec<Tok> = []
+        for i in 0..(n - 3) { lhs_toks.push(Tok { kind: toks[i].kind, text: toks[i].text.clone() }) }
+        let val = eval_scalar_toks(lhs_toks, ctx)?
+        let sixteen = decimal.Decimal.from_u64(16u64)
+        let out = if src_lo == "px" {
+            dec_div_bounded(val, sixteen, 4u8)?
+        } else {
+            dec_mul(val, sixteen)?.normalize()
+        }
+        let unit_label = if src_lo == "px" { "rem" } else { "px" }
+        let text = "${format_decimal(out)} $unit_label"
+        return .Some(EvalRow { kind: .Value, display: text.clone(), copy_text: text, numeric: .Some(out), summable: false })
+    }
+
+    // Check byte unit conversion.
+    if parse_byte_unit(src_u) is .Some(bu_src) {
+        if parse_byte_unit(dst_u) is .Some(bu_dst) {
+            let lhs_toks: Vec<Tok> = []
+            for i in 0..(n - 3) { lhs_toks.push(Tok { kind: toks[i].kind, text: toks[i].text.clone() }) }
+            let val = eval_scalar_toks(lhs_toks, ctx)?
+            let bytes = dec_mul(val, decimal.Decimal.from_u64(bu_src.bytes))?
+            let out = dec_div_bounded(bytes, decimal.Decimal.from_u64(bu_dst.bytes), 4u8)?
+            let text = "${format_decimal(out)} ${bu_dst.label}"
+            return .Some(EvalRow { kind: .Value, display: text.clone(), copy_text: text, numeric: .Some(out), summable: false })
+        }
+    }
+
+    .None
+}
+
+priv fn format_duration_ms(total_ms: decimal.Decimal) -> str {
+    let neg = total_ms.is_negative()
+    let mag = total_ms.abs().round() catch { std.Overflow {} => return format_decimal(total_ms) }
+    let ms = mag.to_u64_trunc() catch { std.Overflow {} => return format_decimal(total_ms) }
+    if ms == 0 { return "0s" }
+
+    let days = ms / 86_400_000u64
+    let rem = ms % 86_400_000u64
+    let hours = rem / 3_600_000u64
+    rem = rem % 3_600_000u64
+    let mins = rem / 60_000u64
+    rem = rem % 60_000u64
+    let secs = rem / 1_000u64
+    let millis = rem % 1_000u64
+
+    let parts: Vec<str> = []
+    if days > 0 { parts.push("${days}d") }
+    if hours > 0 { parts.push("${hours}h") }
+    if mins > 0 { parts.push("${mins}m") }
+    if secs > 0 { parts.push("${secs}s") }
+    if millis > 0 { parts.push("${millis}ms") }
+    let joined = std.text.join(parts, " ")
+    if neg { "-$joined" } else { joined }
+}
+
+priv fn try_eval_duration(toks: Vec<Tok>) -> Option<EvalRow> fails { EvalErr } {
+    if toks.len() < 2 { return .None }
+    let end = toks.len()
+    let target: Option<DurUnit> = .None
+    if end >= 4 && toks[end - 2].kind == .Ident && toks[end - 1].kind == .Ident && is_connector(toks[end - 2].text) {
+        if parse_dur_unit(toks[end - 1].text) is .Some(du) {
+            target = .Some(du)
+            end -= 2
+        }
+    }
+
+    let i: u64 = 0
+    let total_ms = dec_zero()
+    let term_sign: i8 = 1i8
+    let saw_term = false
+    let expect_op_or_group = false
+
+    while i < end {
+        let k = toks[i].kind
+        if k == .Plus {
+            if !saw_term && expect_op_or_group { return .None }
+            term_sign = 1i8
+            expect_op_or_group = false
+            i += 1
+            continue
+        }
+        if k == .Minus {
+            term_sign = -1i8
+            expect_op_or_group = false
+            i += 1
+            continue
+        }
+        if k == .Num && i + 1 < end && toks[i + 1].kind == .Ident {
+            let .Some(du) = parse_dur_unit(toks[i + 1].text) else { return .None }
+            let qty = decimal.Decimal.parse(toks[i].text) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow {} => fail math_err("overflow")
+            }
+            let part_ms = dec_mul(qty, decimal.Decimal.from_u64(du.ms))?
+            let signed = if term_sign < 0i8 { part_ms.neg() } else { part_ms }
+            total_ms = dec_add(total_ms, signed)?
+            saw_term = true
+            expect_op_or_group = true
+            i += 2
+            continue
+        }
+        return .None
+    }
+
+    if !saw_term { return .None }
+
+    if target is .Some(du) {
+        let converted = dec_div_bounded(total_ms, decimal.Decimal.from_u64(du.ms), 4u8)?
+        let text = "${format_decimal(converted)} ${du.label}"
+        return .Some(EvalRow { kind: .Value, display: text.clone(), copy_text: text, numeric: .Some(converted), summable: false })
+    }
+
+    let formatted = format_duration_ms(total_ms)
+    .Some(EvalRow { kind: .Value, display: formatted.clone(), copy_text: formatted, numeric: .None, summable: false })
+}
+
+priv fn try_eval_standalone_base(toks: Vec<Tok>) -> Option<EvalRow> fails { EvalErr } {
+    if toks.len() != 1 { return .None }
+    if toks[0].kind == .Hex {
+        let (v, digits) = parse_hex_u64(toks[0].text)?
+        let dec = decimal.Decimal.from_u64(v)
+        let dec_s = dec.to_str()
+        if digits == 6 {
+            let r = (v >> 16u64) & 0xffu64
+            let g = (v >> 8u64) & 0xffu64
+            let b = v & 0xffu64
+            let disp = "$dec_s · rgb($r, $g, $b)"
+            return .Some(EvalRow {
+                kind: .Value
+                display: disp.clone()
+                copy_text: disp
+                numeric: .Some(dec)
+                summable: false
+                swatch: .Some(v.to_u32())
+            })
+        }
+        return .Some(EvalRow { kind: .Value, display: dec_s.clone(), copy_text: dec_s, numeric: .Some(dec), summable: false })
+    }
+    if toks[0].kind == .Bin {
+        let v = parse_bin_u64(toks[0].text)?
+        let dec = decimal.Decimal.from_u64(v)
+        let dec_s = dec.to_str()
+        return .Some(EvalRow { kind: .Value, display: dec_s.clone(), copy_text: dec_s, numeric: .Some(dec), summable: false })
+    }
+    .None
+}
+
+priv fn is_sum_only_expr(toks: Vec<Tok>) -> bool {
+    if toks.len() != 1 || toks[0].kind != .Ident { return false }
+    let lo = std.text.ascii_lower_str(toks[0].text)
+    lo == "sum" || lo == "suma"
+}
+
+priv fn eval_rhs(rhs: str, ctx: EvalCtx) -> EvalRow fails { EvalErr } {
+    let toks = tokenize(rhs)?
+    if toks.is_empty() { fail note_err() }
+
+    if try_eval_standalone_base(toks)? is .Some(row) { return row }
+    if try_eval_func_base(toks, ctx)? is .Some(row) { return row }
+    if try_eval_timestamp(toks, ctx)? is .Some(row) { return row }
+    if try_eval_unit_conversion(toks, ctx)? is .Some(row) { return row }
+    if try_eval_duration(toks)? is .Some(row) { return row }
+
+    let sum_only = is_sum_only_expr(toks)
+    let val = eval_scalar_toks(toks, ctx)?
+    let text = format_decimal(val)
+    EvalRow {
+        kind: .Value
+        display: text.clone()
+        copy_text: text
+        numeric: .Some(val)
+        summable: !sum_only
+    }
+}
+
+/// Splits `lhs = rhs` when `lhs` is a single valid identifier and `=` is not `==`.
+priv fn split_assignment(trimmed: str) -> Option<(str, str)> {
+    let eq_at = trimmed.find("=") catch { NotFound {} => return .None }
+    if eq_at == 0 || eq_at + 1 >= trimmed.len() { return .None }
+    if trimmed.byte(eq_at + 1) == '=' { return .None }
+    let lhs = trimmed[0..eq_at].trim()
+    if !is_ident_str(lhs) { return .None }
+    let rhs = trimmed[(eq_at + 1)..trimmed.len()].trim()
+    if rhs.is_empty() { return .None }
+    .Some((lhs, rhs))
+}
+
+/// Evaluates all lines in sequence, threading variables, `ans`/`prev`, and running `sum`.
+pub fn eval_sheet(lines: [str]) -> SheetEval {
+    let ctx = EvalCtx { vars: Map.new(), ans: .None, sum: dec_zero() }
+    let rows: Vec<EvalRow> = []
+    let has_sum = false
+
+    for raw in lines {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            rows.push(EvalRow { kind: .Empty })
+            continue
+        }
+        if trimmed.starts_with("#") {
+            rows.push(EvalRow { kind: .Note })
+            continue
+        }
+
+        let assign_name: Option<str> = .None
+        let expr_text = trimmed.clone()
+        if split_assignment(trimmed) is .Some((lhs, rhs)) {
+            assign_name = .Some(lhs)
+            expr_text = rhs
+        }
+
+        let row = eval_rhs(expr_text, ctx) catch {
+            EvalErr { msg, is_note } => {
+                if is_note {
+                    EvalRow { kind: .Note }
+                } else {
+                    EvalRow { kind: .Error, display: msg }
+                }
+            }
+        }
+
+        if row.kind == .Value {
+            if row.numeric is .Some(v) {
+                ctx.ans = .Some(v)
+                if assign_name is .Some(name) {
+                    ctx.vars.insert(name, v)
+                }
+                if row.summable {
+                    let next_sum = ctx.sum.checked_add(v) catch { std.Overflow {} => ctx.sum }
+                    ctx.sum = next_sum.normalize()
+                    has_sum = true
+                }
+            }
+        }
+
+        rows.push(row)
+    }
+
+    let total: Option<decimal.Decimal> = if has_sum { .Some(ctx.sum) } else { .None }
+    let total_text = if has_sum { format_decimal(ctx.sum) } else { "—" }
+    SheetEval { rows, total, total_text }
+}

@@ -1,0 +1,578 @@
+/// The window's state, its messages and the plans behind each button. Nothing here starts a process
+/// or writes a file: a plan only runs once `runner.blood` picks it up, after the user confirms.
+namespace dotf_studio
+
+pub struct Change {
+    pub origin: Origin
+    pub title: str
+    /// The live file, or the exported palette.
+    pub from: str
+    /// The file inside `~/.dotfiles` it would replace.
+    pub to: str
+    pub replaces: bool = true
+    pub picked: bool = false
+    pub diff: FileDiff = FileDiff {}
+    /// The content that was reviewed; adopting stops if the file no longer matches it.
+    pub seen: Vec<u8> = []
+}
+
+pub struct Repo {
+    pub root: str = ""
+    pub branch: str = ""
+    pub head: str = ""
+    pub summary: str = ""
+    pub remote: str = ""
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    /// Whether `origin` has this branch, so `ahead` and `behind` mean something.
+    pub tracked: bool = false
+    pub files: Vec<RepoFile> = []
+    pub diffs: Vec<FileDiff> = []
+    pub error: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum StepState { Waiting, Running, Ok, Warn, Error }
+
+pub fn StepState.label(s: StepState) -> str {
+    match s {
+        .Waiting => "Waiting"
+        .Running => "Running"
+        .Ok => "OK"
+        .Warn => "Warning"
+        .Error => "Error"
+    }
+}
+
+/// A file and the content the user reviewed.
+@derive(Eq)
+pub struct Reviewed {
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq)
+pub enum Task {
+    Exec { argv: Vec<str> }
+    /// Fails when any file differs from what was reviewed.
+    Unchanged { files: Vec<Reviewed> }
+    /// Fails when the repository is no longer on `head` with exactly these changed files.
+    SameRepo { head: str, files: Vec<RepoFile> }
+    Backup { paths: Vec<str> }
+    Save { file: Reviewed }
+    /// Moves an adopted palette out of the pending folder once its copy at `saved` is verified.
+    Archive { file: Reviewed, saved: str }
+}
+
+@derive(Eq)
+pub struct Step {
+    pub label: str
+    pub task: Task
+    /// A health check: failing is a warning, not the end of the run.
+    pub soft: bool = false
+    pub state: StepState = .Waiting
+    pub note: str = ""
+    /// What the command printed, up to `LOG_KEEP`; `log_path` holds all of it.
+    pub log: Vec<str> = []
+    pub log_path: str = ""
+}
+
+@derive(Eq)
+pub struct Run {
+    pub title: str = ""
+    pub steps: Vec<Step> = []
+    pub active: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Modal { None, Update, Adopt, Ship }
+
+/// Where a key takes the selected row.
+@derive(Copy, Eq, Show)
+pub enum Jump { By(i64), First, Last }
+
+/// How far a key scrolls: rows, half screens, or to an end of the whole text.
+@derive(Copy, Eq, Show)
+pub enum Reach { Lines(i64), Half(i64), Start, End }
+
+/// A scroll to do on the next frame, with the page on screen when it was asked for.
+@derive(Copy, Eq, Show)
+pub struct Glide {
+    pub reach: Reach
+    pub page: u64
+    pub pages: u64
+}
+
+@derive(Eq)
+pub enum Msg {
+    Tab(u64)
+    Refresh
+    Pick(u64)
+    PickAll
+    Select(u64)
+    DiffPage(u64)
+    ShowLog(u64)
+    LogPage(u64)
+    HideLog
+    OpenLog
+    Message(str)
+    Ask(Modal)
+    Close
+    ConfirmUpdate
+    ConfirmAdopt
+    ConfirmShip { push: bool }
+    RunCheck
+    RunDoctor
+    Move(Jump)
+    PickSelected
+    OpenSelected
+    Scroll(Glide)
+    LeaveField
+    Look(LookMsg)
+    Do(Errand)
+    Ignore
+    Quit
+}
+
+/// Every folder the program reads or writes, so tests can point all of them at a throwaway one.
+pub struct Places {
+    pub home: str = ""
+    /// The dotfiles checkout.
+    pub root: str = ""
+    /// `$XDG_STATE_HOME`, for logs and backups.
+    pub state: str = ""
+    /// `$XDG_CONFIG_HOME`, with the deployed Noctalia files.
+    pub config: str = ""
+    /// Palettes exported by the former noctalia-studio.
+    pub pending: str = ""
+}
+
+const TAB_CENTER: u64 = 0
+const TAB_DIFF: u64 = 1
+const TAB_LOOK: u64 = 2
+const TAB_BUNDLES: u64 = 3
+
+/// What a key or button asked the host to do; the frame loop carries it out and clears it.
+@derive(Copy, Eq, Show)
+pub enum Errand { Apply, AdoptAccent, CopyAccent }
+
+pub struct State {
+    pub palette: cachy_kit.Palette = cachy_kit.Palette {}
+    pub places: Places = Places {}
+    pub look: Look = Look {}
+    pub errand: Option<Errand> = .None
+    /// Grows whenever this window writes to the dotfiles, so a read begun earlier is discarded.
+    pub writes: u64 = 0
+    pub tab: u64 = TAB_CENTER
+    pub modal: Modal = .None
+    pub repo: Repo = Repo {}
+    pub changes: Vec<Change> = []
+    pub scripts: u64 = 0
+    pub bundles: Vec<Bundle> = []
+    pub plugins: Vec<Plugin> = []
+    pub config_error: str = ""
+    pub chezmoi_error: str = ""
+    /// The edited commit subject; until the user types, the suggestion is used.
+    pub message: Option<str> = .None
+    pub run: Run = Run {}
+    pub selected: u64 = 0
+    pub diff_page: u64 = 0
+    /// The step whose log is open.
+    pub log_step: Option<u64> = .None
+    pub log_page: u64 = 0
+    /// A log to hand to the desktop's own viewer.
+    pub open_path: Option<str> = .None
+    pub glide: Option<Glide> = .None
+    /// Whether the selected row has to be scrolled into view.
+    pub reveal: bool = false
+    pub wants_refresh: bool = false
+    /// Whether a snapshot is being read beside the window, and whether one has ever arrived.
+    pub loading: bool = false
+    pub loaded: bool = false
+}
+
+/// Everything `scan.blood` reads from the machine. It is built away from the window's thread.
+pub struct Snapshot {
+    pub repo: Repo = Repo {}
+    pub changes: Vec<Change> = []
+    pub scripts: u64 = 0
+    pub bundles: Vec<Bundle> = []
+    pub plugins: Vec<Plugin> = []
+    pub config_error: str = ""
+    pub chezmoi_error: str = ""
+}
+
+priv fn same_paths(a: Vec<RepoFile>, b: Vec<RepoFile>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].path != b[i].path || a[i].added != b[i].added || a[i].deleted != b[i].deleted { return false }
+    }
+    true
+}
+
+/// Identifies a row of the file list across snapshots.
+priv fn State.row_key(s: State, ix: u64) -> str {
+    if ix < s.changes.len() { return s.changes[ix].from.clone() }
+    let at = ix - s.changes.len()
+    if at < s.repo.files.len() { "git:${s.repo.files[at].path}" } else { "" }
+}
+
+/// Shows a snapshot, keeping the ticks and the selected file.
+pub fn State.apply(mut s: State, move next: Snapshot) {
+    let chosen = s.row_key(s.selected)
+    let Snapshot { repo, changes, scripts, bundles, plugins, config_error, chezmoi_error } = move next
+    // A typed subject describes the files it was typed for.
+    if !same_paths(s.repo.files, repo.files) { s.message = .None }
+    let fresh = changes
+    for i in 0..fresh.len() {
+        // New changes start ticked: the dialog still lists them before anything is written.
+        let picked = true
+        for c in s.changes {
+            if c.from == fresh[i].from { picked = c.picked }
+        }
+        fresh[i].picked = picked && fresh[i].origin.can_adopt()
+    }
+    s.repo = repo
+    s.changes = fresh
+    s.scripts = scripts
+    s.bundles = bundles
+    s.plugins = plugins
+    s.config_error = config_error
+    s.chezmoi_error = chezmoi_error
+    s.loaded = true
+    let row: u64 = 0
+    for i in 0..s.rows() {
+        if s.row_key(i) == chosen { row = i }
+    }
+    if s.row_key(row) != chosen { s.diff_page = 0 }
+    s.selected = row
+}
+
+/// Shows the repository right after this window wrote `path` in it, without waiting for chezmoi, and
+/// leaves that file selected for the diff.
+pub fn State.show_write(mut s: State, move repo: Repo, path: str) {
+    s.writes += 1
+    s.wants_refresh = true
+    if !repo.error.is_empty() { return }
+    if !same_paths(s.repo.files, repo.files) { s.message = .None }
+    let remote = s.repo.remote.clone()
+    s.repo = repo
+    s.repo.remote = remote
+    for i in 0..s.repo.files.len() {
+        if s.repo.files[i].path == path {
+            s.selected = s.changes.len() + i
+            s.diff_page = 0
+        }
+    }
+    s.selected = std.num.min(s.selected, s.rows().saturating_sub(1))
+}
+
+pub fn State.picked(s: State) -> u64 {
+    let n: u64 = 0
+    for c in s.changes {
+        if c.picked { n += 1 }
+    }
+    n
+}
+
+pub fn State.count(s: State, origin: Origin) -> u64 {
+    let n: u64 = 0
+    for c in s.changes {
+        if c.origin == origin { n += 1 }
+    }
+    n
+}
+
+pub fn State.adoptable(s: State) -> u64 { s.count(.Local) + s.count(.Palette) }
+
+/// Files edited on this machine, whether or not they can be adopted.
+pub fn State.drift(s: State) -> u64 { s.count(.Local) + s.count(.Template) + s.count(.Special) + s.count(.Removed) }
+
+/// The files a commit would hold. Changes not adopted yet are not in the repository, so they never count.
+pub fn State.commit_files(s: State) -> Vec<RepoFile> { s.repo.files.clone() }
+
+pub fn State.subject(s: State) -> str {
+    if s.message is .Some(text) { return text.clone() }
+    suggest_commit(s.commit_files())
+}
+
+/// The branch a commit lands on: a new one when the current branch is protected.
+pub fn State.ship_branch(s: State) -> str {
+    if !is_protected(s.repo.branch) { return s.repo.branch.clone() }
+    if s.repo.files.is_empty() { return branch_for(s.repo.summary) }
+    branch_for(s.subject())
+}
+
+/// `dotf up` only deploys a clean `main`; anything else applies what is already on disk.
+pub fn State.full_update(s: State) -> bool { s.repo.branch == "main" && s.repo.files.is_empty() }
+
+pub fn State.has_conflicts(s: State) -> bool {
+    for f in s.repo.files {
+        if f.xy.contains("U") || f.xy == "AA" || f.xy == "DD" { return true }
+    }
+    false
+}
+
+/// Why there is nothing to publish, or "" when the button can open its dialog.
+pub fn State.ship_problem(s: State) -> str {
+    if !s.repo.error.is_empty() { return "Could not read the repository" }
+    if s.has_conflicts() { return "There are unresolved Git conflicts" }
+    if s.repo.branch.is_empty() { return "Detached HEAD: switch to a branch" }
+    if s.repo.files.is_empty() && s.repo.ahead == 0 { return "Nothing to push yet" }
+    ""
+}
+
+/// Whether an action may open its dialog; its button and its key both follow this.
+pub fn State.can_ask(s: State, modal: Modal) -> bool {
+    if s.run.active || !s.loaded || !s.repo.error.is_empty() { return false }
+    match modal {
+        .None => false
+        // Both write Noctalia's configuration.
+        .Update => !s.look.busy
+        .Adopt => s.picked() > 0
+        .Ship => s.ship_problem().is_empty()
+    }
+}
+
+/// Whether the reviewed commit can go out as it is.
+pub fn State.can_ship(s: State, push: bool) -> bool {
+    if !s.ship_problem().is_empty() || (push && s.repo.remote.is_empty()) { return false }
+    s.repo.files.is_empty() || commit_problem(s.subject()).is_empty()
+}
+
+/// What publishing leaves behind when a protected branch has commits of its own, or "".
+pub fn State.ahead_notice(s: State) -> str {
+    if s.repo.ahead == 0 || !is_protected(s.repo.branch) { return "" }
+    let b = s.repo.branch
+    let n = if s.repo.ahead == 1 { "1 commit" } else { "${s.repo.ahead} commits" }
+    "The new branch will include $n not yet pushed from $b. Your local $b will stay $n ahead of origin/$b until the pull request is merged."
+}
+
+@derive(Copy, Eq, Show)
+pub enum Next { Nothing, Adopt, Ship, Update }
+
+/// The one action the window recommends now: collect, then publish, then update.
+pub fn State.next_step(s: State) -> Next {
+    if !s.loaded || s.run.active || !s.repo.error.is_empty() { return .Nothing }
+    if s.picked() > 0 { return .Adopt }
+    if s.ship_problem().is_empty() { return .Ship }
+    // chezmoi stops on files edited here, so updating is not the way forward until they are solved.
+    if s.has_conflicts() || !s.chezmoi_error.is_empty() || s.drift() > 0 { return .Nothing }
+    if s.repo.behind > 0 || s.count(.Incoming) > 0 { return .Update }
+    .Nothing
+}
+
+/// Whether the last run created a commit.
+pub fn State.committed(s: State) -> bool {
+    for step in s.run.steps {
+        if step.task is .Exec { argv } {
+            if argv.len() > 1 && argv[1] == "commit" && step.state == .Ok { return true }
+        }
+    }
+    false
+}
+
+// ---- Plans ----
+
+priv fn exec(label: str, argv: Vec<str>) -> Step { Step { label: label.clone(), task: .Exec { argv: argv.clone() } } }
+
+priv fn check(label: str, argv: Vec<str>) -> Step { Step { soft: true, ..exec(label, argv) } }
+
+/// The steps of `dotf up`, split so each one reports on its own. chezmoi's AI script runs inside
+/// `apply`; `ai-check` only verifies its result.
+pub fn plan_update(full: bool) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    if full {
+        steps.push(exec("Fetch updates from origin", ["git", "fetch", "--prune", "origin"]))
+        steps.push(exec("Fast-forward main", ["git", "pull", "--ff-only"]))
+    }
+    // Without a terminal chezmoi cannot ask, so a file edited on this machine must stop it.
+    steps.push(exec("Apply with chezmoi", ["chezmoi", "apply", "--no-tty", "--error-on-conflict"]))
+    steps.push(check("Verify the AI layer", ["just", "ai-check"]))
+    steps.push(check("Check system health", ["dotf", "doctor"]))
+    steps
+}
+
+/// Backs up every file it replaces, takes adopted palettes out of the pending folder and stops if the reviewed content changed meanwhile.
+pub fn plan_adopt(changes: Vec<Change>) -> Vec<Step> {
+    let seen: Vec<Reviewed> = []
+    let saved: Vec<str> = []
+    let writes: Vec<Step> = []
+    for c in changes {
+        if !c.picked || !c.origin.can_adopt() { continue }
+        seen.push(Reviewed { path: c.from.clone(), bytes: c.seen.clone() })
+        if c.replaces { saved.push(c.to.clone()) }
+        if c.origin == .Palette {
+            writes.push(Step { label: "Save ${base_name(c.to)}", task: .Save { file: Reviewed { path: c.to.clone(), bytes: c.seen.clone() } } })
+            // Left there, it would look pending again as soon as Git's copy is edited.
+            writes.push(Step { label: "Archive ${base_name(c.from)}", soft: true, task: .Archive { file: Reviewed { path: c.from.clone(), bytes: c.seen.clone() }, saved: c.to.clone() } })
+        } else {
+            writes.push(exec("Adopt ${c.title}", ["chezmoi", "re-add", "--no-tty", "--", c.from.clone()]))
+        }
+    }
+    if writes.is_empty() { return [] }
+    let steps: Vec<Step> = [Step { label: "Check that nothing changed", task: .Unchanged { files: seen } }]
+    if !saved.is_empty() { steps.push(Step { label: "Back up replaced files", task: .Backup { paths: saved } }) }
+    steps.append_move(move writes)
+    steps
+}
+
+/// Commits exactly the reviewed files, and never on a protected branch.
+pub fn plan_ship(repo: Repo, subject: str, branch: str, push: bool) -> Vec<Step> {
+    let steps: Vec<Step> = [Step { label: "Check that nothing changed", task: .SameRepo { head: repo.head.clone(), files: repo.files.clone() } }]
+    if branch != repo.branch { steps.push(exec("Create branch $branch", ["git", "switch", "-c", branch.clone()])) }
+    if !repo.files.is_empty() {
+        let add: Vec<str> = ["git", "--literal-pathspecs", "add", "-A", "--"]
+        let pending = false
+        for f in repo.files {
+            if f.unstaged {
+                add.push(f.path.clone())
+                pending = true
+            }
+        }
+        if pending { steps.push(exec("Stage files (${repo.files.len()})", add)) }
+        steps.push(exec("Create commit", ["git", "commit", "-m", subject.clone()]))
+    }
+    if push { steps.push(exec("Push to origin", ["git", "push", "-u", "origin", "HEAD:refs/heads/$branch"])) }
+    steps
+}
+
+priv fn State.start(mut s: State, title: str, steps: Vec<Step>) {
+    s.modal = .None
+    if s.run.active || steps.is_empty() { return }
+    s.run = Run { title: title.clone(), steps: steps.clone(), active: true }
+    s.log_step = .None
+    s.tab = TAB_CENTER
+}
+
+/// Number of rows in the file list: incoming changes first, then repository files.
+pub fn State.rows(s: State) -> u64 { s.changes.len() + s.repo.files.len() }
+
+/// How many rows of the file list the current screen shows.
+pub fn State.list_len(s: State) -> u64 {
+    if s.tab == TAB_DIFF { return s.rows() }
+    if s.tab == TAB_CENTER && s.log_step.is_none() { s.changes.len() } else { 0 }
+}
+
+/// The selected row, when this screen shows it.
+pub fn State.cursor(s: State) -> Option<u64> { if s.selected < s.list_len() { .Some(s.selected) } else { .None } }
+
+priv fn State.jump(mut s: State, to: Jump) {
+    let n = s.list_len()
+    if n == 0 { return }
+    let last = n - 1
+    let next = match to {
+        .First => 0
+        .Last => last
+        .By(by) => match s.cursor() {
+            .None => if by > 0 { 0 } else { last }
+            .Some(at) => std.num.min(std.num.max(at.to_i64() + by, 0), last.to_i64()).to_u64()
+        }
+    }
+    if next != s.selected { s.diff_page = 0 }
+    s.selected = next
+    s.reveal = true
+}
+
+priv fn State.toggle(mut s: State, ix: u64) {
+    if ix < s.changes.len() && s.changes[ix].origin.can_adopt() { s.changes[ix].picked = !s.changes[ix].picked }
+}
+
+/// Changes the page of the text on screen: the open log, or the diff.
+pub fn State.turn_to(mut s: State, page: u64) {
+    if s.tab == TAB_CENTER { s.log_page = page }
+    if s.tab == TAB_DIFF { s.diff_page = page }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Tab(i) => {
+            s.tab = i
+            s.glide = .None
+            s.reveal = i == TAB_DIFF && s.rows() > 0
+            // A field left half typed shows its color again.
+            if i != TAB_LOOK { s.look.reduce(.LeaveHex) }
+            // Left on the tab, the focus would take the Space and Enter meant for the selected row.
+            cmds.focus(ui.Id.none())
+        }
+        .Refresh => s.wants_refresh = true
+        .Pick(i) => {
+            s.toggle(i)
+            s.selected = i
+            s.diff_page = 0
+        }
+        .PickAll => {
+            let all = s.picked() == s.adoptable()
+            for i in 0..s.changes.len() { s.changes[i].picked = !all && s.changes[i].origin.can_adopt() }
+        }
+        .Select(i) => {
+            s.selected = i
+            s.diff_page = 0
+            s.tab = TAB_DIFF
+            s.reveal = true
+            cmds.focus(ui.Id.none())
+        }
+        .DiffPage(i) => s.diff_page = i
+        .ShowLog(i) => {
+            if i < s.run.steps.len() {
+                s.log_step = .Some(i)
+                s.log_page = 0
+            }
+        }
+        .LogPage(i) => s.log_page = i
+        .HideLog => s.log_step = .None
+        .OpenLog => {
+            if s.log_step is .Some(i) {
+                if !s.run.steps[i].log_path.is_empty() { s.open_path = .Some(s.run.steps[i].log_path.clone()) }
+            }
+        }
+        .Message(text) => s.message = .Some(text.clone())
+        .Ask(modal) => {
+            if s.can_ask(modal) {
+                s.modal = modal
+                s.glide = .None
+            }
+        }
+        .Close => if s.modal == .None { s.log_step = .None } else { s.modal = .None }
+        .ConfirmUpdate => {
+            if s.modal == .Update { s.start("Update", plan_update(s.full_update())) }
+        }
+        .ConfirmAdopt => {
+            if s.modal == .Adopt { s.start("Collect changes", plan_adopt(s.changes)) }
+        }
+        .ConfirmShip { push } => {
+            if s.modal == .Ship && s.can_ship(push) {
+                s.start(if push { "Push" } else { "Commit" }, plan_ship(s.repo, s.subject(), s.ship_branch(), push))
+            }
+        }
+        .RunCheck => s.start("Simulation", [check("Full simulation", ["just", "check"])])
+        .RunDoctor => s.start("Health check", [check("dotf doctor", ["dotf", "doctor"])])
+        .Move(to) => {
+            s.jump(to)
+            cmds.focus(ui.Id.none())
+        }
+        .PickSelected => if s.cursor() is .Some(i) { s.toggle(i) }
+        .OpenSelected => {
+            if s.tab == TAB_CENTER && s.cursor() is .Some(_) {
+                s.tab = TAB_DIFF
+                s.diff_page = 0
+                s.reveal = true
+            }
+        }
+        .Scroll(glide) => {
+            let page = match glide.reach {
+                .Start => 0
+                .End => glide.pages.saturating_sub(1)
+                _ => glide.page
+            }
+            if page != glide.page { s.turn_to(page) }
+            s.glide = .Some(Glide { page, ..glide })
+        }
+        .LeaveField => cmds.focus(ui.Id.none())
+        .Look(m) => update_look(mut s.look, m, mut cmds)
+        .Do(errand) => s.errand = .Some(errand)
+        .Ignore => {}
+        .Quit => cmds.quit()
+    }
+    move cmds
+}

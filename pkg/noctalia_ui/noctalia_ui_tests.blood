@@ -1,0 +1,92 @@
+namespace noctalia_ui
+
+@derive(Copy, Eq, Show)
+enum Msg { Ctrl, CtrlShift, Bracket, Slash }
+
+struct Log { got: Vec<Msg> = [] }
+
+priv fn draw(_s: Log, mut v: ui.View<Msg>) {
+    bind_ctrl(mut v, 'd', .Ctrl)
+    bind_ctrl_shift(mut v, 'v', .CtrlShift)
+    bind_ctrl_shift(mut v, ']', .Bracket)
+    bind_slash(mut v, .Slash)
+}
+
+priv fn on(mut s: Log, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.got.push(move msg)
+    cmds
+}
+
+/// What pressing `ch` with `mods` sends.
+priv fn press(ch: u32, mods: ui.Mods) -> Vec<Msg> {
+    let s = Log {}
+    let w = ui.Scene.new<Msg>(200.0, 100.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch }, mods }, draw, on)
+    s.got
+}
+
+test "window_theme follows the palette's surface" {
+    assert window_theme(cachy_kit.Palette {}) is .Dark
+    assert window_theme(cachy_kit.Palette { is_light: true }) is .Light
+}
+
+test "bind_ctrl answers to both spellings of Ctrl and to nothing else" {
+    assert press('d', ui.Mods { cmd: true }) == [Msg.Ctrl]
+    assert press('d', ui.Mods { ctrl: true }) == [Msg.Ctrl]
+    for mods in [ui.Mods {}, ui.Mods { opt: true }, ui.Mods { cmd: true, shift: true }] {
+        assert press('d', mods).is_empty()
+    }
+}
+
+test "bind_ctrl_shift takes the letter in either case and needs Shift" {
+    for mods in [ui.Mods { cmd: true, shift: true }, ui.Mods { ctrl: true, shift: true }] {
+        assert press('v', mods) == [Msg.CtrlShift]
+        assert press('V', mods) == [Msg.CtrlShift]
+        assert press(']', mods) == [Msg.Bracket]
+    }
+    assert press('v', ui.Mods { cmd: true }).is_empty()
+    assert press('V', ui.Mods { shift: true }).is_empty()
+}
+
+test "bind_slash works with and without Shift" {
+    assert press('/', ui.Mods {}) == [Msg.Slash]
+    assert press('/', ui.Mods { shift: true }) == [Msg.Slash]
+    assert press('/', ui.Mods { cmd: true }).is_empty()
+}
+
+test "the face slots stay clear of the toolkit's own" {
+    let faces: [u8; 5] = [FACE_BODY, FACE_STRONG, FACE_TITLE, FACE_DIGITS, FACE_ICON]
+    for i in 0..faces.len {
+        assert faces[i] == 16 + i.to_u8()
+        assert faces[i] >= ui.FACE_USER
+    }
+}
+
+const ICONS: [str; 59] = [
+    ICON_MIC, ICON_DEBUG_STOP, ICON_SEND, ICON_COPY, ICON_CLIPPY
+    ICON_TRASH, ICON_DISCARD, ICON_REFRESH, ICON_SEARCH, ICON_DASHBOARD
+    ICON_RECORD_KEYS, ICON_KEYBOARD, ICON_LAYERS, ICON_WORKTREE, ICON_GIT_BRANCH
+    ICON_DIFF, ICON_GITHUB, ICON_FOLDER, ICON_VM, ICON_SYNC
+    ICON_CLOUD_DOWNLOAD, ICON_CLOUD_UPLOAD, ICON_SYMBOL_COLOR, ICON_LAYOUT, ICON_EXPORT
+    ICON_CHECK, ICON_DEVICE_CAMERA, ICON_FILE_MEDIA, ICON_FILE_CODE, ICON_EDIT
+    ICON_TERMINAL, ICON_WINDOW, ICON_PACKAGE, ICON_UNMUTE, ICON_PLUG
+    ICON_LINK_EXTERNAL, ICON_TARGET, ICON_EYE, ICON_ARROW_SWAP, ICON_PULSE
+    ICON_BEAKER, ICON_SUN, ICON_MOON, ICON_GLOBE, ICON_SPARKLE
+    ICON_CHIP, ICON_DEBUG_RESTART, ICON_SKIP, ICON_FLAME, ICON_HISTORY
+    ICON_WARNING, ICON_ERROR, ICON_CLOSE, ICON_CHEVRON_RIGHT, ICON_CHEVRON_DOWN
+    ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_ARROW_DOWN, ICON_ARROW_UP
+]
+
+test "every icon is one distinct private-use glyph" {
+    let seen: std.Set<str> = std.Set.new()
+    for icon in ICONS {
+        assert !icon.is_empty()
+        let d = std.text.decode_char(icon, 0)
+        let ch: u32 = d.c
+        assert ch >= 0xe000 && ch <= 0xf8ff
+        assert icon.len() == 3
+        assert seen.insert(icon.clone())
+    }
+}

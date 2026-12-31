@@ -1,0 +1,482 @@
+namespace hyper_wheel
+
+const SAMPLE: str = """
+[[action]]
+label = "Jarvis Voice"
+description = "Talk to T3 Code"
+command = ["/opt/agent-hub"]
+
+[[action]]
+label = "Command Center"
+description = "AI, focus mode, audio & ports"
+command = ["cockpit"]
+
+[[action]]
+label = "Focus Mode"
+description = "Silence notifications"
+command = ["desktop-focus-mode", "toggle"]
+
+[[action]]
+label = "Themes"
+description = "Noctalia Studio (palettes)"
+command = ["studio"]
+"""
+
+priv fn sample() -> State fails { BadConfig } { State.new(parse_actions(SAMPLE)?, cachy_kit.Palette {}) }
+
+priv fn bundled() -> State fails { BadConfig } { State.new(parse_actions(DEFAULT_CONFIG)?, cachy_kit.Palette {}) }
+
+/// A scene over the real view, focused as the window loop leaves it.
+priv fn scene(mut s: State) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(4096, PANEL_W, PANEL_H)
+    w.prefer(.Instant)
+    // Input is routed against the last drawn frame.
+    let _ = w.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: wheel_id() }, draw, on)
+    w
+}
+
+priv fn reason_of(text: str) -> str {
+    let _ = parse_actions(text) catch { BadConfig { reason } => return reason }
+    ""
+}
+
+test "wheel.toml keeps order, text and arguments" {
+    let actions = parse_actions(SAMPLE)?
+    assert actions.len() == 4
+    assert actions[0].label == "Jarvis Voice"
+    assert actions[1].description == "AI, focus mode, audio & ports"
+    assert actions[2].command == ["desktop-focus-mode", "toggle"]
+}
+
+/// The wheel in clockwise order: label, program, icon and description.
+const WHEEL: [(str, str, str, str); 8] = [
+    ("Agent Hub", "agent-hub", noctalia_ui.ICON_MIC, "Voice, T3 threads & worktrees")
+    ("Cockpit", "cachy-cockpit", noctalia_ui.ICON_DASHBOARD, "AI, quotas, focus, scanout, audio & ports")
+    ("Keybinds", "keybind-hud", noctalia_ui.ICON_SEARCH, "Searchable & runnable keybind HUD")
+    ("Context Deck", "context-deck", noctalia_ui.ICON_LAYERS, "Screenshots & snippets for AI")
+    ("Dotf Studio", "dotf-studio", noctalia_ui.ICON_SYNC, "Palettes, contrast & dotfiles")
+    ("Blood Type", "blood-type", noctalia_ui.ICON_KEYBOARD, "ANSI US, code & Vim typing")
+    ("Clip Vault", "clip-vault", noctalia_ui.ICON_CLIPPY, "Snippets & live clipboard transforms")
+    ("Desk Pad", "desk-pad", noctalia_ui.ICON_EDIT, "Floating scratchpad & exact calc")
+]
+
+/// The file of the repository, from the workspace root or from the package.
+priv fn bundled_file() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let from_root = "apps/hyper-wheel/wheel.toml"
+    std.sys.Fs.read_text(if std.sys.Fs.exists(from_root)? { from_root } else { "wheel.toml" })?
+}
+
+test "the built-in actions are those of wheel.toml" {
+    provide { std.sys.Host } {
+        assert DEFAULT_CONFIG.trim() == bundled_file()?.trim()
+    }
+}
+
+test "wheel.toml and the built-in actions are the eight programs of the suite, toggled" {
+    provide { std.sys.Host } {
+        for text in [bundled_file()?, DEFAULT_CONFIG.clone()] {
+            let actions = parse_actions(text)?
+            assert actions.len() == WHEEL.len()
+            for i in 0..WHEEL.len() {
+                let (label, program, icon, description) = WHEEL[i]
+                assert actions[i].label == label
+                assert actions[i].description == description
+                assert actions[i].command == [program.clone(), "--toggle"]
+                assert action_icon(actions[i].command) == icon
+            }
+        }
+    }
+}
+
+test "without a wheel.toml on disk the built-in actions load" {
+    provide { std.sys.MemFs } {
+        let none = cachy_kit.Palette {}
+        let s = load_from(["/home/x/wheel.toml", "/bin/wheel.toml"], none)?
+        assert s.actions.len() == 8
+        assert s.notice.is_empty()
+        std.sys.Fs.make_dir_all("/home/x")?
+        std.sys.write_text("/home/x/wheel.toml", "nope")?
+        let broken = load_from(["/home/x/wheel.toml"], none)?
+        assert broken.actions.len() == 8
+        assert broken.notice.starts_with("wheel.toml: ")
+        std.sys.write_text("/home/x/wheel.toml", SAMPLE)?
+        assert load_from(["/home/x/wheel.toml"], none)?.actions.len() == 4
+    }
+}
+
+priv fn put_program(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    // Only its mode matters; nothing here runs it.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    std.sys.Fs.close(move fd)?
+}
+
+test "suite programs resolve to installed, then sibling, then PATH" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hyper-wheel")?
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        let home = "$root/home"
+        let exe = "$root/suite/hyper-wheel/hyper-wheel"
+        for (_, app, _, _) in WHEEL {
+            let sibling = "$root/suite/$app/$app"
+            let installed = "$home/.local/bin/$app"
+            // Neither copy exists yet, so only `PATH` is left: the same answer or a named error.
+            match std.sys.which(app, .BinaryOnly) {
+                .Some(path) => { assert resolve_command([app.clone(), "--toggle"], home, exe)? == [path, "--toggle"] }
+                .None => {
+                    let missing = ""
+                    let _ = resolve_command([app.clone(), "--toggle"], home, exe) catch {
+                        MissingApp { app: said } => {
+                            missing = said
+                            Vec.new<str>()
+                        }
+                    }
+                    assert missing == app
+                }
+            }
+            put_program(sibling)?
+            assert resolve_command([app.clone(), "--toggle"], home, exe)? == [sibling.clone(), "--toggle"]
+            assert resolve_command(["ghostty", "-e", app.clone()], home, exe)? == ["ghostty", "-e", sibling]
+            put_program(installed)?
+            assert resolve_command([app.clone(), "--toggle"], home, exe)? == [installed, "--toggle"]
+            assert resolve_command(["notify-send", app.clone()], home, exe)? == ["notify-send", app.clone()]
+        }
+        // Programs outside the suite are left for `PATH`.
+        assert resolve_command(["sh", "--toggle"], home, exe)? == ["sh", "--toggle"]
+        assert cachy_kit.find_app("sh", home, exe) == std.sys.which("sh", .BinaryOnly)
+    }
+}
+
+test "the command line takes --toggle and --window in any order" {
+    let none: [str; 0] = []
+    assert parse_args(none) == .Some(.Open { standard: false, toggle: false })
+    assert parse_args(["--toggle"]) == .Some(.Open { standard: false, toggle: true })
+    assert parse_args(["--window"]) == .Some(.Open { standard: true, toggle: false })
+    assert parse_args(["--window", "--toggle"]) == .Some(.Open { standard: true, toggle: true })
+    assert parse_args(["--toggle", "--window"]) == .Some(.Open { standard: true, toggle: true })
+    assert parse_args(["--toggle", "--help"]) == .Some(.Help)
+}
+
+test "the command line takes a screenshot path and filter, and nothing unknown" {
+    assert parse_args(["--screenshot", "a.png"]) == .Some(.Screenshot { path: "a.png", query: "" })
+    assert parse_args(["--screenshot", "a.png", "voice"]) == .Some(.Screenshot { path: "a.png", query: "voice" })
+    assert parse_args(["--screenshot"]).is_none()
+    assert parse_args(["--screenshot", "--toggle"]).is_none()
+    assert parse_args(["--screenshot", "a.png", "voice", "x"]).is_none()
+    assert parse_args(["--toggle", "--screenshot", "a.png"]).is_none()
+    assert parse_args(["toggle"]).is_none()
+}
+
+test "an invalid wheel.toml says what is wrong" {
+    assert reason_of("") == "no [[action]] defined"
+    assert reason_of("[[action]]\nlabel = ").starts_with("line 2: ")
+    assert reason_of("[[action]]\ncommand = [\"x\"]") == "action 1 has no \"label\""
+    assert reason_of("[[action]]\nlabel = \"x\"") == "action 1 has no \"command\""
+    assert reason_of("[[action]]\nlabel = \"x\"\ncommand = [1]") == "action 1 has a \"command\" with non-text values"
+    let nine = ""
+    for _ in 0..9 { nine.push("[[action]]\nlabel = \"x\"\ncommand = [\"x\"]\n") }
+    assert reason_of(nine) == "more than 8 actions defined"
+}
+
+test "every slice center maps back to its slice" {
+    for n in 1..=8 {
+        for i in 0..n {
+            let at = polar(LABEL_R, slice_angle(i.to_f32(), n))
+            assert slice_at(at.x, at.y, n) == .Some(i)
+        }
+    }
+}
+
+test "slice borders, core and outside" {
+    let edge = std.f32.TAU / 16.0
+    let before = polar(200.0, slice_angle(0.0, 8) + edge - 0.01)
+    let after = polar(200.0, slice_angle(0.0, 8) + edge + 0.01)
+    assert slice_at(before.x, before.y, 8) == .Some(0)
+    assert slice_at(after.x, after.y, 8) == .Some(1)
+    assert slice_at(CENTER_X, CENTER_Y, 8) == .None
+    assert slice_at(CENTER_X, 0.0, 8) == .Some(0)
+    assert !in_ring(CENTER_X, 0.0)
+    assert in_ring(CENTER_X, CENTER_Y - 200.0)
+}
+
+test "the marker takes the shorter way round" {
+    assert shortest_turn(0, 7, 8) == -1.0
+    assert shortest_turn(7, 0, 8) == 1.0
+    assert shortest_turn(1, 4, 8) == 3.0
+    let s = sample()?
+    s.select(3)
+    assert s.turn == -1.0
+}
+
+test "the filter prefers literal matches and falls back to loose ones" {
+    let s = sample()?
+    s.query = "audio"
+    s.refilter()
+    assert s.matches == [false, true, false, false]
+    assert s.selected == 1
+    s.query = "tms"
+    s.refilter()
+    assert s.matches[3]
+    assert s.selected == 3
+    s.query = "zzzz"
+    s.refilter()
+    assert s.match_count() == 0
+}
+
+test "typing on the wheel filters, and Escape clears before closing" {
+    let s = sample()?
+    let w = scene(mut s)
+    w.input_with(mut s, .Commit { text: "fo" }, draw, on)
+    w.input_with(mut s, .Commit { text: "cú" }, draw, on)
+    assert s.query == "focú"
+    w.input_with(mut s, .Key { key: .Backspace }, draw, on)
+    assert s.query == "foc"
+    assert s.selected == 2
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert s.query.is_empty()
+    assert !w.quit
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert w.quit
+    assert s.launch.is_none()
+}
+
+test "every letter filters from the first one" {
+    let words: [(str, str); 14] = [
+        ("hud", "Keybinds"), ("ai", "Cockpit"), ("threads", "Agent Hub"), ("voice", "Agent Hub")
+        ("vim", "Blood Type"), ("palettes", "Dotf Studio"), ("clip", "Clip Vault"), ("calc", "Desk Pad")
+        ("cachy", "Cockpit"), ("desk-pad", "Desk Pad")
+        ("h", ""), ("j", ""), ("k", ""), ("l", "")
+    ]
+    for (word, label) in words {
+        let s = bundled()?
+        let w = scene(mut s)
+        for i in 0..word.len() {
+            let letter: view str = word[i..i + 1]
+            w.input_with(mut s, .Commit { text: letter.to_owned() }, draw, on)
+        }
+        assert s.query == word
+        assert s.launch.is_none()
+        if !label.is_empty() { assert s.actions[s.selected].label == label }
+    }
+}
+
+test "the filter puts words before fragments and labels before descriptions" {
+    let actions = parse_actions(DEFAULT_CONFIG)?
+    // "ANSI" starts with it; "scanout" and "transforms" only contain it.
+    let an = find_actions(actions, "AN")
+    assert an.matches == [false, true, false, false, false, true, true, false]
+    assert an.best == .Some(5)
+    let loose = find_actions(actions, "dtfls")
+    assert loose.best == .Some(4)
+    assert loose.matches[4]
+    assert find_actions(actions, "zzzz").best.is_none()
+}
+
+test "the filter finds program names, below labels and descriptions" {
+    let actions = parse_actions(DEFAULT_CONFIG)?
+    let programs: [(str, u64); 4] = [("cockpit", 1), ("cachy-cockpit", 1), ("keybind-hud", 2), ("desk-pad", 7)]
+    for (query, slice) in programs {
+        let found = find_actions(actions, query)
+        assert found.best == .Some(slice)
+        for i in 0..actions.len() { assert found.matches[i] == (i == slice) }
+    }
+    // Folders and arguments are not program names.
+    let terminal = parse_actions("[[action]]\nlabel = \"x\"\ncommand = [\"/opt/bin/ghostty\", \"-e\", \"btop\", \"--toggle\"]")?
+    assert find_actions(terminal, "ghostty").best == .Some(0)
+    assert find_actions(terminal, "btop").best == .Some(0)
+    assert find_actions(terminal, "opt").best.is_none()
+    assert find_actions(terminal, "toggle").best.is_none()
+    // The weaker field comes first and starts a word, so only the weights can put it last.
+    let ranked = parse_actions("""
+[[action]]
+label = "One"
+command = ["note"]
+
+[[action]]
+label = "Two"
+description = "Keynotes"
+command = ["note"]
+
+[[action]]
+label = "Three"
+description = "Note"
+command = ["note"]
+
+[[action]]
+label = "Footnotes"
+command = ["x"]
+""")?
+    let note = find_actions(ranked, "note")
+    assert note.matches == [true, true, true, true]
+    assert note.best == .Some(3)
+    let _ = ranked.pop()?
+    assert find_actions(ranked, "note").best == .Some(2)
+    let _ = ranked.pop()?
+    assert find_actions(ranked, "note").best == .Some(1)
+}
+
+test "the filter ignores accents in custom labels" {
+    let actions = parse_actions("[[action]]\nlabel = \"Café\"\ncommand = [\"x\"]")?
+    assert find_actions(actions, "cafe").best == .Some(0)
+    assert find_actions(actions, "CAFÉ").best == .Some(0)
+}
+
+test "the core counts matches in plain English" {
+    assert match_text(0) == "No matches"
+    assert match_text(1) == "1 match"
+    assert match_text(3) == "3 matches"
+}
+
+test "the eight suite icons are distinct" {
+    for i in 0..SUITE_ICONS.len() {
+        for k in 0..i { assert SUITE_ICONS[i] != SUITE_ICONS[k] }
+    }
+}
+
+test "arrows and Tab move" {
+    let s = sample()?
+    let w = scene(mut s)
+    let shift = ui.Mods { shift: true }
+    let moves: [(ui.KeyIn, ui.Mods, u64); 8] = [
+        (.Right, ui.Mods {}, 1), (.Down, ui.Mods {}, 2), (.Left, ui.Mods {}, 1), (.Up, ui.Mods {}, 0)
+        (.Tab, ui.Mods {}, 1), (.Tab, shift, 0), (.Tab, shift, 3), (.Tab, ui.Mods {}, 0)
+    ]
+    for (key, mods, want) in moves {
+        w.input_with(mut s, .Key { key, mods }, draw, on)
+        assert s.selected == want
+    }
+    assert s.query.is_empty()
+    assert s.launch.is_none()
+}
+
+test "Ctrl+hjkl and Ctrl+np move, as Linux and as macOS report Ctrl" {
+    for ctrl in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+        let s = sample()?
+        let w = scene(mut s)
+        let moves: [(u32, u64); 6] = [('l', 1), ('j', 2), ('n', 3), ('p', 2), ('h', 1), ('k', 0)]
+        for (ch, want) in moves {
+            w.input_with(mut s, .Key { key: .Char { ch }, mods: ctrl }, draw, on)
+            assert s.selected == want
+        }
+        assert s.query.is_empty()
+        assert s.launch.is_none()
+    }
+}
+
+test "with a filter, Ctrl+n only visits matches" {
+    let s = sample()?
+    let w = scene(mut s)
+    s.query = "focus"
+    s.refilter()
+    assert s.matches == [false, true, true, false]
+    let first = s.selected
+    let ctrl = ui.Mods { cmd: true }
+    w.input_with(mut s, .Key { key: .Char { ch: 'n' }, mods: ctrl }, draw, on)
+    assert s.selected == 3 - first
+    w.input_with(mut s, .Key { key: .Char { ch: 'n' }, mods: ctrl }, draw, on)
+    assert s.selected == first
+    assert s.query == "focus"
+}
+
+test "Space launches the selection, with or without a filter" {
+    let s = sample()?
+    let w = scene(mut s)
+    w.input_with(mut s, .Key { key: .Right }, draw, on)
+    w.input_with(mut s, .Key { key: .Space }, draw, on)
+    assert s.launch == .Some(1)
+    s.launch = .None
+    w.input_with(mut s, .Commit { text: "themes" }, draw, on)
+    w.input_with(mut s, .Commit { text: " " }, draw, on)
+    assert s.query == "themes"
+    assert s.launch == .Some(3)
+    s.launch = .None
+    w.input_with(mut s, .Commit { text: "zzzz" }, draw, on)
+    w.input_with(mut s, .Key { key: .Space }, draw, on)
+    assert s.launch.is_none()
+}
+
+test "each icon follows its program" {
+    assert action_icon(["/opt/agent-hub"]) == noctalia_ui.ICON_MIC
+    assert action_icon(["ghostty", "-e", "desk-pad"]) == noctalia_ui.ICON_EDIT
+    assert action_icon(["notify-send", "agent-hub"]).is_empty()
+}
+
+test "the mouse wheel and the trackpad turn the selection" {
+    let s = sample()?
+    let w = scene(mut s)
+    let at = polar(LABEL_R, 0.0)
+    w.input_with(mut s, .Wheel { x: at.x, y: at.y, dy: 120.0, notch: true }, draw, on)
+    assert s.selected == 1
+    w.input_with(mut s, .Wheel { x: CENTER_X, y: CENTER_Y, dy: -120.0, notch: true }, draw, on)
+    w.input_with(mut s, .Wheel { x: at.x, y: at.y, dy: -120.0, notch: true }, draw, on)
+    assert s.selected == 3
+    w.input_with(mut s, .Wheel { x: at.x, y: at.y, dy: 25.0, precise: true }, draw, on)
+    assert s.selected == 3
+    w.input_with(mut s, .Wheel { x: at.x, y: at.y, dy: 25.0, precise: true }, draw, on)
+    assert s.selected == 0
+    assert s.launch.is_none()
+}
+
+test "a click outside the ring acts as Escape" {
+    let s = sample()?
+    let w = scene(mut s)
+    w.input_with(mut s, .Commit { text: "focus" }, draw, on)
+    w.input_with(mut s, .Down { x: 6.0, y: 6.0 }, draw, on)
+    w.input_with(mut s, .Up { x: 6.0, y: 6.0 }, draw, on)
+    assert s.query.is_empty()
+    assert !w.quit
+    w.input_with(mut s, .Down { x: PANEL_W - 6.0, y: PANEL_H - 6.0 }, draw, on)
+    assert w.quit
+    assert s.launch.is_none()
+}
+
+test "digits launch only without a filter" {
+    let s = sample()?
+    let w = scene(mut s)
+    w.input_with(mut s, .Commit { text: "9" }, draw, on)
+    assert s.launch.is_none()
+    w.input_with(mut s, .Commit { text: "2" }, draw, on)
+    assert s.launch == .Some(1)
+    s.launch = .None
+    w.input_with(mut s, .Commit { text: "/" }, draw, on)
+    w.input_with(mut s, .Commit { text: "h" }, draw, on)
+    w.input_with(mut s, .Commit { text: "3" }, draw, on)
+    assert s.query == "/h3"
+    assert s.launch.is_none()
+}
+
+test "Enter launches the selection, never a filtered-out action" {
+    let s = sample()?
+    let w = scene(mut s)
+    w.input_with(mut s, .Commit { text: "zzzz" }, draw, on)
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.launch.is_none()
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    w.input_with(mut s, .Key { key: .Right }, draw, on)
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.launch == .Some(1)
+}
+
+test "the pointer selects by angle and clicks launch" {
+    let s = sample()?
+    let w = scene(mut s)
+    let at = polar(LABEL_R, slice_angle(2.0, 4))
+    w.input_with(mut s, .Move { x: at.x, y: at.y }, draw, on)
+    assert s.selected == 2
+    assert s.launch.is_none()
+    w.input_with(mut s, .Move { x: CENTER_X, y: CENTER_Y }, draw, on)
+    assert s.selected == 2
+    w.input_with(mut s, .Down { x: at.x, y: at.y }, draw, on)
+    assert s.launch == .Some(2)
+}
+
+test "a program that cannot start is reported" {
+    provide { std.sys.Host } {
+        for program in ["/nonexistent/hyper-wheel-test", "hyper-wheel-test-missing"] {
+            let started: Option<()> = try launch([program.clone()])
+            assert started.is_none()
+        }
+    }
+}

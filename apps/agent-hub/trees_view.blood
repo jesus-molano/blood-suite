@@ -1,0 +1,244 @@
+/// The worktrees tab: repositories on the left, and the selected one's files and diff on the right.
+namespace agent_hub
+
+const LIST_W: f32 = 272.0
+/// The right panel, after the list, the vertical rule and the gaps around it.
+const DETAIL_W: f32 = 543.0
+const MONO: f32 = 11.5
+const DIFF_LINE_H: f32 = 17.0
+/// Rows of the file strip; it follows the selected file.
+const STRIP_ROWS: u64 = 4
+/// Characters of `MONO` text that fit in a diff line, and in the path of a file row.
+const DIFF_COLS: u64 = 76
+const PATH_COLS: u64 = 68
+
+/// A row that can be selected, across its whole width.
+priv fn row_style(mut v: ui.View<Msg>, key: str, p: cachy_kit.Palette, on: bool) -> ui.StyleId {
+    let base = if on { p.hover } else { p.surface }
+    v.style(ui.Style {
+        bg: .Some(ink(base)), hover_bg: .Some(wash(base, p.on_surface, 0.05)), pressed_bg: .Some(wash(base, p.on_surface, 0.09))
+        radius: 6.0, focus_for: v.scope_id().child(key)
+    })
+}
+
+priv fn repo_row(mut v: ui.View<Msg>, s: Session, i: u64) {
+    let p = s.palette
+    let e = s.trees.repos[i]
+    let on = i == s.trees.repo
+    let broken = !e.open_error.is_empty()
+    let st = row_style(mut v, "repo", p, on)
+    v.row_at("repo", i, ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        v.on_click(.PickRepo(i))
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if e.reviewed { "Reviewed" } else { "" })
+        v.describe_label("${e.project}, ${e.branch}, ${e.breakdown()}")
+        v.col("name", ui.Box { gap: 2.0 }) { mut v =>
+            write_line(mut v, "project", e.project, 13.0, noctalia_ui.FACE_STRONG, if broken || e.needs_attention() { p.on_surface } else { p.on_surface_variant })
+            write_line(mut v, "branch", if broken { "Unreadable" } else { e.branch }, 11.5, noctalia_ui.FACE_BODY, if broken { p.error } else { p.on_surface_variant })
+        }
+        let count = e.counter()
+        if !count.is_empty() {
+            let rgb = if broken { p.error } else if e.reviewed || !e.needs_attention() { p.on_surface_variant } else { p.tertiary }
+            write(mut v, "count", count, 12.0, noctalia_ui.FACE_DIGITS, rgb)
+        }
+        if e.reviewed {
+            if s.glyph(noctalia_ui.ICON_CHECK) is .Some(glyph) { icon(mut v, glyph, 13.0, p.ok) } else { write(mut v, "done", "✓", 12.0, noctalia_ui.FACE_DIGITS, p.ok) }
+        }
+    }
+}
+
+fn group_title(worktrees: bool) -> str { if worktrees { "T3 worktrees" } else { "Local repositories" } }
+
+/// One group of the list with its heading and, folded or not, its clean repositories.
+priv fn repo_group(mut v: ui.View<Msg>, s: Session, worktrees: bool) {
+    let p = s.palette
+    let title = group_title(worktrees)
+    let total: u64 = 0
+    let clean: u64 = 0
+    for e in s.trees.repos {
+        if e.is_worktree != worktrees { continue }
+        total += 1
+        if !e.needs_attention() { clean += 1 }
+    }
+    if total == 0 { return }
+    v.col(title, ui.Box { gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            write(mut v, "title", title, 11.5, noctalia_ui.FACE_STRONG, p.on_surface_variant)
+            v.space()
+            write(mut v, "total", "$total", 11.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+        }
+        let folds = clean > 0 && s.trees.active() > 0
+        for i in 0..s.trees.repos.len() {
+            let e = s.trees.repos[i]
+            if e.is_worktree == worktrees && e.needs_attention() { repo_row(mut v, s, i) }
+        }
+        if folds {
+            let open = s.trees.show_clean
+            button(mut v, "fold", "$clean unchanged", Look {
+                h: 26.0, size: 11.5, pad_x: 8.0, radius: 6.0, fg: p.on_surface_variant, under: p.surface
+                icon: s.glyph(if open { noctalia_ui.ICON_CHEVRON_DOWN } else { noctalia_ui.ICON_CHEVRON_RIGHT })
+            }, .FoldClean)
+        }
+        for i in 0..s.trees.repos.len() {
+            let e = s.trees.repos[i]
+            if e.is_worktree == worktrees && !e.needs_attention() && s.trees.is_shown(i) { repo_row(mut v, s, i) }
+        }
+    }
+}
+
+priv fn repo_list(mut v: ui.View<Msg>, s: Session) {
+    v.scroll("repos", ui.Box { w: .Fixed(LIST_W), h: .Fill, gap: 12.0 }) { mut v =>
+        repo_group(mut v, s, true)
+        repo_group(mut v, s, false)
+    }
+}
+
+priv fn repo_head(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
+    let p = s.palette
+    v.col("head", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("names", ui.Box { h: .Fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+            write(mut v, "project", ui.tokens.fit(e.project, 30, .Right), 14.0, noctalia_ui.FACE_TITLE, p.on_surface)
+            if s.glyph(noctalia_ui.ICON_GIT_BRANCH) is .Some(glyph) { icon(mut v, glyph, 13.0, p.primary) }
+            write_line(mut v, "branch", e.branch, 12.5, noctalia_ui.FACE_STRONG, p.primary)
+        }
+        if !e.head_summary.is_empty() { write_line(mut v, "commit", one_line(e.head_summary), 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+        write_line(mut v, "path", e.path, 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        write_line(mut v, "changes", e.breakdown(), 12.0, noctalia_ui.FACE_STRONG, if e.needs_attention() { p.tertiary } else { p.on_surface_variant })
+    }
+}
+
+priv fn file_tint(f: ChangedFile, p: cachy_kit.Palette) -> u32 {
+    if f.committed { p.secondary } else if f.untracked { p.on_surface_variant } else if f.unstaged { p.tertiary } else { p.ok }
+}
+
+/// The files around the selected one.
+priv fn file_strip(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
+    let p = s.palette
+    let n = e.files.len()
+    let rows = std.num.min(n, STRIP_ROWS)
+    // The selected file stays in the second row, except at both ends.
+    let from = std.num.min(s.trees.file.saturating_sub(1), n - rows)
+    v.col("files", ui.Box {}) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+            write(mut v, "title", "File ${s.trees.file + 1} of $n", 12.0, noctalia_ui.FACE_STRONG, p.on_surface)
+            if e.files_truncated { write(mut v, "cut", "List capped at $n; there are more changes", 12.0, noctalia_ui.FACE_BODY, p.tertiary) }
+            v.space()
+            if n > 1 { hints(mut v, [Hint { chord: "[ ]", does: "file" }], p) }
+        }
+        for i in from..from + rows {
+            let f = e.files[i]
+            let on = i == s.trees.file
+            let shown = s.trees.jump_of(i).is_some()
+            let st = row_style(mut v, "file", p, on)
+            v.row_at("file", i, ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                v.on_click(.PickFile(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if shown { "" } else { "No diff" })
+                v.describe_label("${f.xy} ${f.path}")
+                v.row("mark", ui.Box { w: .Fixed(20.0) }) { mut v => write(mut v, "xy", f.xy.trim(), MONO, noctalia_ui.FACE_DIGITS, file_tint(f, p)) }
+                write(mut v, "path", ui.tokens.fit(one_line(f.path), PATH_COLS, .Middle), MONO, noctalia_ui.FACE_DIGITS, if shown { p.on_surface } else { p.on_surface_variant })
+            }
+        }
+    }
+}
+
+priv fn DiffLineKind.tint(kind: DiffLineKind, p: cachy_kit.Palette) -> u32 {
+    match kind {
+        .FileHeader | .Context => p.on_surface
+        // Not `primary`: in a theme with a red accent a hunk would pass for a deletion.
+        .Hunk => p.secondary
+        .Added => p.ok
+        .Removed => p.error
+        .Meta => p.on_surface_variant
+    }
+}
+
+priv fn diff_page(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
+    let p = s.palette
+    v.scroll("diff", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..e.diff_lines.len() {
+            let line = e.diff_lines[i]
+            let fg = line.kind.tint(p)
+            let plain = line.kind == .Meta || line.kind == .Context
+            // Text paints no background of its own, so each line is a row.
+            let st = v.style(ui.Style { bg: if plain { .None } else { .Some(wash(p.surface, fg, 0.10)) } })
+            v.row_ix(i, ui.Box { h: .Fixed(DIFF_LINE_H), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+                write(mut v, "text", ui.tokens.fit(one_line(line.text), DIFF_COLS, .Right), MONO, noctalia_ui.FACE_DIGITS, fg)
+            }
+        }
+    }
+}
+
+/// A line of plain words where the files and the diff would be.
+priv fn remark(mut v: ui.View<Msg>, key: str, text: str, p: cachy_kit.Palette) {
+    let st = v.style(ui.Style {
+        font: ui.Font { line_height: 19.0, ..ui.Font.sized(13.0, noctalia_ui.FACE_BODY) }, color: .Some(ink(p.on_surface))
+    })
+    v.text(key, text, st)
+}
+
+priv fn warning(mut v: ui.View<Msg>, s: Session, key: str, text: str, glyph: str, rgb: u32) {
+    v.row(key, ui.Box { h: .Fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
+        if s.glyph(glyph) is .Some(sign) { icon(mut v, sign, 14.0, rgb) }
+        write_line(mut v, "text", text, 12.5, noctalia_ui.FACE_STRONG, rgb)
+    }
+}
+
+priv fn detail(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
+    let p = s.palette
+    v.col("detail", ui.Box { w: .Fixed(DETAIL_W), h: .Fill, gap: 10.0 }) { mut v =>
+        repo_head(mut v, s, e)
+        hairline(mut v, "rule", p)
+        if !e.open_error.is_empty() {
+            warning(mut v, s, "broken", "Could not read the repository", noctalia_ui.ICON_ERROR, p.error)
+            remark(mut v, "why", e.open_error, p)
+            remark(mut v, "next", "Press Enter to open a terminal in its folder and check .git.", p)
+            return
+        }
+        if e.files.is_empty() {
+            remark(mut v, "clean", if e.behind_count > 0 {
+                "No local changes. The branch is ${rev_count(e.behind_count)} ${if e.behind_count == 1 { "commit" } else { "commits" }} behind ${e.base_ref}."
+            } else {
+                "No local changes or unpushed commits."
+            }, p)
+            return
+        }
+        file_strip(mut v, s, e)
+        let cut = e.cut_notice()
+        if !cut.is_empty() { warning(mut v, s, "cut", cut, noctalia_ui.ICON_WARNING, p.tertiary) }
+        diff_page(mut v, s, e)
+    }
+}
+
+priv fn actions(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
+    let p = s.palette
+    let fg = p.on_surface_variant
+    let under = p.surface
+    v.row("footer", ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+        button(mut v, "link", "Use in Voice", Look { chord: "Space", fg: p.on_primary, bg: .Some(p.primary), under, enabled: e.open_error.is_empty() }, .LinkRepo)
+        button(mut v, "terminal", "Terminal", Look { chord: "Enter", fg, under }, .OpenTerminal)
+        button(mut v, "editor", "Neovim", Look { chord: "n", fg, under }, .OpenEditor)
+        button(mut v, "review", if e.reviewed { "Unmark reviewed" } else { "Mark reviewed" }, Look { chord: "r", fg, under, enabled: e.open_error.is_empty() && e.needs_attention() }, .MarkReviewed)
+        button(mut v, "reload", "Reload", Look { chord: "R", fg, under }, .Reload)
+        v.space()
+        hints(mut v, [Hint { chord: "j k", does: "repo" }, Hint { chord: "J K", does: "diff" }, Hint { chord: "c", does: "unchanged" }, Hint { chord: "Esc", does: "close" }], p)
+    }
+}
+
+fn draw_trees(mut v: ui.View<Msg>, s: Session) {
+    let p = s.palette
+    let .Some(i) = s.trees.current() else {
+        remark(mut v, "none", if s.trees.loaded {
+            "No repositories in ~/dev and no worktrees in ~/.t3/worktrees."
+        } else {
+            "Reading repositories…"
+        }, p)
+        return
+    }
+    let e = s.trees.repos[i]
+    v.row("trees", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+        repo_list(mut v, s)
+        let st = v.style(ui.Style { bg: .Some(ink(p.outline)) })
+        v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: st })
+        detail(mut v, s, e)
+    }
+    actions(mut v, s, e)
+}

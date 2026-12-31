@@ -1,0 +1,283 @@
+namespace cachy_kit
+
+const PALETTE_FILE: str = "/palette.json"
+
+priv fn roles(primary: str, surface: str) -> str {
+    "\"mPrimary\":\"$primary\",\"mOnPrimary\":\"#07171b\",\"mSecondary\":\"#2c5aa0\",\"mTertiary\":\"#e6b450\",\"mError\":\"#f06e78\",\"mSurface\":\"$surface\",\"mOnSurface\":\"#1d1a16\",\"mSurfaceVariant\":\"#151a22\",\"mOnSurfaceVariant\":\"#919eb2\",\"mOutline\":\"#556073\""
+}
+
+priv fn sample(root: str, primary: str, surface: str = "#0d1015") -> str {
+    "{\"$root\":{${roles(primary, surface)}}}"
+}
+
+test "the mode comes from the surface, not from the root key" {
+    assert is_light_surface(0xf5f1e8)
+    assert !is_light_surface(0x0d1015)
+    // Noctalia writes Washi Paper like this.
+    let washi = decode_palette(sample("dark", "#445566", "#f5f1e8"))?
+    assert washi.is_light
+    assert washi.primary == 0x445566
+    assert washi.surface == 0xf5f1e8
+    let dim = decode_palette(sample("light", "#445566"))?
+    assert !dim.is_light
+    assert dim.primary == 0x445566
+}
+
+test "optional roles are read when present and derived when absent" {
+    let bare = parse_active_palette(sample("dark", "#445566"))
+    assert bare.hover == bare.surface_variant
+    assert bare.on_hover == bare.on_surface
+    assert bare.ok == bare.secondary
+    let full = parse_active_palette("{\"dark\":{${roles("#445566", "#0d1015")},\"mHover\":\"#010203\",\"mOnHover\":\"#040506\",\"terminal\":{\"normal\":{\"green\":\"#89a87a\"}}}}")
+    assert full.hover == 0x010203
+    assert full.on_hover == 0x040506
+    assert full.ok == 0x89a87a
+}
+
+test "parse_active_palette falls back to Meridian Islands" {
+    let fallback = Palette {}
+    assert fallback.surface == 0x0d1015
+    assert fallback.primary == 0x5ed3e6
+    assert fallback.ok == 0x6ac49e
+    assert fallback.is_light == is_light_surface(fallback.surface)
+    for raw in ["", "{}", "{\"dark\":", "[1]", sample("dark", "red"), sample("dark", "#12345"), sample("dark", "#zzzzzz")] {
+        assert parse_active_palette(raw) == fallback
+    }
+}
+
+test "blend_rgb mixes each channel and clamps the amount" {
+    assert blend_rgb(0x000000, 0xffffff, 0.0) == 0x000000
+    assert blend_rgb(0x000000, 0xffffff, 1.0) == 0xffffff
+    assert blend_rgb(0x000000, 0xffffff, 0.5) == 0x808080
+    assert blend_rgb(0xff0010, 0x00ff20, 0.5) == 0x808018
+    assert blend_rgb(0x123456, 0xabcdef, -3.0) == 0x123456
+    assert blend_rgb(0x123456, 0xabcdef, 7.0) == 0xabcdef
+}
+
+test "ThemeWatch reports real changes once and keeps the last valid palette" {
+    provide { std.sys.MemFs } {
+        let watch = ThemeWatch.new(PALETTE_FILE)
+        assert watch.poll().is_none()
+        assert watch.current == Palette {}
+        let washi = sample("dark", "#445566", "#f5f1e8")
+        std.sys.write_text(PALETTE_FILE, washi)?
+        let .Some(first) = watch.poll() else { fail NotFound {} }
+        assert first.is_light && first.primary == 0x445566
+        assert watch.current == first
+        assert watch.poll().is_none()
+        for broken in ["{\"dark\":", "", "{}", sample("dark", "red")] {
+            std.sys.write_text(PALETTE_FILE, broken)?
+            assert watch.poll().is_none()
+            assert watch.current == first
+        }
+        std.sys.Fs.remove(PALETTE_FILE)?
+        assert watch.poll().is_none()
+        assert watch.current == first
+        // The same theme written again is not a change.
+        std.sys.write_text(PALETTE_FILE, washi)?
+        assert watch.poll().is_none()
+        std.sys.write_text(PALETTE_FILE, sample("dark", "#112233"))?
+        assert watch.poll().is_some()
+        assert watch.current.primary == 0x112233
+    }
+}
+
+test "the XDG folders come from the environment, then from HOME" {
+    provide { std.sys.Env.Test } {
+        assert state_dir().is_none()
+        assert active_palette_path().is_none()
+        assert pending_palettes_dir().is_none()
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        assert state_dir() == .Some("/home/ana/.local/state")
+        assert config_dir() == .Some("/home/ana/.config")
+        assert runtime_dir().is_none()
+        assert active_palette_path() == .Some("/home/ana/.config/noctalia/generated/active-palette.json")
+        assert pending_palettes_dir() == .Some("/home/ana/.local/state/noctalia-studio/pending-palettes")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/data/state")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        assert state_dir() == .Some("/data/state")
+        assert config_dir() == .Some("/home/ana/.config")
+        assert runtime_dir() == .Some("/run/user/1000")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "run")
+        assert runtime_dir().is_none()
+    }
+}
+
+/// Creates a runnable file. Nothing here runs it.
+priv fn put_program(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    std.sys.Fs.close(move fd)?
+}
+
+test "programs resolve to installed, then sibling, then PATH" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cachy-kit-paths-")?
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        let home = "$root/home"
+        let exe = "$root/suite/hyper-wheel/hyper-wheel"
+        let sibling = "$root/suite/agent-tray/agent-tray"
+        let installed = "$home/.local/bin/agent-tray"
+        assert find_app("agent-tray-missing", home, exe).is_none()
+        put_program(sibling)?
+        assert is_executable(sibling)
+        assert find_app("agent-tray", home, exe) == .Some(sibling.clone())
+        // A file that cannot run does not shadow the sibling.
+        std.sys.Fs.make_dir_all("$home/.local/bin")?
+        std.sys.write_text(installed, "")?
+        assert !is_executable(installed)
+        assert find_app("agent-tray", home, exe) == .Some(sibling.clone())
+        std.sys.Fs.remove(installed)?
+        put_program(installed)?
+        assert find_app("agent-tray", home, exe) == .Some(installed.clone())
+        assert resolve_helper("agent-tray", home) == .Some(installed.clone())
+        assert find_app("sh", home, exe) == std.sys.which("sh", .BinaryOnly)
+        assert resolve_helper("sh", home).is_some()
+        // A helper is never taken from a folder next to the program.
+        put_program("$root/suite/only-sibling/only-sibling")?
+        assert resolve_helper("only-sibling", home).is_none()
+        assert !is_executable("sh")
+        assert !is_executable(root)
+    }
+}
+
+priv fn lock_file(base: str) -> str { "$base/blood-suite-demo.pid" }
+
+/// Starts a program that would outlive the test if nothing stopped it.
+priv fn start_sleeper() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "sleep 30"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+}
+
+test "parse_start survives hostile program names and skips zombies" {
+    let rest = "1 1 1 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 98765 1000"
+    assert parse_start(std.bytes.of_str("42 (sh) S $rest")) == .Some(98765)
+    assert parse_start(std.bytes.of_str("42 (a) R 1 (b) S $rest")) == .Some(98765)
+    let broken = std.bytes.Bytes.new()
+    broken.push_str("42 (")
+    broken.push_byte(0xc3)
+    broken.push_str(") S $rest")
+    assert parse_start(broken) == .Some(98765)
+    assert parse_start(std.bytes.of_str("42 (sh) Z $rest")).is_none()
+    assert parse_start(std.bytes.of_str("42 (sh) S 1 2")).is_none()
+    assert parse_start(std.bytes.of_str("")).is_none()
+}
+
+test "parse_holder never yields a pid that kill treats as a group" {
+    assert parse_holder("42\n7\n") == .Some(Holder { pid: 42, start: 7 })
+    for text in ["", "42", "0\n7\n", "1\n7\n", "-1\n7\n", "99999999999\n7\n", "42\nx\n", "42\n7\n9\n"] {
+        assert parse_holder(text).is_none()
+    }
+}
+
+test "acquire writes a private lock and release deletes only its own" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cachy-kit-lock-")?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let path = lock_file(base)
+        let .Owned(lock) = acquire(base, "demo", false)? else { fail NotFound {} }
+        assert lock.path == path
+        let pid = std.sys.Process.pid().to_u64()
+        let .Some(start) = start_of(pid) else { fail NotFound {} }
+        assert std.sys.Fs.read_text(path)? == "$pid\n$start\n"
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        // Toggling itself must not kill this process.
+        assert acquire(base, "demo", true)? is .AlreadyRunning
+        lock.release()
+        assert !std.sys.Fs.exists(path)?
+        lock.release()
+        let .Owned(again) = acquire(base, "demo", true)? else { fail NotFound {} }
+        std.sys.write_text(path, "424242\n7\n")?
+        again.release()
+        assert std.sys.Fs.read_text(path)? == "424242\n7\n"
+    }
+}
+
+test "acquire takes over the lock of a dead process or a reused pid" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cachy-kit-stale-")?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let path = lock_file(base)
+        let child = start_sleeper()?
+        let pid = child.pid().to_u64()
+        let start = start_of(pid) ?? 0
+        let wrote = try std.sys.write_text(path, "$pid\n${start + 1}\n")
+        let reused: Option<Acquire> = try acquire(base, "demo", true)
+        let spared = is_alive(Holder { pid, start })
+        child.abort()
+        wrote?
+        let .Some(.Owned(lock)) = reused else { fail NotFound {} }
+        assert spared
+        lock.release()
+        std.sys.write_text(path, "$pid\n$start\n")?
+        let .Owned(after) = acquire(base, "demo", false)? else { fail NotFound {} }
+        after.release()
+        for junk in ["", "garbage"] {
+            std.sys.write_text(path, junk)?
+            let .Owned(fresh) = acquire(base, "demo", false)? else { fail NotFound {} }
+            fresh.release()
+        }
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "a second launch leaves the running one alone, and --toggle closes it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cachy-kit-toggle-")?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let path = lock_file(base)
+        let child = start_sleeper()?
+        let pid = child.pid().to_u64()
+        let start = start_of(pid) ?? 0
+        // Collected first and asserted after the child is reaped, so a failure leaves no process.
+        let wrote = try std.sys.write_text(path, "$pid\n$start\n")
+        let second: Option<Acquire> = try acquire(base, "demo", false)
+        let alive = is_alive(Holder { pid, start })
+        let toggled: Option<Acquire> = try acquire(base, "demo", true)
+        let closed = !is_alive(Holder { pid, start })
+        if !closed { let _ = try std.sys.Process.kill(pid, std.sys.SIGKILL) }
+        let exit = child.close_exit()?
+        wrote?
+        assert second is .Some(.AlreadyRunning)
+        assert alive
+        assert toggled is .Some(.ToggledOff)
+        assert closed
+        assert exit == .Signal { number: 15 }
+        assert !std.sys.Fs.exists("/proc/$pid")?
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "acquire refuses names that would leave its folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cachy-kit-name-")?
+        defer dir.close_quiet()
+        for name in ["", "../demo", "a/b", "..", "a..b", "a b", "ñ"] {
+            let refused = false
+            let _ = acquire(dir.path(), name, false) catch {
+                BadAppName { name: said } => {
+                    refused = said == name
+                    Acquire.AlreadyRunning
+                }
+                std.sys.IoError { .. } => .AlreadyRunning
+            }
+            assert refused
+        }
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "process_start_time returns start ticks for self and None for absent pid" {
+    provide { std.sys.Host } {
+        assert process_start_time(std.sys.Process.pid().to_u64()).is_some()
+        assert process_start_time(999_999_999).is_none()
+    }
+}

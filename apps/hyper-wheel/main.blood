@@ -1,0 +1,207 @@
+/// Hyper-wheel: a floating radial launcher for the programs of blood-suite.
+namespace hyper_wheel
+
+const APP: str = "hyper-wheel"
+const TITLE: str = "Hyper Wheel"
+const FRAME_MS: u64 = 8
+const IDLE_MS: u64 = 250
+const PALETTE_CHECK_NS: u64 = 1_500_000_000
+const USAGE: str = """
+Usage: hyper-wheel [--window] [--toggle]
+       hyper-wheel --screenshot PATH.png [FILTER]
+
+  --window      open a regular window instead of a floating panel
+  --toggle      close the wheel if it is open; otherwise open it
+  --screenshot  save a screenshot without opening a window or launching anything
+  --help        show this help
+"""
+
+@derive(Eq, Show)
+pub enum Cli {
+    Open { standard: bool, toggle: bool }
+    Screenshot { path: str, query: str }
+    Help
+}
+
+/// Reads the command line, or `.None` when it is not one of `USAGE`.
+pub fn parse_args(args: [str]) -> Option<Cli> {
+    for arg in args { if arg == "--help" { return .Some(.Help) } }
+    if args.len() > 0 && args[0] == "--screenshot" {
+        if args.len() < 2 || args.len() > 3 || args[1].is_empty() || args[1].starts_with("--") { return .None }
+        return .Some(.Screenshot { path: args[1].clone(), query: if args.len() == 3 { args[2].clone() } else { "" } })
+    }
+    let standard = false
+    let toggle = false
+    for arg in args {
+        match arg {
+            "--window" => standard = true
+            "--toggle" => toggle = true
+            _ => return .None
+        }
+    }
+    .Some(.Open { standard, toggle })
+}
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+/// Path of this binary, which a compositor may start from any directory.
+priv fn exe_path() -> str needs { std.sys.Fs } { std.sys.Fs.read_link("/proc/self/exe") ?? "" }
+
+priv fn load_actions(path: str) -> Vec<Action> needs { std.sys.Fs } fails { BadConfig } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail BadConfig { reason: "cannot read the file" }
+        std.Malformed { .. } => fail BadConfig { reason: "not valid UTF-8" }
+    }
+    parse_actions(text)?
+}
+
+/// Takes the first valid file of `paths`, or the built-in actions. The notice tells why an
+/// existing file was passed over.
+fn load_from(paths: Vec<str>, palette: cachy_kit.Palette) -> State needs { std.sys.Fs } fails { BadConfig } {
+    let notice = ""
+    for path in paths {
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let actions = load_actions(path) catch {
+            BadConfig { reason } => {
+                if notice.is_empty() { notice = "wheel.toml: $reason" }
+                continue
+            }
+        }
+        let s = State.new(actions, palette)
+        s.notice = notice
+        return s
+    }
+    let s = State.new(parse_actions(DEFAULT_CONFIG)?, palette)
+    s.notice = notice
+    s
+}
+
+priv fn load(palette: cachy_kit.Palette) -> State needs { std.sys.Fs, std.sys.Env } fails { BadConfig } {
+    let paths: Vec<str> = []
+    if cachy_kit.config_dir() is .Some(base) { paths.push(std.path.join(base, "hyper-wheel/wheel.toml")) }
+    paths.push(std.path.join(std.path.parent(exe_path()) ?? ".", "wheel.toml"))
+    load_from(paths, palette)?
+}
+
+priv fn fail_with(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$APP: $message")
+    1
+}
+
+/// Starts `command` in its own session, so it outlives the wheel.
+priv fn launch(words: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, MissingApp } {
+    let command = resolve_command(words, home(), exe_path())?
+    let cmd = std.sys.command(command[0])
+    for i in 1..command.len() { cmd.args.push(command[i].clone()) }
+    cmd.cwd = home()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true
+    })?
+    match move child.detach() {
+        .Ok(_) => {}
+        // Only Windows refuses to detach, and it hands the child back.
+        .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
+    }
+}
+
+priv fn run_wheel(standard: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let theme = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    let s = load(theme.poll() ?? cachy_kit.Palette {}) catch { BadConfig { reason } => return fail_with(reason) }
+    let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, s.palette, ui.WaylandOptions {}, standard)
+    if !sh.is_open() { return fail_with("cannot open the window (Wayland or Vulkan unavailable)") }
+    defer sh.close()
+    s.floating = sh.uses_layer_shell()
+    let _ = noctalia_ui.load_fonts(mut sh)
+    s.icons = noctalia_ui.load_icons(mut sh)
+    let w = ui.Scene.open<Msg>(4096, PANEL_W, PANEL_H)
+    let _ = w.step_host_with(s, mut sh, draw)
+    w.input_with(mut s, .Focus { id: wheel_id() }, draw, on)
+    let checked = std.sys.Clock.now()
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    loop {
+        if std.sys.Clock.now() - checked >= PALETTE_CHECK_NS {
+            checked = std.sys.Clock.now()
+            if theme.poll() is .Some(p) {
+                s.palette = p
+                let _ = sh.set_theme(noctalia_ui.window_theme(p))
+                w.invalidate()
+            }
+        }
+        let kind = w.step_host_with(s, mut sh, draw)
+        let active = w.wants_frame()
+        if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            let _ = sh.present(mut w, kind, active)
+        }
+        let wait_ms: u64 = if active { FRAME_MS } else { IDLE_MS }
+        if !sh.poll_inputs_with(wait_ms, mut events, mut w, mut s, ui.OutlineText {}, draw, on) { break }
+        if s.launch is .Some(i) {
+            s.launch = .None
+            // Launched before closing: a program that cannot start is reported on the wheel.
+            s.notice = ""
+            launch(s.actions[i].command) catch {
+                MissingApp { app } => { s.notice = "Cannot find $app" }
+                std.sys.IoError { .. } => { s.notice = "Cannot start ${s.actions[i].command[0]}" }
+            }
+            if s.notice.is_empty() { break }
+            w.invalidate()
+        }
+    }
+    0
+}
+
+/// Opens the wheel unless there is one already. Without a private runtime folder there is nowhere
+/// safe to keep the lock, so every launch opens its own.
+priv fn run_single(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_wheel(standard) }
+    let got = cachy_kit.acquire(rt_dir, APP, toggle) catch {
+        std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => return fail_with("cannot check whether it is already open")
+    }
+    match got {
+        .Owned(lock) => {
+            defer lock.release()
+            run_wheel(standard)
+        }
+        .ToggledOff => 0
+        .AlreadyRunning => fail_with("already open; use --toggle to close it")
+    }
+}
+
+/// Draws one settled frame offscreen, optionally with a filter typed in. It never launches.
+priv fn run_screenshot(path: str, query: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let theme = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    let s = load(theme.poll() ?? cachy_kit.Palette {}) catch { BadConfig { reason } => return fail_with(reason) }
+    let sh = noctalia_ui.open_headless(PANEL_W, PANEL_H, TITLE, s.palette)
+    if !sh.is_open() { return fail_with("cannot open an offscreen GPU surface") }
+    defer sh.close()
+    if !noctalia_ui.load_fonts(mut sh) { return fail_with("cannot find the system fonts") }
+    s.icons = noctalia_ui.load_icons(mut sh)
+    if !s.icons { return fail_with("cannot find JetBrainsMono Nerd Font") }
+    let w = ui.Scene.open<Msg>(4096, PANEL_W, PANEL_H)
+    w.prefer(.Instant)
+    let _ = w.step_host_with(s, mut sh, draw)
+    w.input_with(mut s, .Focus { id: wheel_id() }, draw, on)
+    if !query.is_empty() { w.input_with(mut s, .Commit { text: query.clone() }, draw, on) }
+    w.input_with(mut s, .Tick { now_ns: std.sys.Clock.now() }, draw, on)
+    w.invalidate()
+    let kind = w.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    if !sh.screenshot(path) { return fail_with("cannot save $path") }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+        let .Some(cli) = parse_args(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        match cli {
+            .Open { standard, toggle } => run_single(standard, toggle)
+            .Screenshot { path, query } => run_screenshot(path, query)
+            .Help => {
+                std.sys.Stdio.write_out("$USAGE\n") catch { std.sys.IoError { .. } => return 1 }
+                0
+            }
+        }
+    }
+}

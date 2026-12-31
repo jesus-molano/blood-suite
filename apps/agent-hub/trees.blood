@@ -1,0 +1,143 @@
+/// The state of the worktrees tab: which repository and file are selected and which rows show.
+namespace agent_hub
+
+pub struct Trees {
+    /// Worktrees first and then local repositories, each group as `sort_entries` leaves it.
+    pub repos: Vec<RepoEntry> = []
+    pub repo: u64 = 0
+    pub file: u64 = 0
+    pub show_clean: bool = false
+    /// Whether the repositories were read at least once, and when they were read last.
+    pub loaded: bool = false
+    pub scanned_ns: u64 = 0
+    pub reviewed: ReviewedStore = ReviewedStore {}
+}
+
+/// Rows stay folded only while something else is worth showing.
+pub fn Trees.is_shown(t: Trees, i: u64) -> bool { t.show_clean || t.repos[i].needs_attention() || t.active() == 0 }
+
+/// How many repositories need attention.
+pub fn Trees.active(t: Trees) -> u64 {
+    let n: u64 = 0
+    for e in t.repos { if e.needs_attention() { n += 1 } }
+    n
+}
+
+pub fn Trees.errors(t: Trees) -> u64 {
+    let n: u64 = 0
+    for e in t.repos { if !e.open_error.is_empty() { n += 1 } }
+    n
+}
+
+/// The selected repository, or `.None` when there is none.
+pub fn Trees.current(t: Trees) -> Option<u64> { if t.repo < t.repos.len() { .Some(t.repo) } else { .None } }
+
+/// Selects `i` and its first file. Answers whether that changed anything.
+pub fn Trees.pick_repo(mut t: Trees, i: u64) -> bool {
+    if i >= t.repos.len() || i == t.repo { return false }
+    t.repo = i
+    t.file = 0
+    true
+}
+
+/// Moves the selection by `by` rows on screen, stopping at both ends.
+pub fn Trees.step_repo(mut t: Trees, by: i64) -> bool {
+    let i = t.repo.to_i64() + by
+    while i >= 0 && i < t.repos.len().to_i64() {
+        if t.is_shown(i.to_u64()) { return t.pick_repo(i.to_u64()) }
+        i += by
+    }
+    false
+}
+
+pub fn Trees.pick_file(mut t: Trees, i: u64) -> bool {
+    let .Some(at) = t.current() else { return false }
+    if i >= t.repos[at].files.len() { return false }
+    t.file = i
+    true
+}
+
+/// Moves to another file, going round at both ends.
+pub fn Trees.step_file(mut t: Trees, by: i64) -> bool {
+    let .Some(at) = t.current() else { return false }
+    let n = t.repos[at].files.len().to_i64()
+    if n == 0 { return false }
+    t.pick_file(((t.file.to_i64() + by + n) % n).to_u64())
+}
+
+/// The diff line where file `i` of the selected repository starts, or `.None` when the diff was cut
+/// before it.
+pub fn Trees.jump_of(t: Trees, i: u64) -> Option<u64> {
+    let .Some(at) = t.current() else { return .None }
+    if i >= t.repos[at].files.len() { return .None }
+    for j in t.repos[at].diff_file_jumps {
+        if j.path == t.repos[at].files[i].path { return .Some(j.line_index) }
+    }
+    .None
+}
+
+pub fn Trees.file_line(t: Trees) -> u64 { t.jump_of(t.file) ?? 0 }
+
+/// Folds or unfolds the clean repositories. Answers whether the selection had to move.
+pub fn Trees.fold_clean(mut t: Trees) -> bool {
+    t.show_clean = !t.show_clean
+    t.keep_shown()
+}
+
+/// Moves a selection that is folded away to the first row on screen.
+priv fn Trees.keep_shown(mut t: Trees) -> bool {
+    if t.repo < t.repos.len() && t.is_shown(t.repo) { return false }
+    for i in 0..t.repos.len() {
+        if t.is_shown(i) {
+            t.repo = i
+            t.file = 0
+            return true
+        }
+    }
+    false
+}
+
+/// Flips the reviewed mark of the selected repository. Answers whether there is something to save.
+pub fn Trees.mark_reviewed(mut t: Trees) -> bool {
+    let .Some(i) = t.current() else { return false }
+    // Neither a broken repository nor an unchanged one has anything to review.
+    if !t.repos[i].open_error.is_empty() || !t.repos[i].needs_attention() { return false }
+    let now = !t.repos[i].reviewed
+    t.repos[i].reviewed = now
+    t.reviewed.set_reviewed(t.repos[i].path, t.repos[i].head_oid_hex, t.repos[i].diff_hash, now)
+    true
+}
+
+/// The first repository with a diff to read, or else the first row.
+priv fn first_choice(repos: Vec<RepoEntry>) -> u64 {
+    for i in 0..repos.len() { if repos[i].open_error.is_empty() && !repos[i].diff_lines.is_empty() { return i } }
+    0
+}
+
+/// Takes a fresh reading, following the selected repository and file by path. Answers whether the
+/// diff on screen is still the same, so its scroll position means the same too.
+pub fn Trees.replace(mut t: Trees, move repos: Vec<RepoEntry>, move store: ReviewedStore) -> bool {
+    let path = ""
+    let hash = ""
+    let file = ""
+    if t.current() is .Some(i) {
+        path = t.repos[i].path.clone()
+        hash = t.repos[i].diff_hash.clone()
+        if t.file < t.repos[i].files.len() { file = t.repos[i].files[t.file].path.clone() }
+    }
+    t.repos = move repos
+    t.reviewed = move store
+    t.loaded = true
+    apply_reviewed_marks(mut t.repos, t.reviewed)
+    t.repo = first_choice(t.repos)
+    t.file = 0
+    let same = false
+    for i in 0..t.repos.len() {
+        if t.repos[i].path != path { continue }
+        t.repo = i
+        same = t.repos[i].diff_hash == hash
+        for f in 0..t.repos[i].files.len() { if t.repos[i].files[f].path == file { t.file = f } }
+    }
+    let moved = t.keep_shown()
+    same && !moved
+}

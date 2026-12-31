@@ -1,0 +1,1045 @@
+/// Reads Git repositories without running `git` or writing anything: status, diffs and the distance
+/// to the base branch.
+namespace agent_hub
+
+priv const MAX_FILE_LIST: u64 = 120
+priv const MAX_DIFF_FILES: u64 = 24
+priv const MAX_DIFF_LINES: u64 = 400
+priv const MAX_BLOB_BYTES: u64 = 262_144
+priv const MAX_REV_COUNT: u64 = 200
+priv const MAX_REV_VISITED: u64 = 4096
+
+priv fn has_git_marker(dir: str) -> bool needs { std.sys.Fs } {
+    let git_path = std.path.join(dir, ".git")
+    std.sys.Fs.exists(git_path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Global ignores (`core.excludesFile` / `~/.gitignore_global`)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct IgnoreRule {
+    pub pattern: str,
+    pub negated: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+    pub double_star_prefix: bool,
+}
+
+pub struct GlobalIgnore {
+    pub rules: Vec<IgnoreRule> = [],
+}
+
+priv fn strip_quotes_and_comment(raw: str) -> str {
+    let trimmed = raw.trim()
+    let in_quotes = false
+    let buf = std.bytes.Bytes.new()
+    let n = trimmed.len()
+    let i: u64 = 0
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == '"' {
+            in_quotes = !in_quotes
+            i += 1
+            continue
+        }
+        if !in_quotes && (b == '#' || b == ';') {
+            break
+        }
+        if b == '\\' && i + 1 < n {
+            buf.push_byte(trimmed.byte(i + 1))
+            i += 2
+            continue
+        }
+        buf.push_byte(b)
+        i += 1
+    }
+    (buf.to_str() ?? "").trim().clone()
+}
+
+priv fn expand_tilde(path: str, home: str) -> str {
+    if path == "~" {
+        return home.clone()
+    }
+    if path.starts_with("~/") {
+        let rest = path[2..path.len()].clone()
+        return std.path.join(home, rest)
+    }
+    path.clone()
+}
+
+/// Extracts `core.excludesFile` from a Git config text, expanding a leading `~/`.
+pub fn parse_core_excludes_file(config_text: str, home: str) -> Option<str> {
+    let lines = config_text.lines()
+    let in_core = false
+    let found: Option<str> = .None
+    for i in 0..lines.len() {
+        let line = strip_trailing_cr(lines[i]).trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") {
+            let lower = std.text.ascii_lower_str(line)
+            in_core = lower == "[core]" || lower.starts_with("[core ") || lower.starts_with("[core\t")
+            continue
+        }
+        if !in_core {
+            continue
+        }
+        let eq_opt: Option<u64> = try line.find("=")
+        let .Some(eq) = eq_opt else { continue }
+        let key = std.text.ascii_lower_str(line[0..eq].trim())
+        if key == "excludesfile" {
+            let val = strip_quotes_and_comment(line[eq + 1..line.len()])
+            if !val.is_empty() {
+                found = .Some(expand_tilde(val, home))
+            }
+        }
+    }
+    found
+}
+
+/// Resolves the global gitignore file from `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`,
+/// `$XDG_CONFIG_HOME/git/ignore`, or `~/.gitignore_global` (read-only).
+pub fn resolve_global_excludes_path(home: str, xdg_config_home: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if home.is_empty() {
+        return .None
+    }
+    let gitconfig = std.path.join(home, ".gitconfig")
+    let cfg_opt: Option<str> = try std.sys.Fs.read_text(gitconfig)
+    if cfg_opt is .Some(cfg) {
+        if parse_core_excludes_file(cfg, home) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    let xdg_base = match xdg_config_home {
+        .Some(d) if !d.trim().is_empty() => d.trim().clone(),
+        _ => std.path.join(home, ".config"),
+    }
+    let xdg_cfg = std.path.join(xdg_base, "git/config")
+    let xdg_cfg_opt: Option<str> = try std.sys.Fs.read_text(xdg_cfg)
+    if xdg_cfg_opt is .Some(cfg) {
+        if parse_core_excludes_file(cfg, home) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    let xdg_ign = std.path.join(xdg_base, "git/ignore")
+    let xdg_exists = std.sys.Fs.exists(xdg_ign) catch { std.sys.IoError { .. } => false }
+    if xdg_exists {
+        return .Some(xdg_ign)
+    }
+    let fallback = std.path.join(home, ".gitignore_global")
+    let fb_exists = std.sys.Fs.exists(fallback) catch { std.sys.IoError { .. } => false }
+    if fb_exists {
+        return .Some(fallback)
+    }
+    .None
+}
+
+/// Parses `.gitignore` rules into a lightweight matcher for untracked paths.
+pub fn parse_global_ignore(text: str) -> GlobalIgnore {
+    let rules: Vec<IgnoreRule> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let raw = strip_trailing_cr(lines[i])
+        // Trim unescaped trailing spaces/tabs.
+        let end = raw.len()
+        while end > 0 && (raw.byte(end - 1) == ' ' || raw.byte(end - 1) == '\t') {
+            if end >= 2 && raw.byte(end - 2) == '\\' {
+                break
+            }
+            end -= 1
+        }
+        let line = raw[0..end].clone()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let negated = false
+        if line.starts_with("!") {
+            negated = true
+            line = line[1..line.len()].clone()
+        } else if line.starts_with("\\#") || line.starts_with("\\!") {
+            line = line[1..line.len()].clone()
+        }
+        if line.is_empty() {
+            continue
+        }
+        let dir_only = false
+        if line.ends_with("/") {
+            dir_only = true
+            line = line[0..line.len() - 1].clone()
+        }
+        if line.is_empty() {
+            continue
+        }
+        let double_star_prefix = false
+        let anchored = false
+        if line.starts_with("**/") {
+            double_star_prefix = true
+            line = line[3..line.len()].clone()
+        } else if line.starts_with("/") {
+            anchored = true
+            line = line[1..line.len()].clone()
+        } else if line.contains("/") {
+            anchored = true
+        }
+        if !line.is_empty() {
+            rules.push(IgnoreRule {
+                pattern: line,
+                negated,
+                dir_only,
+                anchored,
+                double_star_prefix,
+            })
+        }
+    }
+    GlobalIgnore { rules }
+}
+
+priv fn load_global_ignore(home: str, xdg_config_home: Option<str>) -> GlobalIgnore needs { std.sys.Fs } {
+    let .Some(path) = resolve_global_excludes_path(home, xdg_config_home) else {
+        return GlobalIgnore {}
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return GlobalIgnore {},
+    }
+    parse_global_ignore(raw)
+}
+
+/// Glob matcher supporting `*` (non-`/`), `?` (non-`/`), and `**` (any bytes including `/`).
+priv fn glob_match(pat: str, text: str) -> bool {
+    glob_match_at(pat, 0, text, 0)
+}
+
+priv fn glob_match_at(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let p = pi
+    let t = ti
+    while p < pn {
+        let pb = pat.byte(p)
+        if pb == '*' {
+            // Double star `**` crosses path separators; `**/` also matches zero directories.
+            if p + 1 < pn && pat.byte(p + 1) == '*' {
+                let next_p = p + 2
+                if next_p < pn && pat.byte(next_p) == '/' {
+                    if glob_match_at(pat, next_p + 1, text, t) {
+                        return true
+                    }
+                }
+                for k in t..=tn {
+                    if glob_match_at(pat, next_p, text, k) {
+                        return true
+                    }
+                }
+                return false
+            }
+            // Single star `*` matches any non-`/` run.
+            let next_p = p + 1
+            let k = t
+            while true {
+                if glob_match_at(pat, next_p, text, k) {
+                    return true
+                }
+                if k >= tn || text.byte(k) == '/' {
+                    return false
+                }
+                k += 1
+            }
+            return false
+        }
+        if pb == '?' {
+            if t >= tn || text.byte(t) == '/' {
+                return false
+            }
+            p += 1
+            t += 1
+            continue
+        }
+        if t >= tn || text.byte(t) != pb {
+            return false
+        }
+        p += 1
+        t += 1
+    }
+    t == tn
+}
+
+priv fn path_basename(rel: str) -> str {
+    let n = rel.len()
+    let i = n
+    while i > 0 {
+        if rel.byte(i - 1) == '/' {
+            return rel[i..n].clone()
+        }
+        i -= 1
+    }
+    rel.clone()
+}
+
+priv fn rule_matches(rule: IgnoreRule, rel: str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false
+    }
+    if rule.double_star_prefix {
+        if glob_match(rule.pattern, rel) {
+            return true
+        }
+        for i in 0..rel.len() {
+            if rel.byte(i) == '/' && i + 1 < rel.len() {
+                if glob_match(rule.pattern, rel[i + 1..rel.len()]) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if rule.anchored {
+        return glob_match(rule.pattern, rel)
+    }
+    glob_match(rule.pattern, path_basename(rel))
+}
+
+priv fn eval_ignore_path(ig: GlobalIgnore, rel: str, is_dir: bool) -> bool {
+    let ignored = false
+    for i in 0..ig.rules.len() {
+        let r = ig.rules[i]
+        if rule_matches(r, rel, is_dir) {
+            ignored = !r.negated
+        }
+    }
+    ignored
+}
+
+/// Returns true if `rel_path` (or any of its parent directories) is ignored by `ig`.
+pub fn GlobalIgnore.is_ignored(ig: GlobalIgnore, rel_path: str) -> bool {
+    if ig.rules.is_empty() || rel_path.is_empty() {
+        return false
+    }
+    let is_dir = rel_path.ends_with("/")
+    let clean = if is_dir { rel_path[0..rel_path.len() - 1].clone() } else { rel_path.clone() }
+    if clean.is_empty() {
+        return false
+    }
+    // Check ancestor directories first, matching Git's rule that ignored parent dirs hide children.
+    for i in 0..clean.len() {
+        if clean.byte(i) == '/' && i > 0 {
+            let parent = clean[0..i].clone()
+            if eval_ignore_path(ig, parent, true) {
+                return true
+            }
+        }
+    }
+    eval_ignore_path(ig, clean, is_dir)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upstream / base branch resolution & ahead/behind commits
+// ---------------------------------------------------------------------------------------------
+
+/// Parses `[branch "<branch>"]` from `<common_dir>/config` to locate its configured upstream ref.
+pub fn parse_branch_upstream(config_text: str, branch: str) -> Option<(str, str)> {
+    let target_header = "[branch \"$branch\"]"
+    let lines = config_text.lines()
+    let in_section = false
+    let remote = ""
+    let merge = ""
+    for i in 0..lines.len() {
+        let line = strip_trailing_cr(lines[i]).trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") {
+            in_section = line == target_header
+            continue
+        }
+        if !in_section {
+            continue
+        }
+        let eq_opt: Option<u64> = try line.find("=")
+        let .Some(eq) = eq_opt else { continue }
+        let key = std.text.ascii_lower_str(line[0..eq].trim())
+        let val = strip_quotes_and_comment(line[eq + 1..line.len()])
+        if key == "remote" {
+            remote = val
+        } else if key == "merge" {
+            merge = val
+        }
+    }
+    if remote.is_empty() || merge.is_empty() {
+        return .None
+    }
+    if remote == "." {
+        let label = if merge.starts_with("refs/heads/") {
+            merge[11..merge.len()].clone()
+        } else {
+            merge.clone()
+        }
+        return .Some((merge, label))
+    }
+    if merge.starts_with("refs/heads/") {
+        let short = merge[11..merge.len()].clone()
+        return .Some(("refs/remotes/$remote/$short", "$remote/$short"))
+    }
+    .None
+}
+
+priv fn resolve_base_ref(repo: git.Repo, branch_opt: Option<str>) -> Option<(git.Oid, str)> needs { std.sys.Fs } {
+    if branch_opt is .Some(b) {
+        let cfg_path = std.path.join(repo.common_dir, "config")
+        let cfg_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+        if cfg_opt is .Some(cfg_text) {
+            if parse_branch_upstream(cfg_text, b) is .Some((ref_name, label)) {
+                let oid_opt: Option<git.Oid> = try git.refs.resolve_ref(repo, ref_name)
+                if oid_opt is .Some(oid) {
+                    return .Some((oid, label))
+                }
+            }
+        }
+    }
+    let cur_branch = branch_opt ?? ""
+    let candidates: [(str, str); 4] = [
+        ("refs/remotes/origin/main", "origin/main"),
+        ("refs/remotes/origin/master", "origin/master"),
+        ("refs/heads/main", "main"),
+        ("refs/heads/master", "master"),
+    ]
+    for i in 0..4 {
+        let (ref_name, label) = candidates[i]
+        if (label == "main" && cur_branch == "main") || (label == "master" && cur_branch == "master") {
+            continue
+        }
+        let oid_opt: Option<git.Oid> = try git.refs.resolve_ref(repo, ref_name)
+        if oid_opt is .Some(oid) {
+            return .Some((oid, label.clone()))
+        }
+    }
+    .None
+}
+
+priv fn walk_commit_range(
+    mut store: git.object.Store,
+    include_oid: git.Oid,
+    exclude_oid: git.Oid,
+) -> Vec<git.rev.Entry> needs { std.sys.Fs } {
+    let w = git.rev.Walk.new(git.rev.WalkOptions {
+        max_count: MAX_REV_COUNT,
+        max_visited: MAX_REV_VISITED,
+        ..git.rev.WalkOptions.default()
+    })
+    w.push(include_oid)
+    w.hide(exclude_oid)
+    let res_opt: Option<Vec<git.rev.Entry>> = try w.walk(mut store)
+    res_opt ?? []
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diff collection with honest truncation tracking & jump offsets
+// ---------------------------------------------------------------------------------------------
+
+priv struct DiffCollector {
+    pub lines: Vec<DiffLine> = [],
+    pub jumps: Vec<DiffFileJump> = [],
+    pub files_shown: u64 = 0,
+    pub files_total: u64 = 0,
+    pub files_truncated: bool = false,
+    pub lines_truncated: bool = false,
+}
+
+priv fn read_worktree_bytes_bounded(abs_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(abs_path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(st.kind is .File) || st.len > MAX_BLOB_BYTES {
+        return .None
+    }
+    let data = std.sys.Fs.read(abs_path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(data)
+}
+
+priv fn read_blob_bounded(mut store: git.object.Store, oid: Option<git.Oid>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(id) = oid else { return .Some([]) }
+    let data_opt: Option<Vec<u8>> = try store.read_blob(id)
+    let .Some(data) = data_opt else { return .None }
+    if data.len() > MAX_BLOB_BYTES {
+        return .None
+    }
+    .Some(data)
+}
+
+priv fn record_jump(mut dc: DiffCollector, path: str) {
+    dc.jumps.push(DiffFileJump {
+        path: path.clone(),
+        line_index: dc.lines.len(),
+    })
+}
+
+priv fn append_file_diff(
+    mut dc: DiffCollector,
+    fd: git.diff.FileDiff,
+    old_opt: Option<Vec<u8>>,
+    new_opt: Option<Vec<u8>>,
+) {
+    dc.files_total += 1
+    if dc.files_shown >= MAX_DIFF_FILES {
+        dc.files_truncated = true
+        return
+    }
+    if dc.lines.len() >= MAX_DIFF_LINES {
+        dc.files_truncated = true
+        dc.lines_truncated = true
+        return
+    }
+    record_jump(mut dc, fd.path)
+    dc.files_shown += 1
+
+    let .Some(old_data) = old_opt else {
+        dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/${fd.path} b/${fd.path}" })
+        if dc.lines.len() < MAX_DIFF_LINES {
+            dc.lines.push(DiffLine { kind: .Meta, text: "Binary files a/${fd.path} and b/${fd.path} differ (file too large)" })
+        }
+        return
+    }
+    let .Some(new_data) = new_opt else {
+        dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/${fd.path} b/${fd.path}" })
+        if dc.lines.len() < MAX_DIFF_LINES {
+            dc.lines.push(DiffLine { kind: .Meta, text: "Binary files a/${fd.path} and b/${fd.path} differ (file too large)" })
+        }
+        return
+    }
+    if is_binary_bytes(old_data) || is_binary_bytes(new_data) {
+        dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/${fd.path} b/${fd.path}" })
+        if dc.lines.len() < MAX_DIFF_LINES {
+            dc.lines.push(DiffLine { kind: .Meta, text: "Binary files a/${fd.path} and b/${fd.path} differ" })
+        }
+        return
+    }
+    let patch_bytes = git.diff.format_file_patch(
+        fd.path,
+        fd.old_mode,
+        fd.new_mode,
+        fd.old_oid,
+        fd.new_oid,
+        old_data,
+        new_data,
+        3,
+    )
+    let patch_text = patch_bytes.to_str() catch {
+        std.Malformed { .. } => return,
+    }
+    let cut = append_diff_lines(mut dc.lines, patch_text, MAX_DIFF_LINES)
+    if cut {
+        dc.lines_truncated = true
+    }
+}
+
+priv fn collect_untracked_preview(
+    repo_root: str,
+    files: Vec<ChangedFile>,
+    mut dc: DiffCollector,
+) -> bool needs { std.sys.Fs } {
+    let added_any = false
+    for i in 0..files.len() {
+        if !files[i].untracked || files[i].path.ends_with("/") {
+            continue
+        }
+        dc.files_total += 1
+        if dc.files_shown >= MAX_DIFF_FILES {
+            dc.files_truncated = true
+            continue
+        }
+        if dc.lines.len() >= MAX_DIFF_LINES {
+            dc.files_truncated = true
+            dc.lines_truncated = true
+            continue
+        }
+        let path = files[i].path
+        let abs = std.path.join(repo_root, path)
+        let .Some(raw_bytes) = read_worktree_bytes_bounded(abs) else {
+            record_jump(mut dc, path)
+            dc.files_shown += 1
+            added_any = true
+            dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/$path b/$path" })
+            if dc.lines.len() < MAX_DIFF_LINES {
+                dc.lines.push(DiffLine { kind: .Meta, text: "Untracked file $path (skipped: too large or unreadable)" })
+            }
+            continue
+        }
+        record_jump(mut dc, path)
+        dc.files_shown += 1
+        added_any = true
+        if is_binary_bytes(raw_bytes) {
+            dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/$path b/$path" })
+            if dc.lines.len() < MAX_DIFF_LINES {
+                dc.lines.push(DiffLine { kind: .Meta, text: "Binary untracked file $path" })
+            }
+            continue
+        }
+        let text = std.text.from_utf8(raw_bytes) catch {
+            std.Malformed { .. } => {
+                dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/$path b/$path" })
+                if dc.lines.len() < MAX_DIFF_LINES {
+                    dc.lines.push(DiffLine { kind: .Meta, text: "Untracked file $path (not UTF-8)" })
+                }
+                continue
+            },
+        }
+        dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/$path b/$path" })
+        if dc.lines.len() < MAX_DIFF_LINES {
+            dc.lines.push(DiffLine { kind: .Meta, text: "new file (untracked)" })
+        }
+        if dc.lines.len() < MAX_DIFF_LINES {
+            dc.lines.push(DiffLine { kind: .FileHeader, text: "--- /dev/null" })
+        }
+        if dc.lines.len() < MAX_DIFF_LINES {
+            dc.lines.push(DiffLine { kind: .FileHeader, text: "+++ b/$path" })
+        }
+        let lines = text.lines()
+        let lim = if lines.len() > 30 { 30 } else { lines.len() }
+        if dc.lines.len() < MAX_DIFF_LINES {
+            dc.lines.push(DiffLine { kind: .Hunk, text: "@@ -0,0 +1,$lim @@" })
+        }
+        for j in 0..lim {
+            if dc.lines.len() >= MAX_DIFF_LINES {
+                dc.lines_truncated = true
+                break
+            }
+            dc.lines.push(DiffLine { kind: .Added, text: "+${strip_trailing_cr(lines[j])}" })
+        }
+        if lines.len() > lim && dc.lines.len() < MAX_DIFF_LINES {
+            dc.lines.push(DiffLine { kind: .Meta, text: "... (untracked file, lines not shown: ${lines.len() - lim})" })
+        }
+    }
+    added_any
+}
+
+priv fn collect_repo_diffs(
+    repo: git.Repo,
+    head_tree: Option<git.Oid>,
+    ix: git.index.Index,
+    mut store: git.object.Store,
+    mut dc: DiffCollector,
+) -> (bool, bool) needs { std.sys.Fs } {
+    let has_wt_diff = false
+    let has_staged_diff = false
+
+    // Unstaged changes: index -> worktree
+    let wt_diffs_opt: Option<Vec<git.diff.FileDiff>> = try git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())
+    let wt_diffs: Vec<git.diff.FileDiff> = wt_diffs_opt ?? []
+    for i in 0..wt_diffs.len() {
+        let fd = wt_diffs[i]
+        let old_data = read_blob_bounded(mut store, fd.old_oid)
+        let new_data: Option<Vec<u8>> = if fd.kind is .Deleted {
+            .Some([])
+        } else {
+            read_worktree_bytes_bounded(std.path.join(repo.root, fd.path))
+        }
+        append_file_diff(mut dc, fd, old_data, new_data)
+        has_wt_diff = true
+    }
+
+    // Staged changes: HEAD tree -> index
+    let staged_diffs_opt: Option<Vec<git.diff.FileDiff>> = try git.diff.diff_tree_to_index(mut store, head_tree, ix, git.diff.TreeDiffOptions.default())
+    let staged_diffs: Vec<git.diff.FileDiff> = staged_diffs_opt ?? []
+    for i in 0..staged_diffs.len() {
+        let fd = staged_diffs[i]
+        let old_data = read_blob_bounded(mut store, fd.old_oid)
+        let new_data = read_blob_bounded(mut store, fd.new_oid)
+        append_file_diff(mut dc, fd, old_data, new_data)
+        has_staged_diff = true
+    }
+
+    (has_wt_diff, has_staged_diff)
+}
+
+priv fn has_file_path(files: Vec<ChangedFile>, path: str) -> bool {
+    for i in 0..files.len() {
+        if files[i].path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_ahead_diffs(
+    mut store: git.object.Store,
+    base_tree: Option<git.Oid>,
+    head_tree: Option<git.Oid>,
+    base_ref: str,
+    ahead_commits: Vec<str>,
+    mut files: Vec<ChangedFile>,
+    mut dc: DiffCollector,
+) -> bool needs { std.sys.Fs } {
+    if ahead_commits.is_empty() {
+        return false
+    }
+    if dc.lines.len() < MAX_DIFF_LINES {
+        dc.lines.push(DiffLine {
+            kind: .Meta,
+            text: "Commits ahead of $base_ref (${ahead_commits.len()}):",
+        })
+    }
+    let show_c = if ahead_commits.len() > 6 { 6 } else { ahead_commits.len() }
+    for i in 0..show_c {
+        if dc.lines.len() >= MAX_DIFF_LINES {
+            dc.lines_truncated = true
+            break
+        }
+        dc.lines.push(DiffLine { kind: .Meta, text: "  ↑ ${ahead_commits[i]}" })
+    }
+    if ahead_commits.len() > show_c && dc.lines.len() < MAX_DIFF_LINES {
+        dc.lines.push(DiffLine { kind: .Meta, text: "  … and ${ahead_commits.len() - show_c} more" })
+    }
+
+    let tree_diffs_opt: Option<Vec<git.diff.FileDiff>> = try git.diff.diff_trees(
+        mut store,
+        base_tree,
+        head_tree,
+        git.diff.TreeDiffOptions.default(),
+    )
+    let tree_diffs: Vec<git.diff.FileDiff> = tree_diffs_opt ?? []
+    for i in 0..tree_diffs.len() {
+        let fd = tree_diffs[i]
+        if files.len() < MAX_FILE_LIST && !has_file_path(files, fd.path) {
+            let xy = match fd.kind {
+                .Added => "↑A",
+                .Deleted => "↑D",
+                .Modified => "↑M",
+                .TypeChanged => "↑T",
+            }
+            files.push(ChangedFile {
+                xy,
+                path: fd.path.clone(),
+                staged: false,
+                unstaged: false,
+                untracked: false,
+                committed: true,
+            })
+        }
+        let old_data = read_blob_bounded(mut store, fd.old_oid)
+        let new_data = read_blob_bounded(mut store, fd.new_oid)
+        append_file_diff(mut dc, fd, old_data, new_data)
+    }
+    true
+}
+
+priv struct RepoTarget {
+    pub project: str,
+    pub label: str,
+    pub path: str,
+}
+
+priv fn make_error_entry(target: RepoTarget, err_msg: str) -> RepoEntry {
+    let diff_hash = compute_entry_diff_hash(0, 0, err_msg, [], [])
+    RepoEntry {
+        project: target.project.clone(),
+        label: target.label.clone(),
+        path: target.path.clone(),
+        branch: "(error)",
+        head_summary: "",
+        changed_count: 0,
+        staged_count: 0,
+        unstaged_count: 0,
+        untracked_count: 0,
+        files: [],
+        diff_lines: [],
+        diff_source: "error",
+        diff_hash,
+        open_error: err_msg.clone(),
+    }
+}
+
+priv fn join_sources(parts: Vec<str>) -> str {
+    if parts.is_empty() {
+        return "clean"
+    }
+    std.text.join(parts, " + ")
+}
+
+/// Formats a `git.Error` into a concise human-readable diagnostic.
+priv fn describe_git_error(err: git.Error) -> str {
+    match err {
+        .NotARepo => "Not a valid Git repository (.git is empty or incomplete)",
+        .BadGitFile => "The .git file is invalid or corrupt",
+        .UnsupportedFormat => "Unsupported Git repository format",
+        .RefNotFound => "Incomplete Git repository (missing HEAD or ref)",
+        .BadRef => "Corrupt Git ref (invalid HEAD)",
+        .RefLoop => "Circular Git symbolic ref",
+        .ObjectNotFound => "A Git object is missing from the object database",
+        .BadObject { .. } => "Corrupt Git object",
+        .BadPack { .. } | .BadPackIndex { .. } | .BadDelta { .. } => "Corrupt Git packfile",
+        .ChecksumMismatch | .DecompressFailed => "Git objects failed the integrity check",
+        .Index { error } => "Corrupt Git index ($error)",
+        _ => "Git error ($err)",
+    }
+}
+
+priv fn inspect_repo_inner(
+    target: RepoTarget,
+    global_ig: GlobalIgnore,
+) -> RepoEntry needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = git.open(target.path)?
+    // Validate HEAD exists so an empty `.git/` folder fails here instead of appearing unborn.
+    let _ = git.refs.read_head(repo)?
+    let head_oid: Option<git.Oid> = git.refs.resolve_head(repo)?
+    let branch_opt: Option<str> = git.refs.head_branch(repo)?
+
+    let branch = match branch_opt {
+        .Some(b) => b.clone(),
+        .None => match head_oid {
+            .Some(oid) => "detached@${oid.short_hex(7)}",
+            .None => "(unborn)",
+        },
+    }
+
+    let head_oid_hex = match head_oid {
+        .Some(oid) => oid.to_hex(),
+        .None => "",
+    }
+
+    let store: git.object.Store = git.object.Store.open(repo)?
+
+    let head_summary = ""
+    let head_tree: Option<git.Oid> = .None
+    if head_oid is .Some(oid) {
+        let short = oid.short_hex(7)
+        let commit_opt: Option<git.object.Commit> = try store.read_commit(oid)
+        match commit_opt {
+            .Some(c) => {
+                head_tree = .Some(c.tree)
+                head_summary = "$short ${c.summary}"
+            },
+            .None => {
+                head_summary = short
+            },
+        }
+    }
+
+    let raw_status: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
+
+    let staged_count: u64 = 0
+    let unstaged_count: u64 = 0
+    let untracked_count: u64 = 0
+    let changed_count: u64 = 0
+    let files: Vec<ChangedFile> = []
+
+    for i in 0..raw_status.len() {
+        let e = raw_status[i]
+        let is_untracked = e.worktree is .Untracked
+        if is_untracked && global_ig.is_ignored(e.path) {
+            continue
+        }
+        let is_staged = !(e.index is .Unchanged)
+        let is_unstaged = !(e.worktree is .Unchanged) && !is_untracked && !(e.worktree is .Ignored)
+        changed_count += 1
+        if is_staged { staged_count += 1 }
+        if is_unstaged { unstaged_count += 1 }
+        if is_untracked { untracked_count += 1 }
+        if files.len() < MAX_FILE_LIST {
+            files.push(ChangedFile {
+                xy: e.xy(),
+                path: e.path.clone(),
+                staged: is_staged,
+                unstaged: is_unstaged,
+                untracked: is_untracked,
+            })
+        }
+    }
+    let files_truncated = changed_count > files.len()
+
+    // Compute ahead/behind vs upstream or default base branch.
+    let base_ref = ""
+    let ahead_count: u64 = 0
+    let behind_count: u64 = 0
+    let ahead_commits: Vec<str> = []
+    let base_diff_tree: Option<git.Oid> = .None
+
+    if head_oid is .Some(h_oid) {
+        if resolve_base_ref(repo, branch_opt) is .Some((b_oid, b_label)) {
+            base_ref = b_label
+            if h_oid != b_oid {
+                let ahead_list = walk_commit_range(mut store, h_oid, b_oid)
+                ahead_count = ahead_list.len()
+                for ci in 0..ahead_list.len() {
+                    let ent = ahead_list[ci]
+                    ahead_commits.push("${ent.oid.short_hex(7)} ${ent.commit.summary}")
+                }
+                let behind_list = walk_commit_range(mut store, b_oid, h_oid)
+                behind_count = behind_list.len()
+                if ahead_count > 0 {
+                    let mb_opt_res: Option<Option<git.Oid>> = try git.rev.merge_base(mut store, h_oid, b_oid)
+                    let base_commit_oid = match mb_opt_res {
+                        .Some(.Some(mb)) => mb,
+                        _ => b_oid,
+                    }
+                    let base_commit_opt: Option<git.object.Commit> = try store.read_commit(base_commit_oid)
+                    if base_commit_opt is .Some(bc) {
+                        base_diff_tree = .Some(bc.tree)
+                    }
+                }
+            }
+        }
+    }
+
+    let dc = DiffCollector {}
+    let sources: Vec<str> = []
+
+    if changed_count > 0 {
+        let ix_opts = git.index.Options { include_oids: true, ..git.index.Options.default() }
+        let ix_opt: Option<git.index.Index> = try git.index.read_with(repo.git_dir, ix_opts)
+
+        if ix_opt is .Some(ix) {
+            let (wt_ok, st_ok) = collect_repo_diffs(repo, head_tree, ix, mut store, mut dc)
+            if wt_ok { sources.push("worktree") }
+            if st_ok { sources.push("staged") }
+        }
+
+        // Always preview untracked files, including in mixed repos with tracked/staged edits.
+        if untracked_count > 0 {
+            let ut_ok = collect_untracked_preview(repo.root, files, mut dc)
+            if ut_ok {
+                sources.push("untracked")
+            }
+        }
+    }
+
+    if ahead_count > 0 {
+        let ah_ok = collect_ahead_diffs(
+            mut store,
+            base_diff_tree,
+            head_tree,
+            base_ref,
+            ahead_commits,
+            mut files,
+            mut dc,
+        )
+        if ah_ok {
+            sources.push("commits")
+        }
+    }
+
+    let diff_source = if sources.is_empty() && changed_count > 0 {
+        "status"
+    } else {
+        join_sources(sources)
+    }
+
+    let diff_hash = compute_entry_diff_hash(changed_count, ahead_count, "", files, dc.lines)
+
+    RepoEntry {
+        project: target.project.clone(),
+        label: target.label.clone(),
+        path: target.path.clone(),
+        branch,
+        head_oid_hex,
+        head_summary,
+        base_ref,
+        ahead_count,
+        behind_count,
+        ahead_commits,
+        changed_count,
+        staged_count,
+        unstaged_count,
+        untracked_count,
+        files,
+        files_truncated,
+        diff_lines: dc.lines,
+        diff_file_jumps: dc.jumps,
+        diff_files_shown: dc.files_shown,
+        diff_files_total: dc.files_total,
+        diff_files_truncated: dc.files_truncated,
+        diff_lines_truncated: dc.lines_truncated,
+        diff_source,
+        diff_hash,
+    }
+}
+
+/// Inspects a single Git repository or linked worktree read-only using Blood's `git` package.
+/// Explicitly surfaces open/HEAD/store/status errors instead of masking them as clean trees.
+pub fn inspect_repo_with_ignore(
+    project: str,
+    label: str,
+    path: str,
+    global_ig: GlobalIgnore,
+) -> RepoEntry needs { std.sys.Fs } {
+    let target = RepoTarget { project: project.clone(), label: label.clone(), path: path.clone() }
+    try {
+        inspect_repo_inner(target, global_ig)?
+    } catch {
+        std.sys.IoError { kind, .. } => make_error_entry(target, "I/O error while reading the repository ($kind)"),
+        err => make_error_entry(target, describe_git_error(err)),
+    }
+}
+
+/// Scans `~/.t3/worktrees/<project>/<worktree>` read-only.
+priv fn scan_worktrees(home: str, global_ig: GlobalIgnore) -> Vec<RepoEntry> needs { std.sys.Fs } {
+    let base = std.path.join(home, ".t3/worktrees")
+    let out: Vec<RepoEntry> = []
+    let projects = std.sys.Fs.list(base) catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for i in 0..projects.len() {
+        let proj = projects[i]
+        if !(proj.kind is .Dir) {
+            continue
+        }
+        let proj_dir = std.path.join(base, proj.name)
+        let wts = std.sys.Fs.list(proj_dir) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for j in 0..wts.len() {
+            let wt = wts[j]
+            if !(wt.kind is .Dir) {
+                continue
+            }
+            let wt_path = std.path.join(proj_dir, wt.name)
+            if has_git_marker(wt_path) {
+                out.push(RepoEntry { is_worktree: true, ..inspect_repo_with_ignore(proj.name, wt.name, wt_path, global_ig) })
+            }
+        }
+    }
+    sort_entries(mut out)
+    out
+}
+
+/// Scans `~/.dotfiles` and every Git repository inside `~/dev/*` read-only.
+priv fn scan_local_repos(home: str, global_ig: GlobalIgnore) -> Vec<RepoEntry> needs { std.sys.Fs } {
+    let out: Vec<RepoEntry> = []
+    let dotfiles = std.path.join(home, ".dotfiles")
+    if has_git_marker(dotfiles) {
+        out.push(inspect_repo_with_ignore(".dotfiles", ".dotfiles", dotfiles, global_ig))
+    }
+    let dev_dir = std.path.join(home, "dev")
+    let entries = std.sys.Fs.list(dev_dir) catch {
+        std.sys.IoError { .. } => {
+            return out
+        },
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !(e.kind is .Dir) {
+            continue
+        }
+        let repo_path = std.path.join(dev_dir, e.name)
+        if has_git_marker(repo_path) {
+            out.push(inspect_repo_with_ignore(e.name, e.name, repo_path, global_ig))
+        }
+    }
+    sort_entries(mut out)
+    out
+}
+
+/// Every T3 Code worktree and then every local repository under `home`.
+pub fn scan_repos(home: str, xdg_config_home: Option<str>) -> Vec<RepoEntry> needs { std.sys.Fs } {
+    // An empty home would make the paths below relative to the current folder.
+    if home.is_empty() { return [] }
+    let global_ig = load_global_ignore(home, xdg_config_home)
+    let out = scan_worktrees(home, global_ig)
+    for e in scan_local_repos(home, global_ig) { out.push(e.clone()) }
+    out
+}

@@ -1,0 +1,386 @@
+/// Permanent snippets loaded from TOML with curated built-in defaults and fuzzy search.
+namespace clip_vault
+
+pub struct Snippet {
+    pub title: str
+    pub group: str
+    pub tags: Vec<str> = []
+    pub body: str
+    pub note: str = ""
+}
+
+pub enum SnippetSource {
+    File { path: str }
+    Embedded
+    FallbackBroken { path: str, reason: str }
+}
+
+pub struct SnippetLoad {
+    pub items: Vec<Snippet>
+    pub source: SnippetSource
+}
+
+pub struct SnippetError {
+    pub message: str
+}
+
+/// Curated permanent snippets when no user `snippets.toml` exists yet.
+pub fn default_snippets() -> Vec<Snippet> {
+    [
+        Snippet {
+            title: "Git compact status"
+            group: "Git"
+            tags: ["git", "status", "branch"]
+            body: "git status --short --branch"
+            note: "Brief summary of the working tree and upstream tracking."
+        }
+        Snippet {
+            title: "Git recent graph"
+            group: "Git"
+            tags: ["git", "log", "graph"]
+            body: "git log --oneline --decorate --graph -n 20"
+            note: "Last 20 commits with branches and tags."
+        }
+        Snippet {
+            title: "Git amend last commit"
+            group: "Git"
+            tags: ["git", "amend", "commit"]
+            body: "git commit --amend --no-edit"
+            note: "Adds staged changes to the last local commit."
+        }
+        Snippet {
+            title: "Git diff against base"
+            group: "Git"
+            tags: ["git", "diff", "files"]
+            body: "git diff --name-status origin/HEAD...HEAD"
+            note: "Lists files added, modified, or deleted since the base."
+        }
+        Snippet {
+            title: "Hyprland active window"
+            group: "Hyprland"
+            tags: ["hyprctl", "window", "class"]
+            body: "hyprctl activewindow -j | jq '{class, initialClass, title, workspace: .workspace.name, floating}'"
+            note: "Inspects the focused window's class, title, and workspace."
+        }
+        Snippet {
+            title: "Hyprland reload monitors"
+            group: "Hyprland"
+            tags: ["hyprctl", "reload", "monitors"]
+            body: "hyprctl reload && hyprctl monitors -j | jq -r '.[] | \"\\(.name): \\(.width)x\\(.height)@\\(.refreshRate) scale=\\(.scale)\"'"
+            note: "Reloads Hyprland and lists monitor resolution and scale."
+        }
+        Snippet {
+            title: "jq top-level schema"
+            group: "jq"
+            tags: ["jq", "json", "schema"]
+            body: "jq 'to_entries | map({key, type: (.value | type)})'"
+            note: "Quick look at the shape of a JSON object."
+        }
+        Snippet {
+            title: "jq filter array by field"
+            group: "jq"
+            tags: ["jq", "json", "filter"]
+            body: "jq -r '.[] | select(.status == \"error\") | \"\\(.time)\\t\\(.message)\"'"
+            note: "Extracts error records as tab-separated rows."
+        }
+        Snippet {
+            title: "chezmoi pending changes"
+            group: "chezmoi"
+            tags: ["chezmoi", "dotfiles", "diff"]
+            body: "chezmoi status && chezmoi diff --pager=cat"
+            note: "Reviews changes before you apply or re-add them."
+        }
+        Snippet {
+            title: "chezmoi dry-run apply"
+            group: "chezmoi"
+            tags: ["chezmoi", "apply", "dry-run"]
+            body: "chezmoi apply --dry-run --verbose"
+            note: "Previews dotfile changes without writing to disk."
+        }
+        Snippet {
+            title: "systemd boot errors"
+            group: "systemd"
+            tags: ["journalctl", "logs", "errors"]
+            body: "journalctl -b -p err..alert --no-pager -n 40"
+            note: "Last 40 error messages from the current boot."
+        }
+        Snippet {
+            title: "systemd failed services"
+            group: "systemd"
+            tags: ["systemctl", "user", "failures"]
+            body: "systemctl --user --failed --no-pager"
+            note: "Lists user units in a failed state."
+        }
+        Snippet {
+            title: "Short issue report"
+            group: "Templates"
+            tags: ["template", "bug", "issue"]
+            body: "Context:\n- What happens:\n- Steps to reproduce:\n- Expected result:\n- Verification:"
+            note: "Brief outline for reporting bugs or tasks."
+        }
+        Snippet {
+            title: "PR verification summary"
+            group: "Templates"
+            tags: ["template", "pr", "review"]
+            body: "Change:\n- \n\nTests run:\n- \n\nRisks or notes:\n- No schema changes."
+            note: "Concise template for pull request descriptions."
+        }
+    ]
+}
+
+priv fn first_nonempty_str(table: toml.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if table.get_str(key) is .Some(val) {
+            let trimmed = val.trim()
+            if !trimmed.is_empty() { return .Some(trimmed) }
+        }
+    }
+    .None
+}
+
+priv fn first_raw_str(table: toml.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if table.get_str(key) is .Some(val) {
+            if !val.trim().is_empty() { return .Some(val) }
+        }
+    }
+    .None
+}
+
+priv fn parse_tags(table: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = table.get_array("tags") else { return out }
+    for item in arr {
+        if item is toml.Value.Str { v } {
+            let t = v.trim()
+            if !t.is_empty() { out.push(t) }
+        }
+    }
+    out
+}
+
+/// Parses `snippets.toml` containing `[[snippet]]` (or `[[snippets]]`) entries.
+pub fn parse_snippets_toml(raw: str) -> Vec<Snippet> fails { SnippetError } {
+    let doc = toml.parse(raw) catch {
+        toml.Error { .. } => fail SnippetError { message: "invalid TOML" }
+    }
+    let list_opt: Option<Vec<toml.Value>> = match doc.get_array("snippet") {
+        .Some(xs) => .Some(xs)
+        .None => doc.get_array("snippets")
+    }
+    let .Some(entries) = list_opt else {
+        fail SnippetError { message: "missing [[snippet]] table" }
+    }
+    let out: Vec<Snippet> = []
+    // Spanish keys stay accepted so existing user files keep loading.
+    for entry in entries {
+        let .Some(title) = first_nonempty_str(entry, ["title", "name", "titulo"]) else {
+            fail SnippetError { message: "a snippet has no title" }
+        }
+        let .Some(body) = first_raw_str(entry, ["body", "content", "text", "contenido"]) else {
+            fail SnippetError { message: "snippet \"$title\" has no body" }
+        }
+        let group = first_nonempty_str(entry, ["group", "category", "grupo"]) ?? "General"
+        let note = first_nonempty_str(entry, ["note", "description", "nota"]) ?? ""
+        let tags = parse_tags(entry)
+        out.push(Snippet { title, group, tags, body, note })
+    }
+    if out.is_empty() {
+        fail SnippetError { message: "no snippets defined" }
+    }
+    out
+}
+
+/// Path to `clip-vault/snippets.toml` under `config_base`.
+pub fn snippets_path(config_base: str) -> str {
+    std.path.join(config_base, "clip-vault/snippets.toml")
+}
+
+/// Loads snippets from `<config_base>/clip-vault/snippets.toml`, falling back to built-in snippets
+/// when absent or malformed (preserving an honest error reason on broken files).
+pub fn load_snippets(config_base: Option<str>) -> SnippetLoad needs { std.sys.Fs } {
+    let .Some(base) = config_base else {
+        return SnippetLoad { items: default_snippets(), source: .Embedded }
+    }
+    let path = snippets_path(base)
+    let has_file = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !has_file {
+        return SnippetLoad { items: default_snippets(), source: .Embedded }
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return SnippetLoad {
+            items: default_snippets()
+            source: .FallbackBroken { path, reason: "could not read the file" }
+        }
+        std.Malformed { .. } => return SnippetLoad {
+            items: default_snippets()
+            source: .FallbackBroken { path, reason: "invalid UTF-8 encoding" }
+        }
+    }
+    let items = parse_snippets_toml(raw) catch {
+        SnippetError { message } => return SnippetLoad {
+            items: default_snippets()
+            source: .FallbackBroken { path, reason: message }
+        }
+    }
+    SnippetLoad { items, source: .File { path } }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_word_sep(b: u8) -> bool {
+    b == ' ' || b == '-' || b == '_' || b == '/' || b == '.' || b == ':' || b == '\n' || b == '\t'
+}
+
+/// Scores a single whitespace-free fuzzy token against `target` (higher is better).
+pub fn fuzzy_token_score(token: str, target: str) -> Option<i64> {
+    if token.is_empty() { return .Some(0) }
+    let t_len = token.len()
+    let s_len = target.len()
+    if t_len > s_len { return .None }
+    let qi: u64 = 0
+    let score: i64 = 0
+    let streak: i64 = 0
+    let prev_matched = false
+    for si in 0..s_len {
+        let tc = ascii_lower_byte(token.byte(qi))
+        let sc = ascii_lower_byte(target.byte(si))
+        if tc == sc {
+            score += 12
+            if si == 0 {
+                score += 24
+            } else if is_word_sep(target.byte(si - 1)) {
+                score += 16
+            }
+            if prev_matched {
+                streak += 1
+                score += 10 + streak * 4
+            } else {
+                streak = 0
+            }
+            prev_matched = true
+            qi += 1
+            if qi == t_len { break }
+        } else {
+            prev_matched = false
+            streak = 0
+            if qi > 0 { score -= 1 }
+        }
+    }
+    if qi < t_len { return .None }
+    // Prefer tighter, shorter matches when subsequence scores tie.
+    score -= (s_len - t_len).to_i64() / 4
+    .Some(score)
+}
+
+priv fn score_snippet(sn: Snippet, tokens: [str]) -> Option<i64> {
+    if tokens.len == 0 { return .Some(0) }
+    let total: i64 = 0
+    for tok in tokens {
+        let best: Option<i64> = .None
+        if fuzzy_token_score(tok, sn.title) is .Some(sc) {
+            best = .Some(sc * 4 + 40)
+        }
+        if fuzzy_token_score(tok, sn.group) is .Some(sc) {
+            let weighted = sc * 3 + 24
+            if best is .None || (best is .Some(cur) && weighted > cur) { best = .Some(weighted) }
+        }
+        for tag in sn.tags {
+            if fuzzy_token_score(tok, tag) is .Some(sc) {
+                let weighted = sc * 3 + 20
+                if best is .None || (best is .Some(cur) && weighted > cur) { best = .Some(weighted) }
+            }
+        }
+        if fuzzy_token_score(tok, sn.body) is .Some(sc) {
+            let weighted = sc
+            if best is .None || (best is .Some(cur) && weighted > cur) { best = .Some(weighted) }
+        }
+        if !sn.note.is_empty() {
+            if fuzzy_token_score(tok, sn.note) is .Some(sc) {
+                let weighted = sc
+                if best is .None || (best is .Some(cur) && weighted > cur) { best = .Some(weighted) }
+            }
+        }
+        let .Some(hit) = best else { return .None }
+        total += hit
+    }
+    .Some(total)
+}
+
+@derive(Copy)
+struct Ranked {
+    idx: u64
+    score: i64
+}
+
+/// Returns indices into `items` matching all space-separated fuzzy tokens, ranked best-first.
+pub fn filter_snippets(items: [Snippet], query: str) -> Vec<u64> {
+    let raw_parts = query.trim().split(" ")
+    let tokens: Vec<str> = []
+    for p in raw_parts {
+        let t = p.trim()
+        if !t.is_empty() { tokens.push(t) }
+    }
+    if tokens.is_empty() {
+        let all: Vec<u64> = Vec.with_capacity(items.len)
+        for i in 0..items.len { all.push(i) }
+        return all
+    }
+    let ranked: Vec<Ranked> = []
+    for i in 0..items.len {
+        if score_snippet(items[i], tokens.view_of()) is .Some(score) {
+            ranked.push(Ranked { idx: i, score })
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.idx < b.idx {
+            .Less
+        } else if a.idx > b.idx {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(ranked.len())
+    for r in ranked { out.push(r.idx) }
+    out
+}
+
+/// First non-empty line of a snippet body, clipped for list rows.
+pub fn snippet_preview_line(body: str, max_chars: u64) -> str {
+    let lines = body.lines()
+    let line = ""
+    for l in lines {
+        let t = l.trim()
+        if !t.is_empty() {
+            line = t
+            break
+        }
+    }
+    truncate_chars(line, max_chars)
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalars, adding an ellipsis when shortened.
+pub fn truncate_chars(text: str, max_chars: u64) -> str {
+    if max_chars == 0 || text.is_empty() { return "" }
+    let i: u64 = 0
+    let count: u64 = 0
+    let cut: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if count + 1 == max_chars { cut = i }
+        count += 1
+        i += d.len
+        if d.len == 0 { break }
+        if count > max_chars {
+            return "${text[0..cut]}…"
+        }
+    }
+    text.clone()
+}

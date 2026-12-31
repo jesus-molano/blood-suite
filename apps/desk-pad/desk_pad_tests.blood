@@ -1,0 +1,336 @@
+/// Exhaustive unit and keyboard-first scene tests for Desk Pad.
+namespace desk_pad
+
+priv fn eval_one(line: str) -> EvalRow {
+    let s = eval_sheet([line.clone()])
+    s.rows[0].clone()
+}
+
+priv fn step_scene(mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, s: State) {
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn send_key(mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, mut s: State, key: ui.KeyIn, mods: ui.Mods) {
+    step_scene(mut w, mut sh, s)
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, mut sh, s)
+}
+
+// --- Exact Arithmetic & Safety ---
+
+test "exact decimal arithmetic avoids binary float drift" {
+    let r = eval_one("0.1 + 0.2")
+    assert r.kind == .Value
+    assert r.display == "0.3"
+    assert eval_one("(10 - 2.5) * 4 / 3").display == "10"
+    assert eval_one("-5 + 2^4").display == "11"
+    assert eval_one("2^-2").display == "0.25"
+    assert eval_one("1 / 3").display == "0.33333333"
+}
+
+test "division by zero and unsafe exponents return clean errors without panic" {
+    let r0 = eval_one("42 / 0")
+    assert r0.kind == .Error
+    assert r0.display == "÷ 0"
+
+    let r1 = eval_one("10 / (5 - 5)")
+    assert r1.kind == .Error
+    assert r1.display == "÷ 0"
+
+    let rexp = eval_one("2 ^ 999")
+    assert rexp.kind == .Error
+    assert rexp.display == "invalid exponent"
+
+    let rfrac = eval_one("2 ^ 0.5")
+    assert rfrac.kind == .Error
+    assert rfrac.display == "invalid exponent"
+
+    let huge = eval_one("0x11112222333344445")
+    assert huge.kind == .Error
+    assert huge.display == "overflow"
+
+    let frac_hex = eval_one("hex(1.5)")
+    assert frac_hex.kind == .Error
+    assert frac_hex.display == "integer required"
+}
+
+// --- Percentages (ES & EN) ---
+
+test "percentages work in Spanish and English forms" {
+    assert eval_one("20% de 1450").display == "290"
+    assert eval_one("20% of 1450").display == "290"
+    assert eval_one("1450 + 21%").display == "1754.5"
+    assert eval_one("1450 - 15%").display == "1232.5"
+}
+
+// --- Variables, ans/prev, sum/suma ---
+
+test "variables, ans/prev, and sum/suma thread across lines accurately" {
+    let sheet = eval_sheet([
+        "price = 49.90"
+        "total = price * 3"
+        "total + 21%"
+        "ans + 0.863"
+        "prev * 2"
+        "sum"
+        "suma"
+    ])
+    assert sheet.rows[0].display == "49.9"
+    assert sheet.rows[1].display == "149.7"
+    assert sheet.rows[2].display == "181.137"
+    assert sheet.rows[3].display == "182"
+    assert sheet.rows[4].display == "364"
+    // 49.9 + 149.7 + 181.137 + 182 + 364 = 926.737; `sum`/`suma` do not double-count.
+    assert sheet.rows[5].display == "926.737"
+    assert sheet.rows[6].display == "926.737"
+    assert sheet.total_text == "926.737"
+}
+
+test "English and Spanish formula keywords evaluate identically in any case" {
+    let pairs: Vec<(str, str)> = [
+        ("20% of 1450", "20% de 1450")
+        ("20% OF 1450", "20% DE 1450")
+        ("1024 MiB in GiB", "1024 MiB en GiB")
+        ("1024 MiB to GiB", "1024 MiB a GiB")
+        ("1920 px in rem", "1920 px en rem")
+        ("1.5 rem to px", "1.5 rem a px")
+        ("90m in h", "90m en h")
+        ("2h 30m to m", "2h 30m a m")
+        ("90m TO h", "90m A h")
+    ]
+    for (english, spanish) in pairs {
+        let en = eval_one(english)
+        assert en.kind == .Value
+        assert en == eval_one(spanish)
+    }
+
+    let sums = eval_sheet(["40", "2", "sum * 2", "suma"])
+    assert sums.rows[2].display == "84"
+    assert sums.rows[3].display == "126"
+    assert eval_sheet(["40", "2", "suma * 2", "sum"]) == sums
+}
+
+// --- Programming Bases & RGB Swatch ---
+
+test "hex, RGB swatch, binary literals, hex(), and bin() evaluate accurately" {
+    let color_row = eval_one("0x5ed3e6")
+    assert color_row.kind == .Value
+    assert color_row.display == "6214630 · rgb(94, 211, 230)"
+    assert color_row.swatch == .Some(0x5ed3e6u32)
+
+    let short_hex = eval_one("0xff")
+    assert short_hex.display == "255"
+    assert short_hex.swatch is .None
+
+    assert eval_one("0b10110101").display == "181"
+    assert eval_one("0x10 + 0b101").display == "21"
+    assert eval_one("hex(255)").display == "0xff"
+    assert eval_one("bin(42)").display == "0b101010"
+}
+
+// --- Conversions: Bytes, Pixels, Durations, Unix Timestamps ---
+
+test "byte conversions handle SI and IEC units cleanly" {
+    assert eval_one("873 MB in GiB").display == "0.813 GiB"
+    assert eval_one("1024 MiB a GiB").display == "1 GiB"
+    assert eval_one("1.5 GiB en MiB").display == "1536 MiB"
+    assert eval_one("2 KB in B").display == "2000 B"
+}
+
+test "pixel and rem conversions use base 16" {
+    assert eval_one("1920 px a rem").display == "120 rem"
+    assert eval_one("24 px en rem").display == "1.5 rem"
+    assert eval_one("1.5 rem a px").display == "24 px"
+}
+
+test "duration arithmetic and unit conversion work accurately" {
+    assert eval_one("2h 40m + 45m").display == "3h 25m"
+    assert eval_one("90m en h").display == "1.5 h"
+    assert eval_one("2h 30m a m").display == "150 m"
+    assert eval_one("1h 15m - 30m").display == "45m"
+}
+
+test "unix timestamp conversion outputs ISO UTC without overflow" {
+    let ts_row = eval_one("ts 1735660000")
+    assert ts_row.kind == .Value
+    assert ts_row.display == "2024-12-31T15:46:40Z"
+
+    let oob = eval_one("ts 99999999999999")
+    assert oob.kind == .Error
+    assert oob.display == "out of range"
+}
+
+// --- Notes & Comments ---
+
+test "comments and free-form notes stay calm without noisy errors" {
+    let sheet = eval_sheet([
+        "# Deployment notes"
+        "Check the certificates before Monday"
+        ""
+        "0.1 + 0.2"
+    ])
+    assert sheet.rows[0].kind == .Note && sheet.rows[0].display.is_empty()
+    assert sheet.rows[1].kind == .Note && sheet.rows[1].display.is_empty()
+    assert sheet.rows[2].kind == .Empty && sheet.rows[2].display.is_empty()
+    assert sheet.rows[3].kind == .Value && sheet.rows[3].display == "0.3"
+}
+
+// --- Persistence (0600 in TempDir) ---
+
+test "save_pad writes atomically with 0600 permissions and lossless round-trip" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desk-pad-test-")?
+        defer dir.close_quiet()
+
+        let path = dir.join("desk-pad/pad.txt")?
+        let lines: Vec<str> = ["# Notes · año", "price = 49.90", "price * 3", ""]
+        save_pad(path, lines.view_of())?
+
+        let st = std.sys.Fs.lstat(path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        let loaded = load_pad(path)
+        assert loaded == lines
+    }
+}
+
+// --- CLI Parsing ---
+
+priv fn cli_error(args: [str]) -> str {
+    let _ = parse_cli(args) catch { BadCliArg { msg } => return msg }
+    ""
+}
+
+test "parse_cli handles window, toggle, screenshot, help, and rejects unknown flags" {
+    let a = parse_cli(["--window", "--toggle"])?
+    assert a.standard_window && a.toggle && !a.show_help && a.screenshot_path is .None
+
+    let b = parse_cli(["--screenshot", "/tmp/out.png"])?
+    assert b.screenshot_path == .Some("/tmp/out.png")
+
+    let c = parse_cli(["--help"])?
+    assert c.show_help
+
+    assert cli_error(["--unknown"]) == "Unknown option: --unknown"
+    assert cli_error(["--screenshot"]) == "Missing PNG path after --screenshot"
+
+    assert HELP_TEXT.contains("Usage:") && HELP_TEXT.contains("--screenshot PATH")
+}
+
+// --- Visible Copy & Accessible Labels ---
+
+test "demo sheet evaluates every line after its title" {
+    let sheet = eval_sheet(demo_lines().view_of())
+    assert sheet.rows[0].kind == .Note
+    for i in 1..sheet.rows.len() { assert sheet.rows[i].kind == .Value }
+    assert sheet.rows[7].display == "120 rem"
+}
+
+test "header, hints, placeholder, and field label read in English" {
+    let s = State.from_lines([""], cachy_kit.Palette {}, false)
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let desk = ui.key("desk")
+    let mode = desk.child("hdr").child("hl").child("mode")
+    let hints = desk.child("ftr").child("hints")
+
+    step_scene(mut w, mut sh, s)
+    assert w.a11y.speak(mode).contains("Edit")
+    assert w.a11y.speak(desk.child("hdr").child("count")).contains("1 line")
+    assert w.a11y.speak(hints).contains("Ctrl+Shift+C copy sheet")
+    assert w.a11y.speak(line_field_id(s.active_id())).contains("Line 1")
+
+    send_key(mut w, mut sh, mut s, .Escape, ui.Mods {})
+    assert w.a11y.speak(mode).contains("Navigate")
+    assert w.a11y.speak(hints).contains("d delete")
+    let placeholder = desk.child("sheet").index(s.active_id()).child("txt")
+    assert w.a11y.speak(placeholder).contains("Type an expression or note")
+}
+
+test "copy and undo actions report English notices" {
+    let s = State.from_lines(["10 + 5", "# note"], cachy_kit.Palette {}, false)
+    s.editing = false
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+
+    send_key(mut w, mut sh, mut s, .Char { ch: 'y' }, ui.Mods {})
+    assert s.notice == "Result copied"
+    send_key(mut w, mut sh, mut s, .Char { ch: 'c' }, ui.Mods {})
+    assert s.notice == "Sheet copied"
+    send_key(mut w, mut sh, mut s, .Char { ch: 'j' }, ui.Mods {})
+    send_key(mut w, mut sh, mut s, .Char { ch: 'y' }, ui.Mods {})
+    assert s.notice == "No result to copy"
+    send_key(mut w, mut sh, mut s, .Char { ch: 'd' }, ui.Mods {})
+    send_key(mut w, mut sh, mut s, .Char { ch: 'u' }, ui.Mods {})
+    assert s.notice == "Line restored"
+}
+
+// --- Keyboard-First Scene Interaction ---
+
+test "edit mode typing does not steal navigation letters and Ctrl+Enter copies active result" {
+    let s = State.from_lines(["0.1 + 0.2", "10 + 5"], cachy_kit.Palette {}, false)
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, mut sh, s)
+
+    // Focus line 0 field and type characters that are nav commands (`j`, `k`, `q`, `d`).
+    w.input_with(mut s, .Focus { id: line_field_id(s.active_id()) }, draw, on)
+    step_scene(mut w, mut sh, s)
+
+    // Copy active result with Ctrl+Enter (delivered as cmd on Linux).
+    send_key(mut w, mut sh, mut s, .Enter, ui.Mods { cmd: true })
+    assert s.pending_copy == .Some("0.3")
+    assert !s.quit_requested
+
+    // Insert line below via Enter and type `q` + `=` + `7` — must NOT quit or move.
+    send_key(mut w, mut sh, mut s, .Enter, ui.Mods {})
+    assert s.lines.len() == 3 && s.active == 1 && s.editing
+    send_key(mut w, mut sh, mut s, .Char { ch: 'q' }, ui.Mods {})
+    send_key(mut w, mut sh, mut s, .Char { ch: '=' }, ui.Mods {})
+    send_key(mut w, mut sh, mut s, .Char { ch: '7' }, ui.Mods {})
+    assert !s.quit_requested
+    assert s.lines[1].text == "q=7"
+    assert s.sheet.rows[1].display == "7"
+}
+
+test "navigation mode supports Esc, j/k, g/G, o, d, u, y, c, and q without side effects" {
+    let s = State.from_lines(["10 + 5", "20 * 2", "0.1 + 0.2"], cachy_kit.Palette {}, false)
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    step_scene(mut w, mut sh, s)
+    w.input_with(mut s, .Focus { id: line_field_id(s.active_id()) }, draw, on)
+    step_scene(mut w, mut sh, s)
+
+    // Esc exits edit mode to navigation mode.
+    send_key(mut w, mut sh, mut s, .Escape, ui.Mods {})
+    assert !s.editing
+    assert !s.quit_requested
+
+    // j moves down, k moves up, G goes bottom, g goes top.
+    send_key(mut w, mut sh, mut s, .Char { ch: 'j' }, ui.Mods {})
+    assert s.active == 1
+    send_key(mut w, mut sh, mut s, .Char { ch: 'G' }, ui.Mods { shift: true })
+    assert s.active == 2
+    send_key(mut w, mut sh, mut s, .Char { ch: 'g' }, ui.Mods {})
+    assert s.active == 0
+
+    // y copies active line result; c copies whole sheet.
+    send_key(mut w, mut sh, mut s, .Char { ch: 'y' }, ui.Mods {})
+    assert s.pending_copy == .Some("15")
+    send_key(mut w, mut sh, mut s, .Char { ch: 'c' }, ui.Mods {})
+    assert s.pending_copy == .Some("10 + 5 = 15\n20 * 2 = 40\n0.1 + 0.2 = 0.3")
+
+    // d deletes line 0, u restores it.
+    send_key(mut w, mut sh, mut s, .Char { ch: 'd' }, ui.Mods {})
+    assert s.lines.len() == 2 && s.lines[0].text == "20 * 2"
+    send_key(mut w, mut sh, mut s, .Char { ch: 'u' }, ui.Mods {})
+    assert s.lines.len() == 3 && s.lines[0].text == "10 + 5"
+
+    // o inserts line below and enters edit mode, then Esc returns to nav, q quits.
+    send_key(mut w, mut sh, mut s, .Char { ch: 'o' }, ui.Mods {})
+    assert s.lines.len() == 4 && s.active == 1 && s.editing
+    send_key(mut w, mut sh, mut s, .Escape, ui.Mods {})
+    assert !s.editing
+    send_key(mut w, mut sh, mut s, .Char { ch: 'q' }, ui.Mods {})
+    assert s.quit_requested
+}

@@ -1,0 +1,125 @@
+/// The controls both tabs share, in Noctalia's live palette. `ui.kit` buttons and segments only take
+/// a fixed theme and the system font, so these are built on `ui.View` with the palette's roles.
+namespace agent_hub
+
+/// Line height of the window's fonts, as a multiple of their size.
+const LINE_RATIO: f32 = 1.21
+const DIMMED: f32 = 0.45
+
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+fn wash(bg: u32, fg: u32, alpha: f32) -> ui.Color { ui.Color.over_srgb(ink(bg), ink(fg), alpha) }
+
+fn write(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(rgb)) })
+    v.text(key, text, st)
+}
+
+/// One line that takes the width left in its row and ends in an ellipsis when it does not fit.
+fn write_line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(rgb)) })
+    v.text_box(key, text, .Fill, .Fixed(size * LINE_RATIO + 1.0), st)
+}
+
+/// One icon. The words beside it, or its button's label, name it.
+fn icon(mut v: ui.View<Msg>, glyph: str, size: f32, rgb: u32) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, noctalia_ui.FACE_ICON, .Center), color: .Some(ink(rgb)) })
+    v.text("icon", glyph, st)
+    v.decorative()
+}
+
+/// `glyph`, or nothing when the icon font is missing.
+fn Session.glyph(s: Session, glyph: str) -> Option<str> { if s.icons { .Some(glyph.clone()) } else { .None } }
+
+fn hairline(mut v: ui.View<Msg>, key: str, p: cachy_kit.Palette) {
+    let st = v.style(ui.Style { bg: .Some(ink(p.outline)) })
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+}
+
+/// A shortcut without a button of its own.
+struct Hint { chord: str, does: str }
+
+/// The keys are in the fixed-width face, where `l` cannot be taken for a capital `i`.
+fn hints(mut v: ui.View<Msg>, list: [Hint], p: cachy_kit.Palette) {
+    v.row("hints", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        for i in 0..list.len() {
+            v.row_ix(i, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                write(mut v, "chord", list[i].chord, 11.0, noctalia_ui.FACE_DIGITS, p.on_surface)
+                write(mut v, "does", list[i].does, 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            }
+        }
+    }
+}
+
+struct Look {
+    w: ui.Sizing = .Hug
+    h: f32 = 28.0
+    size: f32 = 12.0
+    pad_x: f32 = 10.0
+    radius: f32 = 7.0
+    align: ui.TextAlign = .Center
+    fg: u32
+    /// `.None` leaves the button flat until it is hovered.
+    bg: Option<u32> = .None
+    under: u32
+    enabled: bool = true
+    icon: Option<str> = .None
+    /// Shows only the icon; the label is still read aloud.
+    bare: bool = false
+    /// The key that does the same, shown before the label.
+    chord: str = ""
+}
+
+/// A button. When disabled it keeps its place but has no route, so neither clicks nor keys reach it.
+fn button(mut v: ui.View<Msg>, key: str, label: str, look: Look, move msg: Msg) {
+    if look.icon.is_some() || !look.chord.is_empty() {
+        row_button(mut v, key, label, look, move msg)
+        return
+    }
+    let base = look.bg ?? look.under
+    let style = ui.Style {
+        font: ui.Font.aligned(look.size, noctalia_ui.FACE_STRONG, look.align)
+        bg: .Some(ink(base))
+        color: .Some(ink(look.fg))
+        radius: look.radius
+        // Labels sit at the top of their box, so the padding centres them.
+        pad: ui.Insets.xy(look.pad_x, (look.h - look.size * LINE_RATIO) * 0.5)
+        focus_for: v.scope_id().child(key)
+    }
+    if !look.enabled {
+        let _ = move msg
+        let st = v.style(ui.Style { opacity: DIMMED, ..style })
+        v.text_box(key, label, look.w, .Fixed(look.h), st)
+        v.describe(ui.DISABLED, "")
+        return
+    }
+    let st = v.style(ui.Style {
+        hover_bg: .Some(wash(base, look.fg, 0.10))
+        pressed_bg: .Some(wash(base, look.fg, 0.18))
+        ..style
+    })
+    v.button_box(key, label, look.w, .Fixed(look.h), st, move msg)
+}
+
+/// A button with an icon or a key before its label. `button_box` takes one font, so this is a row.
+priv fn row_button(mut v: ui.View<Msg>, key: str, label: str, look: Look, move msg: Msg) {
+    let base = look.bg ?? look.under
+    let style = ui.Style {
+        bg: .Some(ink(base)), radius: look.radius
+        pad: ui.Insets.xy(look.pad_x, 0.0), focus_for: v.scope_id().child(key)
+    }
+    let st = v.style(if look.enabled {
+        ui.Style { hover_bg: .Some(wash(base, look.fg, 0.10)), pressed_bg: .Some(wash(base, look.fg, 0.18)), ..style }
+    } else {
+        ui.Style { opacity: DIMMED, ..style }
+    })
+    v.row(key, ui.Box { w: look.w, h: .Fixed(look.h), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        if look.enabled { v.on_click(move msg) } else { v.describe(ui.DISABLED, "") }
+        v.describe_label(label)
+        if look.icon is .Some(glyph) { icon(mut v, glyph, look.size + 2.0, look.fg) }
+        if !look.chord.is_empty() {
+            write(mut v, "chord", look.chord, look.size - 1.0, noctalia_ui.FACE_DIGITS, look.fg)
+            v.decorative()
+        }
+        if !look.bare { write(mut v, "label", label, look.size, noctalia_ui.FACE_STRONG, look.fg) }
+    }
+}

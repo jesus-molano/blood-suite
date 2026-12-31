@@ -1,0 +1,123 @@
+namespace cachy_cockpit
+
+priv const AGENT_CGROUP: str = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/app-t3code-agents.slice/app-t3code-agents-dcc15d5bc6f8.slice/t3code-claude-1830985a.scope\n"
+priv const SERVICE_CGROUP: str = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/t3code.service\n"
+
+priv fn server() -> Process {
+    Process { comm: "node", programs: ["node", "vite.js"], uid: .Some(1000), cgroup: AGENT_CGROUP, start: .Some(42), project: "store" }
+}
+
+priv fn guard(p: Process) -> Guard { guard_of(812, p, 5, 1000) }
+
+test "what agents start may be stopped, and the T3 Code service may not" {
+    assert guard(server()) == Guard.Allowed
+    assert guard(Process { cgroup: SERVICE_CGROUP, ..server() }) == Guard.T3Service
+    assert guard(Process { cgroup: "0::/user.slice/t3code.service/child.scope", ..server() }) == Guard.T3Service
+    assert !in_t3_service("0::/user.slice/not-t3code.service-ish.scope")
+}
+
+test "critical processes are blocked by name, also when the kernel cut it" {
+    for name in ["t3", "t3code", "cloudflared", "agy", "claude", "codex", "Hyprland", "noctalia", "pipewire", "pipewire-pulse",
+        "wireplumber", "deskflow", "deskflow-core", "localsend", "localsend-contr", "kanata", "1password",
+        "xdg-desktop-portal", "xdg-desktop-por", "xdg-desktop-portal-hyprland", "dbus-broker", "dbus-broker-lau"] {
+        assert is_critical_name(name)
+        assert guard(Process { comm: name.clone(), ..server() }) == Guard.Critical
+    }
+    for name in ["node", "bun", "t3-storefront", "vite", "python3", "codex-docs", "xdg-desktop", ""] { assert !is_critical_name(name) }
+}
+
+test "a critical program is recognized by the script Node runs" {
+    let p = Process { comm: "MainThread", programs: parse_programs("node\0/usr/lib/node_modules/.bin/claude\0--resume"), ..server() }
+    assert p.programs == ["node", "claude"]
+    assert guard(p) == Guard.Critical
+}
+
+test "own process, other users and unreadable identities are blocked" {
+    assert guard_of(5, server(), 5, 1000) == Guard.Itself
+    assert guard(Process { uid: .Some(0), ..server() }) == Guard.OtherUser
+    assert guard(Process { uid: .None, ..server() }) == Guard.Unknown
+    assert guard(Process { start: .None, ..server() }) == Guard.Unknown
+    assert guard(Process { cgroup: "", ..server() }) == Guard.Unknown
+    assert guard_of(1, server(), 5, 1000) == Guard.Unknown
+    assert parse_uid("Name:\tnode\nUid:\t1000\t1000\t1000\t1000\n") == Option<u64>.Some(1000)
+    assert parse_uid("Name:\tnode\n") == Option<u64>.None
+}
+
+test "a stop goes ahead only for the very process that was shown" {
+    let p = Port { number: 5173, pid: 812, process: "node", address: "127.0.0.1", start: 42, guard: .Allowed }
+    let sockets = "LISTEN 0 511 127.0.0.1:5173 0.0.0.0:* users:((\"node\",pid=812,fd=30))\n"
+    assert still_same(p, server(), sockets, 5, 1000)
+    // The pid was reused.
+    assert !still_same(p, Process { start: .Some(43), ..server() }, sockets, 5, 1000)
+    assert !still_same(p, Process { start: .None, ..server() }, sockets, 5, 1000)
+    assert !still_same(Port { start: 0, ..p.clone() }, server(), sockets, 5, 1000)
+    // It became something critical, or changed hands.
+    assert !still_same(p, Process { comm: "claude", ..server() }, sockets, 5, 1000)
+    assert !still_same(p, Process { uid: .Some(0), ..server() }, sockets, 5, 1000)
+    // The port moved on.
+    assert !still_same(p, server(), sockets.replace("pid=812", "pid=813"), 5, 1000)
+    assert !still_same(p, server(), "", 5, 1000)
+}
+
+test "the second look tells a closed port from a stubborn or restarted one" {
+    let p = Port { number: 5173, pid: 812, process: "node", address: "127.0.0.1" }
+    let (gone, gone_bad) = recheck_text(p, "")
+    assert gone == "Stopped node on :5173"
+    assert !gone_bad
+    let row = "LISTEN 0 511 *:5173 *:* users:((\"node\",pid=812,fd=30))\n"
+    let (same, same_bad) = recheck_text(p, row)
+    assert same.starts_with("Still listening") && same_bad
+    let (again, again_bad) = recheck_text(p, row.replace("812", "990"))
+    assert again.contains("started again") && again_bad
+}
+
+test "parse_dev_ports reads the token and both address families" {
+    let text = "port_5173_pid_9_addr_127.0.0.1\tPort 5173 (127.0.0.1) - node - store\nport_3000_pid_8_addr_::\tPort 3000 (::) - bun\nport_5173_pid_9_addr_::1\tPort 5173 (::1) - node - store\nnoise\nport_x_pid_9_addr_::1\tPort x (::1) - node\n"
+    let list = parse_dev_ports(text)
+    assert list.len() == 3
+    assert list[1] == Listener { port: 3000, pid: 8, address: "::", process: "bun" }
+    let ports = merge_listeners(list)
+    assert ports.len() == 2
+    assert ports[0].number == 3000
+    assert ports[1].address == "127.0.0.1"
+    assert ports[1].more == 1
+    assert parse_dev_ports("").is_empty()
+}
+
+test "parse_sockets keeps owners, interfaces and shared sockets apart" {
+    let text = "LISTEN 0 511 192.168.1.35:3773 0.0.0.0:* users:((\"t3\",pid=909,fd=100))\nLISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*\nLISTEN 0 1024 [::]:8080 [::]:* users:((\"node\",pid=2,fd=3),(\"node\",pid=4,fd=3))\nESTAB 0 0 a:1 b:2\n"
+    let list = parse_sockets(text)
+    assert list.len() == 4
+    assert list[0].process == "t3"
+    assert list[1] == Listener { port: 53, pid: 0, address: "127.0.0.53", process: "" }
+    assert list[2].address == "::"
+    assert list[3].pid == 4
+    assert listens(text, 8080, 4)
+    assert !listens(text, 8080, 5)
+    assert anyone_listens(text, 53)
+}
+
+test "port_url honors the address it listens on" {
+    assert port_url("127.0.0.1", 80) == Option<str>.Some("http://127.0.0.1:80")
+    assert port_url("0.0.0.0", 80) == Option<str>.Some("http://127.0.0.1:80")
+    assert port_url("*", 80) == Option<str>.Some("http://127.0.0.1:80")
+    assert port_url("::", 80) == Option<str>.Some("http://[::1]:80")
+    assert port_url("::1", 80) == Option<str>.Some("http://[::1]:80")
+    assert port_url("192.168.1.35", 80) == Option<str>.Some("http://192.168.1.35:80")
+    assert port_url("fe80::1", 80) == Option<str>.Some("http://[fe80::1]:80")
+    assert port_url("evil.example/", 80).is_none()
+    assert port_url("999.0.0.1", 80).is_none()
+}
+
+test "inspect_process recognizes this very process" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid().to_u64()
+        let me = inspect_process(pid)
+        assert me.start == cachy_kit.process_start_time(pid)
+        assert me.start.is_some()
+        assert me.uid.is_some()
+        assert !me.cgroup.is_empty()
+        assert guard_of(pid, me, pid, me.uid ?? 0) == Guard.Itself
+        assert inspect_process(4_000_000_000).uid.is_none()
+    }
+}

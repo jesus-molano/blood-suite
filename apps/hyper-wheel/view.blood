@@ -1,0 +1,194 @@
+/// The wheel, painted with the live Noctalia palette. `ui.kit` has no radial control, so slices are
+/// canvas strokes and their labels are text placed on the same polar geometry.
+namespace hyper_wheel
+
+pub const PANEL_W: f32 = WHEEL_W
+pub const PANEL_H: f32 = WHEEL_H
+
+const LABEL_R: f32 = 180.0
+const LABEL_W: f32 = 100.0
+/// Numerals sit by the rim, as on a clock face, clear of the icon and its label.
+const DIGIT_R: f32 = 230.0
+/// How far the lowest slice lifts its content: there the label, not the icon, faces the numeral.
+const LOWER_LIFT: f32 = 9.0
+const ICON_SIZE: f32 = 32.0
+const CORE_TEXT_W: f32 = 176.0
+
+/// Lets the marker overshoot a little before it settles.
+const SWING: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.36, bounce: 0.24 }
+    exit: motion.Spring { duration: 0.36, bounce: 0.24 }
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn wheel_id() -> ui.Id { ui.Id.root().child("root").child("wheel") }
+
+priv fn stroke(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink } }
+
+/// Text and size that keep `text` on one line of `max` points: smaller first, then cut.
+priv fn fit(mut v: ui.View<Msg>, text: str, size: f32, face: u8, max: f32) -> (str, f32) {
+    let w = v.measure_text(text, ui.Font.sized(size, face))
+    if w <= max { return (text.clone(), size) }
+    let small = std.f32.max(size * max / w, size * 0.8)
+    let font = ui.Font.sized(small, face)
+    if v.measure_text(text, font) <= max { return (text.clone(), small) }
+    let end = text.len()
+    while end > 0 {
+        end = text.floor_char_boundary(end - 1)
+        let cut = "${text[0..end].trim()}…"
+        if v.measure_text(cut, font) <= max { return (cut, small) }
+    }
+    ("…", small)
+}
+
+priv fn paint_wheel(mut c: ui.canvas.Ctx, s: State, turn: f32) {
+    let p = s.palette
+    let n = s.actions.len()
+    let center = ui.canvas.Pt.new(CENTER_X, CENTER_Y)
+    let mid = (INNER_R + OUTER_R) / 2.0
+    let depth = OUTER_R - INNER_R
+    let half = slice_step(n) / 2.0
+
+    c.arc(center, mid, 0.0, std.f32.TAU, stroke(depth, rgb(p.surface_variant)))
+    if n > 1 {
+        for i in 0..n {
+            let edge = slice_angle(i.to_f32(), n) + half
+            c.line(polar(INNER_R, edge), polar(OUTER_R, edge), stroke(1.0, rgb(p.outline).with_alpha(0.4)))
+        }
+    }
+    c.arc(center, OUTER_R, 0.0, std.f32.TAU, stroke(1.0, rgb(p.outline).with_alpha(0.7)))
+
+    if s.match_count() == 0 { return }
+    let a = slice_angle(turn, n)
+    // Alpha would blend in linear light, where 18% looks twice as strong and drowns the numeral.
+    let tint = ui.Color.mix_srgb(rgb(p.surface_variant), rgb(p.primary), 0.18)
+    c.arc(center, mid, a - half, a + half, stroke(depth, tint))
+    c.arc(center, OUTER_R - 1.0, a - half, a + half, stroke(3.0, rgb(p.primary)))
+}
+
+priv fn slice_label(mut v: ui.View<Msg>, s: State, i: u64) {
+    let p = s.palette
+    let active = i == s.selected && s.matches[i]
+    let shown = v.spring("shown$i", if s.matches[i] { 1.0 } else { 0.32 }, motion.SNAP)
+    let angle = slice_angle(i.to_f32(), s.actions.len())
+    let rim = polar(DIGIT_R, angle)
+    let _ = v.paint_text("${i + 1}", ui.PaintText {
+        at: ui.Rect { x: rim.x - 10.0, y: rim.y - 4.5, w: 20.0, h: 14.0 }
+        color: rgb(if active { p.primary } else { p.on_surface_variant }).scale_alpha(shown)
+        font: ui.Font.aligned(12.0, noctalia_ui.FACE_DIGITS, .Center)
+        trim_cap: true
+    })
+    let at = polar(LABEL_R, angle)
+    let y = at.y - LOWER_LIFT * std.f32.max(std.f32.sin(angle), 0.0)
+    let icon = if s.icons { action_icon(s.actions[i].command) } else { "" }
+    if !icon.is_empty() {
+        let _ = v.paint_text(icon, ui.PaintText {
+            at: ui.Rect { x: at.x - LABEL_W / 2.0, y: y - 24.0, w: LABEL_W, h: 40.0 }
+            color: rgb(if active { p.primary } else { p.on_surface }).scale_alpha(shown)
+            font: ui.Font.aligned(ICON_SIZE, noctalia_ui.FACE_ICON, .Center)
+            trim_cap: true
+        })
+    }
+    let (text, size) = fit(mut v, s.actions[i].label, 12.5, noctalia_ui.FACE_BODY, LABEL_W)
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect { x: at.x - LABEL_W / 2.0, y: y + if icon.is_empty() { -4.5 } else { 14.0 }, w: LABEL_W, h: 18.0 }
+        color: rgb(if active { p.on_surface } else { p.on_surface_variant }).scale_alpha(shown)
+        font: ui.Font.aligned(size, noctalia_ui.FACE_BODY, .Center)
+        trim_cap: true
+    })
+}
+
+priv fn centered(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, c: u32) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, face, .Center), color: .Some(rgb(c)) })
+    v.text_box(key, text, .Fixed(CORE_TEXT_W), .Hug, st)
+}
+
+priv fn match_text(found: u64) -> str {
+    match found { 0 => "No matches", 1 => "1 match", _ => "$found matches" }
+}
+
+/// What the slice does not say: the active action's description, the filter, or a problem.
+priv fn core(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let d = 2.0 * INNER_R
+    let face = v.style(ui.Style {
+        bg: .Some(rgb(p.surface))
+        border: .Some(rgb(p.outline).with_alpha(0.7))
+        border_w: 1.0
+        radius: INNER_R
+    })
+    v.col("core", ui.Box { w: .Fixed(d), h: .Fixed(d), gap: 8.0, align: .Center, justify: .Center, style: face }) { mut v =>
+        let found = s.match_count()
+        if !s.query.is_empty() {
+            if s.icons { centered(mut v, "search", noctalia_ui.ICON_SEARCH, 20.0, noctalia_ui.FACE_ICON, p.on_surface_variant) }
+            let (query, size) = fit(mut v, "${s.query}▏", 22.0, noctalia_ui.FACE_STRONG, CORE_TEXT_W)
+            centered(mut v, "query", query, size, noctalia_ui.FACE_STRONG, p.primary)
+            centered(mut v, "count", match_text(found), 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+        if found > 0 {
+            centered(mut v, "what", s.actions[s.selected].description, 15.0, noctalia_ui.FACE_BODY, p.on_surface)
+        }
+        if !s.notice.is_empty() {
+            if s.icons { centered(mut v, "warning", noctalia_ui.ICON_WARNING, 20.0, noctalia_ui.FACE_ICON, p.error) }
+            centered(mut v, "notice", s.notice, 12.0, noctalia_ui.FACE_BODY, p.error)
+        } else if s.query.is_empty() {
+            centered(mut v, "hint", "Type to filter", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+    }
+}
+
+/// Turns pointer and typed input over the wheel into messages; named keys pass to `View.key`.
+priv fn wheel_input(s: State, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let n = s.actions.len()
+    match e.kind {
+        .Move => {
+            let .Some(i) = slice_at(e.x, e.y, n) else { return .Pass }
+            if i == s.selected || !s.matches[i] { .Pass } else { .Send(.Hover(i)) }
+        }
+        .Down { button, .. } => {
+            if !(button is .Left) { return .Pass }
+            if in_core(e.x, e.y) { return .Send(.LaunchCurrent) }
+            if !in_ring(e.x, e.y) { return .Send(.Escape) }
+            let .Some(i) = slice_at(e.x, e.y, n) else { return .Pass }
+            .Send(.Launch(i))
+        }
+        .Wheel { dy, precise, .. } => .Send(.Scroll { dy, precise })
+        // An input method may commit the space instead of sending its key.
+        .Text { text } => if text == " " { .Send(.LaunchCurrent) } else { .Send(.Type(text.clone())) }
+        _ => .Pass
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let turn = v.spring("turn", s.turn, SWING)
+    // On a transparent surface the disc is the whole window.
+    let root = v.style(ui.Style { bg: if s.floating { .None } else { .Some(rgb(p.surface)) } })
+    v.col("root", ui.Box { h: .Fill, style: root, align: .Center, justify: .Center }) { mut v =>
+        v.stack("wheel", ui.Box { w: .Fixed(WHEEL_W), h: .Fixed(WHEEL_H) }) { mut v =>
+            v.canvas("slices", ui.Size { w: WHEEL_W, h: WHEEL_H }) { mut c, _ => paint_wheel(mut c, s, turn) }
+            v.col("labels", ui.Box { w: .Fixed(WHEEL_W), h: .Fixed(WHEEL_H) }) { mut v =>
+                for i in 0..s.actions.len() { slice_label(mut v, s, i) }
+            }
+            v.col("middle", ui.Box { w: .Fixed(WHEEL_W), h: .Fixed(WHEEL_H), align: .Center, justify: .Center }) { mut v => core(mut v, s) }
+        }
+        v.on_input() { move e => wheel_input(s, e) }
+        v.describe_label("${s.selected + 1}: ${s.actions[s.selected].label}")
+    }
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Enter, ui.Mods {}, .LaunchCurrent)
+    v.key(.Backspace, ui.Mods {}, .Erase)
+    v.key(.Space, ui.Mods {}, .LaunchCurrent)
+    v.key(.Right, ui.Mods {}, .Next)
+    v.key(.Down, ui.Mods {}, .Next)
+    v.key(.Left, ui.Mods {}, .Prev)
+    v.key(.Up, ui.Mods {}, .Prev)
+    v.key(.Tab, ui.Mods {}, .Next)
+    v.key(.Tab, ui.Mods { shift: true }, .Prev)
+    // Plain letters filter, so letters that move need Ctrl.
+    let back: [u32; 3] = ['h', 'k', 'p']
+    let forward: [u32; 3] = ['j', 'l', 'n']
+    for ch in back { noctalia_ui.bind_ctrl(mut v, ch, Msg.Prev) }
+    for ch in forward { noctalia_ui.bind_ctrl(mut v, ch, Msg.Next) }
+}

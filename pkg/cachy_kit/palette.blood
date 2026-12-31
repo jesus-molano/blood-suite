@@ -1,0 +1,123 @@
+/// Noctalia's live palette, shared by every program of the suite.
+namespace cachy_kit
+
+/// Theme roles as `0xRRGGBB`. The defaults are the dark variant of Noctalia's `MeridianIslands`
+/// palette, the suite's only fallback when the live file is missing or broken.
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    pub surface: u32 = 0x0d1015
+    pub surface_variant: u32 = 0x151a22
+    pub hover: u32 = 0x1e2633
+    pub outline: u32 = 0x303a4b
+    pub primary: u32 = 0x5ed3e6
+    pub on_primary: u32 = 0x07171b
+    pub secondary: u32 = 0x7ea4e8
+    pub tertiary: u32 = 0xe6b450
+    pub error: u32 = 0xf06e78
+    pub on_surface: u32 = 0xeef2f7
+    pub on_surface_variant: u32 = 0x919eb2
+    /// Healthy status: `terminal.normal.green` when present, otherwise `secondary`.
+    pub ok: u32 = 0x6ac49e
+    pub on_hover: u32 = 0xf5f8fc
+    pub is_light: bool = false
+}
+
+pub struct BadColor { pub key: str }
+
+priv fn linear(rgb: u32) -> color.Rgb {
+    color.Rgb.from_srgb_u8(((rgb >> 16) & 0xff).to_u8(), ((rgb >> 8) & 0xff).to_u8(), (rgb & 0xff).to_u8())
+}
+
+/// Whether black reads better than white on `surface`.
+pub fn is_light_surface(surface: u32) -> bool {
+    let on = linear(surface)
+    color.contrast_ratio(linear(0x000000), on) > color.contrast_ratio(linear(0xffffff), on)
+}
+
+priv fn parse_role(text: str, key: str) -> u32 fails { BadColor } {
+    // `parse_hex` also takes short and alpha forms; a Noctalia role is always `#rrggbb`.
+    if text.len() != 7 { fail BadColor { key: key.clone() } }
+    let .Some(rgba) = color.parse_hex(std.bytes.of_str(text)) else { fail BadColor { key: key.clone() } }
+    rgba >> 8
+}
+
+priv fn role(c: std.json.Cursor, key: str) -> u32 fails { std.json.Bad, BadColor } {
+    parse_role(c.field(key)?.as_str()?, key)?
+}
+
+priv fn opt_role(c: std.json.Cursor, key: str) -> Option<u32> fails { std.json.Bad, BadColor } {
+    let .Some(text) = c.opt_str(key)? else { return .None }
+    .Some(parse_role(text, key)?)
+}
+
+priv fn terminal_green(c: std.json.Cursor) -> Option<u32> fails { std.json.Bad, BadColor } {
+    let .Some(term) = c.opt_field("terminal")? else { return .None }
+    let .Some(normal) = term.opt_field("normal")? else { return .None }
+    opt_role(normal, "green")?
+}
+
+/// Decodes `active-palette.json`, failing on anything incomplete. Noctalia's template writes light
+/// themes such as Washi Paper under `dark` too, so `is_light` comes from `mSurface`, not the key.
+pub fn decode_palette(raw: str) -> Palette fails { std.json.Bad, BadColor } {
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let c = root.field(if root.opt_field("dark")?.is_some() { "dark" } else { "light" })?
+    let surface = role(c, "mSurface")?
+    let surface_variant = role(c, "mSurfaceVariant")?
+    let secondary = role(c, "mSecondary")?
+    let on_surface = role(c, "mOnSurface")?
+    Palette {
+        surface
+        surface_variant
+        hover: opt_role(c, "mHover")? ?? surface_variant
+        outline: role(c, "mOutline")?
+        primary: role(c, "mPrimary")?
+        on_primary: role(c, "mOnPrimary")?
+        secondary
+        tertiary: role(c, "mTertiary")?
+        error: role(c, "mError")?
+        on_surface
+        on_surface_variant: role(c, "mOnSurfaceVariant")?
+        ok: terminal_green(c)? ?? secondary
+        on_hover: opt_role(c, "mOnHover")? ?? on_surface
+        is_light: is_light_surface(surface)
+    }
+}
+
+/// Like `decode_palette`, but answers the fallback palette when `raw` is not usable.
+pub fn parse_active_palette(raw: str) -> Palette {
+    decode_palette(raw) catch { std.json.Bad { .. } | BadColor { .. } => Palette {} }
+}
+
+priv fn blend_channel(a: u32, b: u32, shift: u32, t: f32) -> u32 {
+    let from = ((a >> shift) & 0xff).to_f32()
+    let to = ((b >> shift) & 0xff).to_f32()
+    (from + (to - from) * t + 0.5).to_u32() << shift
+}
+
+/// Mixes `a` towards `b` in sRGB; `t` is clamped to 0..1.
+pub fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
+    // Written so that NaN also lands on 0.
+    let k: f32 = if t > 0.0 { if t < 1.0 { t } else { 1.0 } } else { 0.0 }
+    blend_channel(a, b, 16, k) | blend_channel(a, b, 8, k) | blend_channel(a, b, 0, k)
+}
+
+/// Follows the palette file. Noctalia replaces the file, so its content is compared and not its
+/// inode; a half-written, broken or missing file keeps `current`.
+pub struct ThemeWatch {
+    pub path: str
+    pub current: Palette = Palette {}
+    priv seen: str = ""
+}
+
+pub fn ThemeWatch.new(path: str) -> ThemeWatch { ThemeWatch { path: path.clone() } }
+
+/// Rereads the file and returns the palette only when it differs from `current`, which it updates.
+pub fn ThemeWatch.poll(mut t: ThemeWatch) -> Option<Palette> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(t.path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    if text == t.seen { return .None }
+    t.seen = text
+    let next = decode_palette(t.seen) catch { std.json.Bad { .. } | BadColor { .. } => return .None }
+    if next == t.current { return .None }
+    t.current = next
+    .Some(next)
+}

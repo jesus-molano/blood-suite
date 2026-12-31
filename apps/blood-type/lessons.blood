@@ -1,0 +1,239 @@
+/// Practice texts and the adaptive drill generator.
+namespace blood_type
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Spanish, Code, Shell, Weak }
+
+/// A stretch of the text and what it is or does, shown while the cursor is inside it.
+pub struct Note {
+    pub end: u64
+    pub text: str
+}
+
+pub struct Lesson {
+    pub text: Vec<u32>
+    pub notes: Vec<Note>
+}
+
+// Each entry is `text§note`, with an optional third part: the note when accents are strict.
+priv const SPANISH: [str; 18] = [
+    "La lluvia golpea el cristal mientras el café se enfría sobre la mesa.§Steady rhythm"
+    "Mañana saldremos temprano, antes de que el sol caliente las calles del pueblo.§Commas§Commas and ñ"
+    "Quien escribe sin mirar el teclado piensa en las palabras, no en las teclas.§Eyes on the screen"
+    "El pequeño taller huele a madera, barniz y pan recién hecho.§Short words"
+    "Aprender despacio es la forma más rápida de no repetir los mismos errores.§Accuracy before speed"
+    "La montaña guarda silencio; el río, en cambio, nunca deja de hablar.§Semicolons"
+    "Un buen programa se lee como una carta: claro, breve y sin sorpresas.§Colons"
+    "Guardé las llaves en el bolsillo izquierdo y olvidé en cuál estaba el móvil.§Alternating hands§Common accents"
+    "Si la música suena bajito, también se escucha el viento entre los árboles.§Long sentence"
+    "Trabajamos juntos hasta que la última luz del edificio se apagó.§Left and right hand"
+    "Hay días en que todo encaja: el código compila y el café está caliente.§Flow"
+    "Ningún atajo sustituye a diez minutos de práctica tranquila cada día.§Consistency"
+    "El metrónomo marca el pulso; los dedos llegan justo a tiempo, sin correr.§Even pulse"
+    "Kilómetros de vía, un whisky viejo y la extraña luz del faro al amanecer.§Uncommon letters"
+    "La jefa de Ximena viajó a Quito, Oaxaca y Zúrich con una sola maleta.§Capitals with Shift"
+    "Primero suelta los hombros, luego apoya los índices en sus dos marcas.§Posture"
+    "Cada página del cuaderno guarda una receta: sopa, arroz, queso y membrillo.§Comma-separated lists"
+    "Llovió toda la noche, pero el huerto amaneció verde, fresco y tranquilo.§Breathe at the commas"
+]
+
+/// The opening marks have no base key, so these phrases only appear with strict accents.
+priv const SPANISH_MARKS: [str; 4] = [
+    "¿Quién llamó tan temprano? ¡Qué sorpresa verte aquí!§Opening marks"
+    "¡Cuánto ha crecido el niño! ¿Cuántos años tiene ya?§Opening marks and ñ"
+    "¿Dónde está el paraguas? Lo dejé junto a la puerta, creo.§Questions"
+    "¡Mañana es fiesta! ¿Vamos a la montaña o al río?§Exclamations"
+]
+
+priv const CODE: [str; 12] = [
+    r"pub fn get(xs: [u64], i: u64) -> Option<u64> { if i >= xs.len() { return .None } else { .Some(xs[i]) } }§Blood · safe access"
+    r"let total = items.iter().filter(|x| x.active && x.qty != 0).map(|x| x.price * x.qty).sum::<u64>();§Rust · iterators"
+    r"const byId = new Map(users.map((u) => [u.id, u] as const));§TypeScript · Map by key"
+    r"match move msg { .Quit => cmds.quit(), .Pick(i) => { s.selected = i } }§Blood · matching variants"
+    r"impl<T: Clone> From<&[T]> for Stack<T> { fn from(s: &[T]) -> Self { Self { items: s.to_vec() } } }§Rust · generic impl"
+    r"export const sum = (xs: number[]): number => xs.reduce((a, b) => a + b, 0);§TypeScript · reduce"
+    r"provide { std.sys.MemFs } { assert std.sys.Fs.exists(path)? == false }§Blood · test service"
+    r#"if let Some(name) = args.get(1) { println!("{name}"); } else { std::process::exit(2); }§Rust · if let"#
+    r"type Result<T> = { ok: true; value: T } | { ok: false; error: string };§TypeScript · discriminated union"
+    r"for i in 0..rows.len() { if rows[i].id == id || rows[i].hidden { continue } }§Blood · index loop"
+    r"let port = env::var(key).ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(8080);§Rust · method chaining"
+    r"if (!res.ok && res.status !== 404) { throw new Error(`HTTP ${res.status}`); }§TypeScript · template literal"
+]
+
+priv const SHELL: [str; 34] = [
+    ":wq§Neovim · save and quit"
+    "gg=G§Neovim · reindent the whole file"
+    "ciwtotal␛§Neovim · change the word and return to Normal"
+    "ci\"nvim␛§Neovim · change the text inside quotes"
+    "da{§Neovim · delete the block and its braces"
+    ":%s/foo/bar/gc§Neovim · replace with confirmation"
+    "yyp§Neovim · duplicate the line"
+    "f(lct)id␛§Neovim · change the text inside parentheses"
+    "A;␛:w§Neovim · append a semicolon, return to Normal and save"
+    ":vsplit | terminal§Neovim · terminal in a vertical split"
+    "*Ncgnuser␛n.§Neovim · change a match and repeat on the next one"
+    "vip:sort§Neovim · sort the paragraph"
+    ":g/TODO/d§Neovim · delete every line containing TODO"
+    "O// note␛j§Neovim · add a comment above and move down"
+    "vi{␛§Neovim · select the block and leave Visual"
+    "/error␛§Neovim · start a search and cancel it"
+    "git status --short§Git · short status"
+    "git switch -c feat/keyboard§Git · create a branch and switch to it"
+    "git add -p§Git · stage changes hunk by hunk"
+    "git commit --amend --no-edit§Git · amend the last commit"
+    "git log --oneline --graph -n 20§Git · history as a graph"
+    "git rebase -i HEAD~3§Git · reorder the last three commits"
+    "git stash push -m \"wip\"§Git · stash changes under a name"
+    "git diff main...HEAD --stat§Git · summary against main"
+    "git restore --staged .§Git · unstage all changes"
+    "set -gx EDITOR nvim§Fish · export a variable"
+    "abbr -a gs git status§Fish · create an abbreviation"
+    "for f in *.md; wc -l $$f; end§Fish · loop over files"
+    "string match -r '[0-9]+' v42§Fish · extract a number"
+    "test -d ~/.config; and echo ok§Fish · one-line condition"
+    "rg -n 'fn main' --type rust§Shell · search the code"
+    "fd -e blood | xargs wc -l§Shell · count lines"
+    "history | tail -n 5§Shell · recent commands"
+    "du -sh * | sort -h§Shell · size of each item"
+]
+
+// A drill draws from one bank only: prose words for letters, code tokens as soon as a target is a
+// symbol, a digit or Escape.
+priv const WORD_BANK: str = "water queen quick quiet quote equal jump judge major enjoy keep knife kayak market whisky exam extra exact next taxi valley value every voice above hammer house human north bridge below cable cube craft cloud change dance daily dozen field final focus fresh green grape garden giant hour island idea image large light lemon mango metal minor music night noise ocean orange order paper plaza pocket river round radio salt silver smile table today under union urban visit window world web yellow youth year zebra zone puzzle pizza xylophone"
+/// Spanish words used to train accents, `ñ`, `¿`, and `¡` in Strict mode.
+priv const STRICT_WORDS: str = "¿quién? ¿cuándo? ¿dónde? ¡vamos! ¡hola! año niño mañana leña café aquí avión útil tú pingüino cigüeña quizá río xilófono búho kilómetro cuñado señal"
+priv const TOKEN_BANK: str = r#"{ok:true} {id} [0] [i+1] list[2] (x) f(a,b) () => -> :: != == && || a|b a&b x+=1 n-1 a-b --force -la _tmp my_var i++ 2*3 *.md #tag @user 50% $HOME ^2 ~/.zshrc `ls` 'a' "ok" "x": x:y; end; a,b v1.2 ./run src/main /etc a\b \n why? x?.y !done <T> x<3 y>=4 10 21 32 43 54 65 76 87 98 109 1980 2468 1357 key=1 zip jq pwd kill exec zsh null void while npm fzf make grep curl bg i␛ A;␛ ciw␛ :w <Esc> Vec<u8> OK PATH"#
+
+pub const HOME_KEYS: [u64; 8] = [29, 32, 28, 33, 27, 34, 26, 35]
+
+/// Home-row slots usable under the active layout and accent rule.
+/// On ES + Base, key 35 (`ñ`) folds to `n`, so the fallback drill sticks to the 7 ASCII home keys.
+pub fn home_keys_for(layout: Layout, accents: Accents) -> Vec<u64> {
+    if layout is .ES && accents is .Base {
+        return [29, 32, 28, 33, 27, 34, 26]
+    }
+    HOME_KEYS.to_vec()
+}
+
+/// Advances a linear congruential sequence; drills only need variety, not secrecy.
+@overflow(wrap)
+priv fn advance(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+priv fn append(mut l: Lesson, text: str, note: str) {
+    if !l.text.is_empty() { l.text.push(' ') }
+    for c in text.chars() {
+        let scalar: u32 = c
+        l.text.push(scalar)
+    }
+    l.notes.push(Note { end: l.text.len(), text: note.clone() })
+}
+
+priv fn append_entry(mut l: Lesson, entry: str, accents: Accents) {
+    let parts = entry.split("§")
+    append(mut l, parts[0], if accents is .Strict && parts.len() > 2 { parts[2] } else { parts[1] })
+}
+
+/// Entries of a mode, in rotation order.
+pub fn entries(mode: Mode, accents: Accents) -> Vec<str> {
+    match mode {
+        .Code => CODE.to_vec()
+        .Shell => SHELL.to_vec()
+        _ => {
+            let all = SPANISH.to_vec()
+            if accents is .Strict { all.append_move(SPANISH_MARKS.to_vec()) }
+            all
+        }
+    }
+}
+
+/// True when typing `word` needs the exact stroke of `slot` under `layout`.
+pub fn uses_slot(word: str, slot: u64, accents: Accents, layout: Layout) -> bool {
+    for c in word.chars() {
+        let scalar: u32 = c
+        if stroke_for(layout, .ISO, accents.expected(scalar)) is .Some(s) && s.slot() == slot { return true }
+    }
+    false
+}
+
+/// True when prose words can train every target slot under `layout`.
+pub fn is_prose_drill(targets: Vec<u64>, layout: Layout) -> bool {
+    for slot in targets {
+        let ch = slot_char(layout, slot)
+        if ch == 0 { return false }
+        if !is_accent_slot(layout, slot) && !is_letter(layout, slot_key(slot)) { return false }
+        // `€` sits on `e` (AltGr) and `}` sits on `ç` (AltGr) in ES: those are symbols, not prose.
+        if slot >= 2 * KEY_COUNT && slot < 3 * KEY_COUNT && !is_accent_slot(layout, slot) { return false }
+    }
+    true
+}
+
+/// Bank entries that exercise `slot`. A capital letter also accepts words that start with it.
+priv fn fitting(bank: Vec<str>, slot: u64, accents: Accents, layout: Layout) -> Vec<str> {
+    let out: Vec<str> = []
+    let key = slot_key(slot)
+    let capital = is_letter(layout, key) && slot == key + KEY_COUNT
+    let prefix = base_char(layout, key)
+    for word in bank {
+        if uses_slot(word, slot, accents, layout) {
+            out.push(word.clone())
+        } else if capital && !prefix.is_empty() && word.starts_with(prefix) {
+            out.push("${shift_char(layout, key)}${word[prefix.len()..word.len()]}")
+        }
+    }
+    out
+}
+
+/// Builds `count` words that rotate through the target slots, so every word exercises a weak one.
+pub fn drill(targets: Vec<u64>, seed: u64, count: u64, accents: Accents, layout: Layout) -> Vec<str> {
+    let prose = is_prose_drill(targets, layout)
+    let bank = if prose { WORD_BANK.split(" ") } else { TOKEN_BANK.split(" ") }
+    if prose && accents is .Strict { bank.append_move(STRICT_WORDS.split(" ")) }
+    let state = seed
+    let out: Vec<str> = []
+    if targets.is_empty() { return out }
+    for n in 0..count {
+        let slot = targets[n % targets.len()]
+        let fits = fitting(bank, slot, accents, layout)
+        let roll = advance(mut state)
+        // Every third word is a bare repetition: isolated practice before the key in context.
+        if fits.is_empty() || n % 3 == 2 {
+            let k = std.text.from_scalar(slot_char(layout, slot))
+            out.push("$k$k${if roll % 2 == 0 { "f" } else { "j" }}$k")
+        } else {
+            out.push(fits[roll % fits.len()].clone())
+        }
+    }
+    out
+}
+
+/// Builds a lesson of at least `min_chars`, or one natural unit when `min_chars` is 0. `index`
+/// picks the starting entry; `targets` are the slots that the weak-key mode trains.
+pub fn make_lesson(mode: Mode, index: u64, min_chars: u64, targets: Vec<u64>, accents: Accents, layout: Layout) -> Lesson {
+    let l = Lesson { text: [], notes: [] }
+    if mode is .Weak {
+        let home = targets.is_empty()
+        let slots: Vec<u64> = if home { home_keys_for(layout, accents) } else { targets.clone() }
+        let names: Vec<str> = []
+        if !home { for s in slots { names.push(char_name(slot_char(layout, s))) } }
+        let note = if home { "No mistakes recorded yet: home row" } else { "Focus on ${std.text.join(names, "  ")}" }
+        let round: u64 = 0
+        loop {
+            for word in drill(slots, index * 31 + round, 12, accents, layout) { append(mut l, word, note) }
+            round += 1
+            if l.text.len() >= min_chars { break }
+        }
+        return l
+    }
+    // Shell entries are short, so one phrase chains several commands.
+    let least = if mode is .Shell { std.num.max(min_chars, 70) } else { min_chars }
+    let all = entries(mode, accents)
+    let n: u64 = 0
+    while n == 0 || l.text.len() < least {
+        append_entry(mut l, all[(index + n) % all.len()], accents)
+        n += 1
+    }
+    l
+}

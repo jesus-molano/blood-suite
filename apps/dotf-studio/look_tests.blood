@@ -1,0 +1,416 @@
+/// The appearance half, and the way from an edited accent to the dotfiles tabs.
+namespace dotf_studio
+
+const TERMINAL: str = "\"terminal\": {\"background\": \"#11110f\", \"foreground\": \"#eceae4\", \"cursor\": \"#5ed3e6\", \"cursorText\": \"#07171b\", \"normal\": {\"black\": \"#1f1f1c\", \"red\": \"#e85d5d\", \"green\": \"#7ab88c\", \"yellow\": \"#d9a84e\", \"blue\": \"#749db8\", \"magenta\": \"#b58ca8\", \"cyan\": \"#6ba398\", \"white\": \"#c6c3ba\"}}"
+
+const CATALOG: str = "# id\tlabel\natlas\tAtlas\tcustom\tProjectAtlas\t-\tdark\tislands\nwashi-paper\tWashi Paper (Light)\tcustom\tWashiPaper\t-\tlight\teditorial\njade\tJade\tcustom\tJade\t-\tdark\tislands\n"
+
+/// The document of a theme with accent `primary`, holding both modes.
+priv fn document(primary: str) -> str {
+    let half = "${ROLES[0..ROLES.len() - 1]}, $TERMINAL}".replace("#5ed3e6", primary)
+    "{\"dark\": $half,\n \"light\": ${ROLES.replace("#0d1015", "#f4f0e8")}}\n"
+}
+
+// ---- Pure rules ----
+
+test "the catalog skips comments, short rows and path-like names" {
+    let items = parse_catalog("$CATALOG../x\tX\tcustom\tP\t-\tdark\tb\ny\tY\tcustom\t../P\t-\tdark\tb\nz\tZ\tcustom\tP\t-\tdark\t../b\nroto\tRoto\n")
+    assert items.len() == 3
+    assert items[1].label == "Washi Paper (Light)" && items[1].mode == "light" && items[1].bar_style == "editorial"
+}
+
+test "a theme reads only its own mode and its terminal" {
+    let doc = document("#ff4f00")
+    let dark = parse_theme(doc, "dark")?
+    assert dark.roles.primary == 0xff4f00 && !dark.roles.is_light
+    let .Some(term) = dark.terminal else { fail NotFound {} }
+    assert term.normal.len() == 8 && term.normal[1] == 0xe85d5d
+    let light = parse_theme(doc, "light")?
+    assert light.roles.is_light && light.roles.primary == 0x5ed3e6
+    assert light.terminal.is_none() && light.terminal_or_fallback().cursor == 0x5ed3e6
+    for bad in ["not json", "{}", doc.replace("#ff4f00", "orange")] {
+        let got: Option<Theme> = try parse_theme(bad, "dark")
+        assert got.is_none()
+    }
+}
+
+test "contrast matches the WCAG extremes and never rounds up to a pass" {
+    let max = contrast(0x000000, 0xffffff)
+    assert max > 20.99 && max < 21.01
+    // #767676 on white is the canonical lightest gray that passes AA; #777777 fails it.
+    assert grade(contrast(0x767676, 0xffffff)) == .Aa
+    assert grade(contrast(0x777777, 0xffffff)) == .Low
+    assert ratio_text(4.48) == "4.4:1"
+    for c in [0x000000u32, 0xffffff, 0x777777, 0x757575, 0xff0000, 0x00ff00, 0x0000ff] { assert contrast(ink_for(c), c) >= 4.5 }
+}
+
+test "hex colors and channels convert both ways" {
+    assert with_channel(0x102030, .Red, 255) == 0xff2030
+    assert with_channel(0x102030, .Blue, 999) == 0x1020ff
+    assert channel_of(0x102030, .Green) == 0x20
+    assert hex(0x00ab0f) == "#00ab0f"
+    assert parse_accent(" 5ED3E6 ") == .Some(0x5ed3e6)
+    for bad in ["", "#", "#fff", "#5ed3e6ff", "#5ed3eg"] { assert parse_accent(bad).is_none() }
+}
+
+test "a new accent recalculates its ink and the cursor, and touches nothing else" {
+    let doc = document("#5ed3e6")
+    let out = with_primary(doc, "dark", 0x123456)?
+    let t = parse_theme(out, "dark")?
+    assert t.roles.primary == 0x123456 && t.roles.on_primary == 0xffffff
+    assert out.contains("\"cursor\": \"#123456\"") && out.contains("\"cursorText\": \"#ffffff\"")
+    assert out.len() == doc.len()
+    assert parse_theme(out, "light")?.roles.primary == 0x5ed3e6
+    let live = parse_theme(doc, "dark")?.with_accent(0x123456)
+    assert live.roles.on_primary == 0xffffff && live.terminal_or_fallback().cursor == 0x123456
+    assert with_primary(doc, "dark", 0x5ed3e6)? == doc
+}
+
+test "adopting keeps other edits waiting in the checkout, and going back restores the original" {
+    let source = document("#5ed3e6")
+    let once = adopted_document(source, source, "dark", 0x123456)?
+    assert adopted_document(source, once, "dark", 0x5ed3e6)? == source
+    let edited = once.replace("#e6b450", "#aabbcc")
+    let twice = adopted_document(source, edited, "dark", 0x654321)?
+    assert twice.contains("#aabbcc") && twice.contains("#654321")
+    assert adopted_document(source, "", "dark", 0x123456)? == once
+    let broken: Option<str> = try adopted_document(source, "roto", "dark", 0x123456)
+    assert broken.is_none()
+}
+
+test "a failed script is reported by its last line, kept short" {
+    assert failure_reason("ruido\nappearance-switch: invalid appearance ID: x\n\n", "f") == "invalid appearance ID: x"
+    assert failure_reason(" \n", "exited with code 3") == "exited with code 3"
+    assert failure_reason(std.text.join(Vec.filled(100, "ñu"), ""), "f").len() <= 143
+}
+
+const BARS: str = "# id\tlabel\tdescription\thyprland_batch\tworkspace_labels\nislands\tI\td\tkeyword decoration:rounding 14 ; keyword general:border_size 1 ; keyword general:gaps_in 5 ; keyword general:gaps_out 10 ; keyword decoration:blur:enabled true\tA B C D\neditorial\tE\td\tkeyword decoration:rounding 8 ; keyword decoration:blur:enabled false\tTrm Fil\n"
+
+const ISLANDS: str = "[bar.default]\nposition = \"top\"\nmargin_edge = 8\nmargin_ends = 14\nthickness = 34\nbackground_opacity = 0.0\nradius = 14\ncapsule = true\ncapsule_opacity = 0.94\ncapsule_radius = 14.0\ncenter = [\"media\"]\nend = [\"group:x\", \"clock\"]\n[shell]\nfont_family = \"Inter\"\n"
+
+test "a bar's geometry comes from its Noctalia files" {
+    let .Some(b) = parse_bar(ISLANDS, BARS, "islands") else { fail NotFound {} }
+    assert b.kind == .Islands && !b.bottom && b.edge == 8.0 && b.ends == 14.0 && b.thickness == 34.0
+    assert b.rounding == 14 && b.border == 1 && b.gaps_in == 5 && b.gaps_out == 10 && b.blur
+    assert b.labels == ["A", "B", "C", "D"] && b.center == ["media"] && b.end_clock && !b.mono
+    let notch = ISLANDS.replace("margin_edge = 8", "margin_edge = 0").replace("[\"media\"]", "[\"group:hub\"]").replace("[shell]", "[[bar.default.capsule_group]]\nid = \"hub\"\nmembers = [\"media\", \"clock\"]\n[shell]")
+    let .Some(n) = parse_bar(notch, BARS, "islands") else { fail NotFound {} }
+    assert n.kind == .Notch && n.center == ["media", "clock"]
+    let flush = ISLANDS.replace("\"top\"", "\"bottom\"").replace("background_opacity = 0.0", "background_opacity = 0.92\nconcave_edge_corners = true").replace("Inter", "JetBrainsMono Nerd Font")
+    let .Some(c) = parse_bar(flush, BARS, "editorial") else { fail NotFound {} }
+    assert c.kind == .Concave && c.bottom && c.mono && !c.blur && c.rounding == 8
+    assert parse_bar(ISLANDS, BARS, "otra").is_none()
+    assert parse_bar("[roto", BARS, "islands").is_none()
+}
+
+// ---- Keyboard ----
+
+priv fn sample_item(id: str, primary: str) -> Item fails { std.json.Bad, cachy_kit.BadColor } {
+    let source = document(primary)
+    Item { info: Appearance { id: id.clone(), label: id.clone(), palette_name: id.clone(), mode: "dark", bar_style: "islands" }, theme: .Some(parse_theme(source, "dark")?), source }
+}
+
+/// The appearance tab with three themes and `jade` active, without files behind it.
+priv fn look_desk() -> Desk fails { std.json.Bad, cachy_kit.BadColor } {
+    let s = sample_state(2, 0)
+    s.look.items = [sample_item("atlas", "#ff5a4f")?, sample_item("field", "#ff4f00")?, sample_item("jade", "#40d090")?]
+    s.look.active = "jade"
+    s.look.open()
+    s.tab = TAB_LOOK
+    Desk.open(s)
+}
+
+test "j, k, g and G walk the themes with the focus, and the digits stay with the tabs" {
+    let d = look_desk()?
+    let steps: Vec<(u32, u64)> = [('g', 0), ('j', 1), ('j', 2), ('j', 2), ('k', 1), ('G', 2)]
+    for (ch, want) in steps {
+        d.hit(ch)
+        assert d.s.look.selected == want
+        assert d.w.focused() == theme_row_id(want)
+    }
+    d.hit('1')
+    assert d.s.tab == TAB_CENTER && d.s.look.selected == 2
+}
+
+test "Tab picks the channel that h and l adjust, ten steps with Shift" {
+    let d = look_desk()?
+    d.hit('l')
+    assert d.s.look.accent == 0x41d090
+    d.press(.Tab, ui.Mods {})
+    assert d.s.look.channel == .Green && d.w.focused() == slider_id(.Green)
+    d.hit('h')
+    d.press(.Char { ch: 'H' }, ui.Mods { shift: true })
+    assert d.s.look.accent == 0x41c590
+    d.press(.Tab, ui.Mods {})
+    d.press(.Char { ch: 'L' }, ui.Mods { shift: true })
+    d.press(.Right, ui.Mods {})
+    assert d.s.look.accent == 0x41c59b
+    d.press(.Tab, ui.Mods { shift: true })
+    assert d.s.look.channel == .Green
+    d.hit('0')
+    assert d.s.look.accent == 0x40d090 && !d.s.look.is_tuned()
+}
+
+test "a slider follows a drag" {
+    let d = look_desk()?
+    let .Some(r) = d.w.rect_of(slider_id(.Red)) else { fail NotFound {} }
+    let y = r.y + r.h * 0.5
+    d.w.input_with(mut d.s, .Down { x: r.x + r.w * 0.5, y }, draw, on)
+    d.frame()
+    assert channel_of(d.s.look.accent, .Red) == 128
+    d.w.input_with(mut d.s, .Move { x: r.x + r.w + 80.0, y }, draw, on)
+    d.w.input_with(mut d.s, .Up { x: r.x + r.w + 80.0, y }, draw, on)
+    assert d.s.look.accent == 0xffd090
+}
+
+test "x and / open the hex field, which keeps every shortcut it can type" {
+    let openers: Vec<(u32, ui.Mods)> = [('x', ui.Mods {}), ('/', ui.Mods {}), ('/', ui.Mods { shift: true })]
+    let typed: Vec<u32> = ['c', '0', 'e', '1', '2', '3']
+    for (key, mods) in openers {
+        let d = look_desk()?
+        d.press(.Char { ch: key }, mods)
+        assert d.w.focused() == hex_id() && d.s.look.hex_text == ""
+        for ch in typed { d.hit(ch) }
+        assert d.s.look.accent == 0xc0e123
+        assert d.s.tab == TAB_LOOK && !d.s.look.keep_bar && d.s.errand.is_none()
+        d.press(.Enter, ui.Mods {})
+        assert d.w.focused() == theme_row_id(2) && d.s.errand.is_none()
+    }
+    // A wrong value stays to be corrected, and Escape puts the color back without closing anything.
+    let d = look_desk()?
+    d.hit('x')
+    d.hit('q')
+    d.press(.Enter, ui.Mods { cmd: true })
+    assert d.w.focused() == hex_id() && d.s.look.has_hex_error() && !d.w.quit
+    d.press(.Escape, ui.Mods {})
+    assert d.w.focused() == theme_row_id(2) && d.s.look.hex_text == "#40d090"
+    d.press(.Escape, ui.Mods {})
+    assert !d.w.quit
+    d.hit('q')
+    assert d.w.quit
+}
+
+test "y, e, c and Enter act on the theme and never start a dotfiles plan" {
+    let d = look_desk()?
+    let asked: Vec<(ui.KeyIn, Errand)> = [(ui.KeyIn.Char { ch: 'y' }, .CopyAccent), (ui.KeyIn.Char { ch: 'e' }, .AdoptAccent), (ui.KeyIn.Enter, .Apply)]
+    for (key, want) in asked {
+        d.s.errand = .None
+        d.press(key, ui.Mods {})
+        assert d.s.errand == .Some(want)
+    }
+    d.hit('c')
+    assert d.s.look.keep_bar
+    let elsewhere: Vec<u32> = ['h', 'a', 't', 's']
+    for ch in elsewhere { d.hit(ch) }
+    assert !d.s.run.active && d.s.modal == .None && d.s.tab == TAB_LOOK
+    // The same letters belong to the dotfiles in the other tabs.
+    d.s.errand = .None
+    d.hit('1')
+    d.hit('e')
+    assert d.s.errand.is_none()
+    d.hit('c')
+    assert d.s.run.active && d.s.run.title == "Simulation" && d.s.look.keep_bar
+}
+
+test "chords of Hyprland and Zellij do nothing" {
+    let d = look_desk()?
+    let keys: Vec<u32> = ['j', 'g', 'h', 'l', 'x', 'y', '0', '1', 'c', 'e', 'q', 'v']
+    for ch in keys {
+        for mods in [ui.Mods { opt: true }, ui.Mods { cmd: true }, ui.Mods { ctrl: true }] { d.press(.Char { ch }, mods) }
+    }
+    assert d.s.tab == TAB_LOOK && d.s.look.selected == 2 && d.s.look.accent == 0x40d090
+    assert d.s.errand.is_none() && !d.s.look.keep_bar && !d.w.quit
+}
+
+// ---- Adopting ----
+
+/// A home with a deployed Noctalia, and a real Git checkout holding the same palettes.
+priv fn seed_home(home: str) -> Places needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let at = Places.under(home)
+    let live = std.path.join(at.config, "noctalia")
+    let repo = std.path.join(at.root, "home/dot_config/noctalia")
+    for base in [live, repo] {
+        for dir in ["appearances", "palettes", "bar-styles"] { std.sys.Fs.make_dir_all(std.path.join(base, dir))? }
+        std.sys.write_text(std.path.join(base, "appearances/catalog.tsv"), CATALOG)?
+        std.sys.write_text(std.path.join(base, "bar-styles/catalog.tsv"), BARS)?
+        std.sys.write_text(std.path.join(base, "bar-styles/islands.toml"), ISLANDS)?
+        for name in ["ProjectAtlas", "WashiPaper", "Jade"] { std.sys.write_text(std.path.join(base, "palettes/$name.json"), document("#5ed3e6"))? }
+    }
+    git_in(at.root, ["init", "-q", "-b", "main"])?
+    git_in(at.root, ["config", "user.name", "Test"])?
+    git_in(at.root, ["config", "user.email", "test@example.invalid"])?
+    git_in(at.root, ["config", "commit.gpgsign", "false"])?
+    git_in(at.root, ["add", "-A"])?
+    git_in(at.root, ["commit", "-qm", "chore: start"])?
+    at
+}
+
+test "adopting an accent shows it at once in Home and Diff, ready to publish" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dotf-studio-adopt")?
+        defer tmp.close_quiet()
+        let at = seed_home(tmp.path())?
+        let s = State { places: at.clone(), repo: read_repo(at.root), loaded: true, tab: TAB_LOOK }
+        s.repo.remote = "git@example.invalid:x/y.git"
+        s.look.items = load_items(at)
+        s.look.active = "atlas"
+        s.look.open()
+        assert s.look.items[0].bar.is_some() && s.look.items[1].bar.is_none()
+        assert s.look.items[1].theme.clone().map { move t => t.roles.is_light } == .Some(true)
+        assert s.repo.files.is_empty() && s.next_step() == .Nothing
+
+        let d = Desk.open(s)
+        d.hit('x')
+        let digits: Vec<u32> = ['1', '2', '3', '4', '5', '6']
+        for ch in digits { d.hit(ch) }
+        d.press(.Enter, ui.Mods {})
+        d.hit('e')
+        assert d.s.errand == .Some(.AdoptAccent)
+        adopt_accent(mut d.s)
+        d.w.invalidate()
+        d.frame()
+
+        let rel = "home/dot_config/noctalia/palettes/ProjectAtlas.json"
+        let saved = std.sys.Fs.read_text(std.path.join(at.root, rel))?
+        assert saved == with_primary(document("#5ed3e6"), "dark", 0x123456)?
+        // Only the checkout is written: the desktop keeps its palette until chezmoi applies it.
+        assert std.sys.Fs.read_text(std.path.join(at.config, "noctalia/palettes/ProjectAtlas.json"))? == document("#5ed3e6")
+        assert !std.sys.Fs.exists(at.state)?
+        assert !d.s.look.failed && !d.s.look.can_adopt() && edit_state(d.s.look.items[0]) == "in dotfiles"
+
+        // No new snapshot was read: the same window already has the file, its diff and its commit.
+        assert d.s.repo.files.len() == 1 && d.s.repo.files[0].path == rel
+        // The sample document keeps its whole dark mode on one line.
+        assert d.s.repo.diffs[0].added == 1 && d.s.repo.diffs[0].deleted == 1
+        assert d.s.next_step() == .Ship && d.s.wants_refresh
+        assert d.s.subject() == "feat(noctalia): update ProjectAtlas palette"
+        d.hit('2')
+        assert d.s.tab == TAB_DIFF && d.s.selected == 0
+        assert d.w.rect_of(page_id().child("compare").child("diff").child("lines0_0")).is_some()
+        d.hit('s')
+        assert d.s.modal == .Ship
+        d.press(.Escape, ui.Mods {})
+
+        // Going back to the deployed accent leaves the checkout clean.
+        d.hit('3')
+        d.hit('0')
+        assert d.s.look.can_adopt()
+        adopt_accent(mut d.s)
+        assert d.s.repo.files.is_empty() && edit_state(d.s.look.items[0]) == ""
+    }
+}
+
+test "adopting refuses a broken palette, an unfinished color and a running plan" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dotf-studio-refuse")?
+        defer tmp.close_quiet()
+        let at = seed_home(tmp.path())?
+        let path = std.path.join(at.root, "home/dot_config/noctalia/palettes/ProjectAtlas.json")
+        let s = State { places: at.clone(), loaded: true }
+        s.look.items = load_items(at)
+        s.look.open()
+        s.look.reduce(.Hex("#1234"))
+        adopt_accent(mut s)
+        assert s.look.failed
+        s.look.reduce(.Hex("#123456"))
+        s.run.active = true
+        adopt_accent(mut s)
+        assert s.look.failed && s.writes == 0
+        assert std.sys.Fs.read_text(path)? == document("#5ed3e6")
+        s.run.active = false
+        std.sys.write_text(path, "half written")?
+        adopt_accent(mut s)
+        assert s.look.failed && std.sys.Fs.read_text(path)? == "half written"
+    }
+}
+
+test "a read begun before adopting is discarded" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("dotf-studio-stale")?
+        defer tmp.close_quiet()
+        let s = State { places: Places.under(tmp.path()), wants_refresh: true }
+        let l = Loader.new()
+        defer l.close()
+        assert l.poll(mut s)
+        s.show_write(Repo { branch: "main", files: [RepoFile { path: "a" }], diffs: [FileDiff {}] }, "a")
+        wait_read(l)
+        assert l.poll(mut s)
+        assert !s.loaded && s.repo.files.len() == 1 && s.wants_refresh
+    }
+}
+
+test "items read again keep the edit, and a pending export is still announced" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dotf-studio-items")?
+        defer tmp.close_quiet()
+        let at = seed_home(tmp.path())?
+        let look = Look { items: load_items(at), active: "jade" }
+        look.open()
+        look.reduce(.Hex("#102030"))
+        let before = look_stamp(at)
+        std.sys.Fs.make_dir_all(at.pending)?
+        std.sys.write_text(std.path.join(at.pending, "atlas-custom.json"), document("#aa0000"))?
+        assert look_stamp(at) != before
+        look.refresh(load_items(at))
+        assert look.selected == 2 && look.accent == 0x102030 && look.is_tuned()
+        assert edit_state(look.items[0]) == "pending"
+        assert scan_palettes(at.pending, at.root).len() == 1
+        // Deployed by an update: the edit is done.
+        std.sys.write_text(std.path.join(at.config, "noctalia/palettes/Jade.json"), document("#102030"))?
+        std.sys.write_text(std.path.join(at.root, "home/dot_config/noctalia/palettes/Jade.json"), document("#102030"))?
+        look.refresh(load_items(at))
+        assert look.accent == 0x102030 && !look.is_tuned() && edit_state(look.items[2]) == ""
+    }
+}
+
+// ---- Applying and copying ----
+
+test "only another theme can be applied, one at a time" {
+    let d = look_desk()?
+    assert !d.s.look.can_apply()
+    d.hit('g')
+    assert d.s.look.can_apply()
+    d.s.look.begin_apply()
+    assert !d.s.look.can_apply() && !d.s.can_ask(.Update)
+    d.s.look.finish_apply("invalid appearance ID")
+    assert d.s.look.failed && d.s.look.note == "Could not apply atlas: invalid appearance ID"
+    assert apply_command("x", "atlas", false).args == ["apply", "atlas"]
+    assert apply_command("x", "atlas", true).args == ["--keep-bar-style", "apply", "atlas"]
+}
+
+priv fn shell(script: str) -> std.sys.Command {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    cmd
+}
+
+/// How many polls a job took, and what it reported.
+priv fn run_job(script: str) -> (u64, str) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let job: Option<std.sys.IoChild> = .Some(start_job(shell(script))?)
+    defer finish_job(move job)
+    let polls: u64 = 0
+    loop {
+        polls += 1
+        if poll_job(mut job) is .Some(reason) { return (polls, reason) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+test "a script is polled without blocking and reports its stderr" {
+    provide { std.sys.Host } {
+        let (polls, reason) = run_job("sleep 0.2")?
+        assert reason == "" && polls > 2
+        assert run_job("echo 'appearance-switch: could not apply' >&2; exit 3")?.1 == "could not apply"
+        assert run_job("exit 7")?.1 == "exited with code 7"
+    }
+}
+
+test "copying passes the color as data and tells whether it worked" {
+    assert copy_command("#40d090").args == ["--sensitive", "--", "#40d090"]
+    provide { std.sys.Host } {
+        assert run_copy(shell("exit 0"))
+        assert !run_copy(shell("exit 1"))
+        assert !run_copy(std.sys.command("dotf-studio-no-such-program"))
+    }
+}

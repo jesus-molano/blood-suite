@@ -1,0 +1,495 @@
+/// Keyboard layouts (US, US Intl, ES), physical shapes (ANSI, ISO), finger coaching,
+/// and read-only Hyprland active-layout parsing.
+namespace blood_type
+
+/// Printable keys, row by row: 13 digits, 13 upper (key 25 moves to home row on ISO),
+/// 11 home, 10 lower, the 49th ISO `< >` key, and the space bar.
+pub const KEY_COUNT: u64 = 49
+/// Extra ISO key between shortened Left Shift and Z (`< >`).
+pub const ISO_KEY: u64 = 47
+pub const SPACE_KEY: u64 = 48
+/// The Caps Lock position, which Kanata turns into Escape on tap.
+pub const ESC_KEY: u64 = 49
+/// The ES dead acute / diaeresis key (`´ ¨`), next to `Ñ` on the home row.
+pub const DEAD_ACUTE_KEY: u64 = 36
+/// Stands for the Escape key inside a text (U+241B).
+pub const ESC: u32 = 0x241b
+
+/// Counters are split by layer: base (`0..49`), Shift (`49..98`), AltGr (`98..147`),
+/// and dead-acute vowels (`147..196`). Diaeresis `ü` and Escape take the last two slots.
+pub const DIAERESIS_U_SLOT: u64 = 196
+pub const ESC_SLOT: u64 = 197
+pub const SLOT_COUNT: u64 = 198
+
+priv const US_LOWER: str = r"`1234567890-=qwertyuiop[]\asdfghjkl;'zxcvbnm,./< "
+priv const US_UPPER: str = r#"~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:"ZXCVBNM<>?> "#
+
+/// ES base layer as Unicode scalars (49 printable keys: 0..48).
+priv const ES_LOWER: [u32; 49] = [
+    0xba, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '\'', 0xa1
+    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '`', '+', 0xe7
+    'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 0xf1, 0xb4
+    'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '-'
+    '<', ' '
+]
+
+/// ES Shift layer as Unicode scalars (49 printable keys: 0..48).
+priv const ES_UPPER: [u32; 49] = [
+    0xaa, '!', '"', 0xb7, '$', '%', '&', '/', '(', ')', '=', '?', 0xbf
+    'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '^', '*', 0xc7
+    'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', 0xd1, 0xa8
+    'Z', 'X', 'C', 'V', 'B', 'N', 'M', ';', ':', '_'
+    '>', ' '
+]
+
+/// One digit per key (0..49): 0 to 7 run from left pinky to right pinky, 8 is a thumb.
+priv const FINGERS: str = "00123344567770123344567777012334456770123344567080"
+
+@derive(Copy, Eq, Show)
+pub enum Layout { US, USIntl, ES }
+
+@derive(Copy, Eq, Show)
+pub enum LayoutPref { Auto, Manual(Layout) }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { ANSI, ISO }
+
+@derive(Copy, Eq, Show)
+pub enum DeadKey { None, Acute, Diaeresis }
+
+@derive(Copy, Eq, Show)
+pub enum Finger { Pinky, Ring, Middle, Index, Thumb }
+
+@derive(Copy, Eq, Show)
+pub enum Hand { Left, Right }
+
+/// Whether Spanish accents must be typed exactly or their base letter is enough.
+@derive(Copy, Eq, Show)
+pub enum Accents { Base, Strict }
+
+/// The physical key, modifiers, and optional dead-key prefix for one character.
+@derive(Copy, Eq, Show)
+pub struct Stroke {
+    pub key: u64
+    pub shift: bool
+    pub altgr: bool = false
+    pub dead: DeadKey = .None
+}
+
+pub fn Layout.label(l: Layout) -> str {
+    match l {
+        .US => "US"
+        .USIntl => "US Intl"
+        .ES => "ES"
+    }
+}
+
+pub fn Layout.slug(l: Layout) -> str {
+    match l {
+        .US => "us"
+        .USIntl => "us-intl"
+        .ES => "es"
+    }
+}
+
+pub fn parse_layout(text: str) -> Option<Layout> {
+    match std.text.ascii_lower_str(text.trim()) {
+        "us" => .Some(.US)
+        "us-intl" | "us_intl" | "usintl" | "altgr-intl" | "intl" => .Some(.USIntl)
+        "es" | "spanish" => .Some(.ES)
+        _ => .None
+    }
+}
+
+pub fn LayoutPref.slug(p: LayoutPref) -> str {
+    match p {
+        .Auto => "auto"
+        .Manual(l) => l.slug()
+    }
+}
+
+pub fn parse_layout_pref(text: str) -> Option<LayoutPref> {
+    let lower = std.text.ascii_lower_str(text.trim())
+    if lower == "auto" { return .Some(.Auto) }
+    if parse_layout(lower) is .Some(l) { return .Some(.Manual(l)) }
+    .None
+}
+
+pub fn LayoutPref.next(p: LayoutPref) -> LayoutPref {
+    match p {
+        .Auto => .Manual(.US)
+        .Manual(.US) => .Manual(.USIntl)
+        .Manual(.USIntl) => .Manual(.ES)
+        .Manual(.ES) => .Auto
+    }
+}
+
+pub fn Shape.label(s: Shape) -> str { if s is .ANSI { "ANSI" } else { "ISO" } }
+pub fn Shape.slug(s: Shape) -> str { if s is .ANSI { "ansi" } else { "iso" } }
+pub fn Shape.toggle(s: Shape) -> Shape { if s is .ANSI { .ISO } else { .ANSI } }
+
+pub fn parse_shape(text: str) -> Option<Shape> {
+    match std.text.ascii_lower_str(text.trim()) {
+        "ansi" => .Some(.ANSI)
+        "iso" => .Some(.ISO)
+        _ => .None
+    }
+}
+
+/// Maps Spanish accented letters to their unaccented ASCII base letter.
+pub fn fold(ch: u32) -> u32 {
+    match ch {
+        0xe1 => 'a'
+        0xe9 => 'e'
+        0xed => 'i'
+        0xf3 => 'o'
+        0xfa | 0xfc => 'u'
+        0xf1 => 'n'
+        0xc1 => 'A'
+        0xc9 => 'E'
+        0xcd => 'I'
+        0xd3 => 'O'
+        0xda | 0xdc => 'U'
+        0xd1 => 'N'
+        _ => ch
+    }
+}
+
+/// The character that a text asks the user to produce under this rule.
+pub fn Accents.expected(a: Accents, ch: u32) -> u32 { if a is .Base { fold(ch) } else { ch } }
+
+pub fn Accents.label(a: Accents) -> str { if a is .Base { "Base" } else { "Strict" } }
+
+/// True when `ch` is a Spanish accented letter or opening punctuation mark.
+pub fn is_spanish_accent(ch: u32) -> bool { fold(ch) != ch || ch == 0xbf || ch == 0xa1 }
+
+/// Base scalar on `key` for `layout`.
+pub fn base_scalar(layout: Layout, key: u64) -> u32 {
+    if key >= KEY_COUNT { return 0 }
+    if layout is .ES { ES_LOWER[key] } else { US_LOWER.byte(key).to_u32() }
+}
+
+/// Shifted scalar on `key` for `layout`.
+pub fn shift_scalar(layout: Layout, key: u64) -> u32 {
+    if key >= KEY_COUNT { return 0 }
+    if layout is .ES { ES_UPPER[key] } else { US_UPPER.byte(key).to_u32() }
+}
+
+/// AltGr scalar printed or typed on `key` for `layout`, or 0 when there is none.
+pub fn altgr_scalar(layout: Layout, key: u64) -> u32 {
+    if key >= KEY_COUNT { return 0 }
+    match layout {
+        .US => 0
+        .USIntl => {
+            let c = US_LOWER.byte(key).to_u32()
+            match c {
+                'a' => 0xe1
+                'e' => 0xe9
+                'i' => 0xed
+                'o' => 0xf3
+                'u' => 0xfa
+                'y' => 0xfc
+                'n' => 0xf1
+                '/' => 0xbf
+                '1' => 0xa1
+                _ => 0
+            }
+        }
+        .ES => {
+            match key {
+                0 => '\\'
+                1 => '|'
+                2 => '@'
+                3 => '#'
+                4 => '~'
+                6 => 0xac
+                15 => 0x20ac
+                23 => '['
+                24 => ']'
+                25 => '}'
+                36 => '{'
+                _ => 0
+            }
+        }
+    }
+}
+
+/// The key that carries an accented character on its AltGr layer in `us(altgr-intl)`.
+priv fn us_intl_altgr_base(ch: u32) -> Option<u32> {
+    match ch {
+        0xfc | 0xdc => .Some('y')
+        0xbf => .Some('/')
+        0xa1 => .Some('1')
+        _ => if fold(ch) == ch { .None } else { .Some(fold(ch)) }
+    }
+}
+
+/// Finds a direct base or Shift stroke on the 47 core keys (plus `ISO_KEY` when `allow_iso`).
+priv fn direct_stroke(layout: Layout, allow_iso: bool, ch: u32) -> Option<Stroke> {
+    // Search core ANSI positions first so US/USIntl prefer Shift+, / Shift+. for `< >`.
+    for i in 0..47 {
+        if base_scalar(layout, i) == ch { return .Some(Stroke { key: i, shift: false }) }
+        if shift_scalar(layout, i) == ch { return .Some(Stroke { key: i, shift: true }) }
+    }
+    if ch == ' ' { return .Some(Stroke { key: SPACE_KEY, shift: false }) }
+    if allow_iso {
+        if base_scalar(layout, ISO_KEY) == ch { return .Some(Stroke { key: ISO_KEY, shift: false }) }
+        if shift_scalar(layout, ISO_KEY) == ch { return .Some(Stroke { key: ISO_KEY, shift: true }) }
+    }
+    .None
+}
+
+/// Maps ES dead-key vowels (`á é í ó ú ü` and uppercase) to their dead-key stroke.
+priv fn es_dead_stroke(ch: u32) -> Option<Stroke> {
+    let (vowel, shift, dead): (u32, bool, DeadKey) = match ch {
+        0xe1 => ('a', false, .Acute)
+        0xe9 => ('e', false, .Acute)
+        0xed => ('i', false, .Acute)
+        0xf3 => ('o', false, .Acute)
+        0xfa => ('u', false, .Acute)
+        0xfc => ('u', false, .Diaeresis)
+        0xc1 => ('a', true, .Acute)
+        0xc9 => ('e', true, .Acute)
+        0xcd => ('i', true, .Acute)
+        0xd3 => ('o', true, .Acute)
+        0xda => ('u', true, .Acute)
+        0xdc => ('u', true, .Diaeresis)
+        _ => return .None
+    }
+    let .Some(s) = direct_stroke(.ES, false, vowel) else { return .None }
+    .Some(Stroke { key: s.key, shift, altgr: false, dead })
+}
+
+/// The stroke that produces `ch` on `layout` and physical `shape`, or `.None` when unavailable.
+pub fn stroke_for(layout: Layout, shape: Shape, ch: u32) -> Option<Stroke> {
+    if ch == ESC { return .Some(Stroke { key: ESC_KEY, shift: false }) }
+    let allow_iso = shape is .ISO
+    match layout {
+        .US => direct_stroke(.US, false, ch)
+        .USIntl => {
+            if us_intl_altgr_base(ch) is .Some(c) {
+                let .Some(s) = direct_stroke(.USIntl, false, c) else { return .None }
+                // The inverted exclamation mark sits on the shifted AltGr level of `1`.
+                return .Some(Stroke { key: s.key, shift: s.shift || ch == 0xa1 || ch == 0xdc, altgr: true })
+            }
+            direct_stroke(.USIntl, false, ch)
+        }
+        .ES => {
+            if direct_stroke(.ES, allow_iso, ch) is .Some(s) { return .Some(s) }
+            if es_dead_stroke(ch) is .Some(s) { return .Some(s) }
+            for i in 0..KEY_COUNT {
+                if altgr_scalar(.ES, i) == ch { return .Some(Stroke { key: i, shift: false, altgr: true }) }
+            }
+            .None
+        }
+    }
+}
+
+pub fn Stroke.slot(s: Stroke) -> u64 {
+    if s.key == ESC_KEY { ESC_SLOT }
+        else if s.dead is .Diaeresis { DIAERESIS_U_SLOT }
+        else if s.dead is .Acute { s.key + 3 * KEY_COUNT }
+        else if s.altgr { s.key + 2 * KEY_COUNT }
+        else if s.shift { s.key + KEY_COUNT }
+        else { s.key }
+}
+
+pub fn slot_key(slot: u64) -> u64 {
+    if slot == ESC_SLOT { ESC_KEY }
+        else if slot == DIAERESIS_U_SLOT { 19 }
+        else { slot % KEY_COUNT }
+}
+
+/// The character a slot represents under `layout`, lowercase on accent layers; 0 when unused.
+pub fn slot_char(layout: Layout, slot: u64) -> u32 {
+    if slot == ESC_SLOT { return ESC }
+    if slot == DIAERESIS_U_SLOT { return if layout is .ES { 0xfc } else { 0 } }
+    let key = slot_key(slot)
+    if slot < KEY_COUNT { return base_scalar(layout, key) }
+    if slot < 2 * KEY_COUNT { return shift_scalar(layout, key) }
+    if slot < 3 * KEY_COUNT { return altgr_scalar(layout, key) }
+    if layout is .ES {
+        return match key {
+            26 => 0xe1
+            15 => 0xe9
+            20 => 0xed
+            21 => 0xf3
+            19 => 0xfa
+            _ => 0
+        }
+    }
+    0
+}
+
+/// True when `slot` trains a Spanish accent or opening mark that `Base` mode folds away.
+pub fn is_accent_slot(layout: Layout, slot: u64) -> bool {
+    let ch = slot_char(layout, slot)
+    ch != 0 && is_spanish_accent(ch)
+}
+
+/// How a character is written in the interface, where a space or Escape would be invisible.
+pub fn char_name(ch: u32) -> str {
+    if ch == ESC { "Esc" } else if ch == ' ' { "␣" } else { std.text.from_scalar(ch) }
+}
+
+/// Slot 0 to 8 of the finger that owns a key, from left pinky to right pinky; 8 is a thumb.
+pub fn finger_slot(key: u64) -> u64 { FINGERS.byte(key).to_u64() - 48 }
+
+pub fn finger_of(key: u64) -> Finger {
+    match finger_slot(key) {
+        0 | 7 => .Pinky
+        1 | 6 => .Ring
+        2 | 5 => .Middle
+        3 | 4 => .Index
+        _ => .Thumb
+    }
+}
+
+/// The space bar counts as the right hand because most typists use that thumb.
+pub fn hand_of(key: u64) -> Hand { if finger_slot(key) < 4 { .Left } else { .Right } }
+
+pub fn Finger.label(f: Finger) -> str {
+    match f {
+        .Pinky => "pinky"
+        .Ring => "ring finger"
+        .Middle => "middle finger"
+        .Index => "index finger"
+        .Thumb => "thumb"
+    }
+}
+
+pub fn finger_name(key: u64) -> str {
+    let f = finger_of(key)
+    // Either thumb may press the space bar, so no side is named.
+    if f is .Thumb { return "Thumb" }
+    "${if hand_of(key) is .Left { "Left" } else { "Right" }} ${f.label()}"
+}
+
+/// Shift goes to the pinky of the hand that does not press the key.
+pub fn shift_hand(key: u64) -> Hand { if hand_of(key) is .Left { .Right } else { .Left } }
+
+pub fn base_char(layout: Layout, key: u64) -> str {
+    let c = base_scalar(layout, key)
+    if c == 0 { "" } else { std.text.from_scalar(c) }
+}
+
+pub fn shift_char(layout: Layout, key: u64) -> str {
+    let c = shift_scalar(layout, key)
+    if c == 0 { "" } else { std.text.from_scalar(c) }
+}
+
+pub fn altgr_char(layout: Layout, key: u64) -> str {
+    let c = altgr_scalar(layout, key)
+    if c == 0 { "" } else { std.text.from_scalar(c) }
+}
+
+pub fn is_letter(layout: Layout, key: u64) -> bool {
+    if key >= KEY_COUNT || key == SPACE_KEY { return false }
+    let c = base_scalar(layout, key)
+    (c >= 'a' && c <= 'z') || c == 0xf1 || c == 0xe7
+}
+
+pub fn key_label(layout: Layout, key: u64) -> str {
+    if key == ESC_KEY { "Esc" }
+        else if key == SPACE_KEY { "Space" }
+        else if is_letter(layout, key) { shift_char(layout, key) }
+        else { base_char(layout, key) }
+}
+
+/// The slot of a single character under `layout`, as stored in the stats file.
+/// Uses `.ISO` so `< >` stats saved on an ISO laptop still load on an ANSI desktop.
+pub fn slot_named(layout: Layout, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    let first = std.text.decode_char(name, 0)
+    if first.len != name.len() { return .None }
+    let scalar: u32 = first.c
+    let .Some(s) = stroke_for(layout, .ISO, scalar) else { return .None }
+    .Some(s.slot())
+}
+
+priv fn row_of(key: u64, shape: Shape) -> u64 {
+    if key < 13 { 0 }
+        else if key == 25 { if shape is .ISO { 2 } else { 1 } }
+        else if key < 26 { 1 }
+        else if key < 37 { 2 }
+        else { 3 }
+}
+
+priv fn home_key_label(layout: Layout, slot: u64) -> str {
+    match slot {
+        0 => "A"
+        1 => "S"
+        2 => "D"
+        3 => "F"
+        4 => "J"
+        5 => "K"
+        6 => "L"
+        _ => if layout is .ES { "Ñ" } else { ";" }
+    }
+}
+
+/// Explains the reach from the finger's home key under `layout` and `shape`.
+pub fn reach_text(layout: Layout, shape: Shape, key: u64) -> str {
+    if key == SPACE_KEY { return "Keep your other fingers on the home row." }
+    if key == ESC_KEY { return "Reach left from A to Caps Lock." }
+    let home = home_key_label(layout, finger_slot(key))
+    if key_label(layout, key) == home { return "Already resting on its home key." }
+    match row_of(key, shape) {
+        0 => "Reach up two rows from $home, then return."
+        1 => "Reach up one row from $home, then return."
+        2 => "Reach sideways from $home, then return."
+        _ => "Reach down one row from $home, then return."
+    }
+}
+
+/// Picks the comma-separated entry at `index`, or the whole string when there is no comma.
+priv fn csv_part(text: str, index: u64) -> str {
+    if !text.contains(",") { return text.trim() }
+    let parts = text.split(",")
+    if index < parts.len() { parts[index].trim() } else { "" }
+}
+
+/// Maps XKB metadata from a Hyprland keyboard object to a supported layout.
+pub fn classify_xkb(active_keymap: str, variant: str, layout: str, active_index: u64) -> Option<Layout> {
+    let km = std.text.ascii_lower_str(active_keymap)
+    let var = std.text.ascii_lower_str(variant)
+    let lay = std.text.ascii_lower_str(layout)
+    let active_var = csv_part(var, active_index)
+    let active_lay = csv_part(lay, active_index)
+    if km.contains("spanish") { return .Some(.ES) }
+    if km.contains("altgr-intl") || km.contains("intl") { return .Some(.USIntl) }
+    if active_var.contains("intl") { return .Some(.USIntl) }
+    if km.contains("english (us)") { return .Some(.US) }
+    if active_lay == "es" { return .Some(.ES) }
+    if active_lay == "us" { return if var.contains("intl") { .Some(.USIntl) } else { .Some(.US) } }
+    if var.contains("intl") { return .Some(.USIntl) }
+    .None
+}
+
+/// Parses `hyprctl devices -j` and returns the layout of the `"main": true` keyboard,
+/// falling back to the first keyboard when none is marked main.
+pub fn parse_hyprctl_devices(json: str) -> Option<Layout> {
+    let bytes = std.bytes.of_str(json)
+    try {
+        let root = std.json.Cursor.new(bytes)
+        let .Some(kbs) = root.opt_field("keyboards")? else { return .None }
+        let first: Option<Layout> = .None
+        let seen = false
+        while kbs.next_elem()? is .Some(kb) {
+            let active_keymap = kb.str_or("active_keymap", "")?
+            let variant = kb.str_or("variant", "")?
+            let layout = kb.str_or("layout", "")?
+            let active_index = kb.u64_or("active_layout_index", 0)?
+            let is_main = kb.bool_or("main", false)?
+            let detected = classify_xkb(active_keymap, variant, layout, active_index)
+            if is_main { return detected }
+            if !seen {
+                first = detected
+                seen = true
+            }
+        }
+        first
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}

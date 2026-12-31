@@ -1,0 +1,551 @@
+/// Builds the list of shortcuts from Hyprland, Kanata and Zellij. Everything here is pure.
+namespace keybind_hud
+
+@derive(Copy, Eq, Show)
+pub enum Category { Windows, Workspaces, Apps, Desktop, Keyboard }
+
+/// One row of the HUD.
+pub struct Entry {
+    /// Key labels in press order. `THEN` separates the steps of a sequence.
+    pub chips: Vec<str>
+    pub description: str
+    pub category: Category
+    /// `hl.dsp...` expression to dispatch, or "" when the row is only a reference.
+    pub action: str
+}
+
+pub const THEN: str = "›"
+
+const SHIFT: u64 = 1
+const CTRL: u64 = 4
+const ALT: u64 = 8
+const SUPER: u64 = 64
+const HYPER: u64 = 77
+
+pub fn Category.label(c: Category) -> str {
+    match c {
+        .Windows => "Windows"
+        .Workspaces => "Workspaces"
+        .Apps => "Apps & AI"
+        .Desktop => "Desktop & Audio"
+        .Keyboard => "Kanata & Zellij"
+    }
+}
+
+/// Keys of one bind, reduced to a form that both Hyprland's JSON and the Lua files share.
+@derive(Eq)
+pub struct Combo {
+    pub mods: u64
+    /// Lowercase key name; keycode binds use `code:N`.
+    pub key: str
+}
+
+pub fn parse_combo(keys: str) -> Combo {
+    let c = Combo { mods: 0, key: "" }
+    for part in keys.split("+") {
+        let name = std.text.ascii_lower_str(part.trim())
+        let bit: u64 = match name {
+            "shift" => SHIFT
+            "control" | "ctrl" => CTRL
+            "alt" => ALT
+            "super" | "meta" => SUPER
+            _ => 0
+        }
+        if bit == 0 { c.key = name } else { c.mods |= bit }
+    }
+    c
+}
+
+priv fn key_label(key: str) -> str {
+    match key {
+        "comma" => ","
+        "period" => "."
+        "semicolon" => ";"
+        "slash" => "/"
+        "backslash" => "\\"
+        "apostrophe" => "'"
+        "minus" => "−"
+        "equal" => "="
+        "plus" => "+"
+        "bracketleft" => "["
+        "bracketright" => "]"
+        "return" | "enter" => "Enter"
+        "escape" | "esc" => "Esc"
+        "space" => "Space"
+        "tab" => "Tab"
+        "print" => "PrtSc"
+        "caps" => "Caps Lock"
+        "mouse:272" => "Left Click"
+        "mouse:273" => "Right Click"
+        "code:82" => "Num −"
+        "code:86" => "Num +"
+        "xf86calculator" => "Calculator"
+        "xf86audioraisevolume" => "Volume +"
+        "xf86audiolowervolume" => "Volume −"
+        "xf86audiomute" => "Mute"
+        "xf86audiomicmute" => "Mic Mute"
+        "xf86audioplay" => "Play"
+        "xf86audiopause" => "Pause"
+        "xf86audionext" => "Next"
+        "xf86audioprev" => "Previous"
+        _ => std.text.ascii_upper_str(key)
+    }
+}
+
+pub fn Combo.chips(c: Combo) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.mods == HYPER {
+        out.push("Hyper")
+    } else {
+        if c.mods & SUPER != 0 { out.push("Super") }
+        if c.mods & CTRL != 0 { out.push("Ctrl") }
+        if c.mods & ALT != 0 { out.push("Alt") }
+        if c.mods & SHIFT != 0 { out.push("Shift") }
+    }
+    out.push(key_label(c.key))
+    out
+}
+
+priv fn mentions(text: str, words: [str]) -> bool {
+    for w in words {
+        if text.contains(w) { return true }
+    }
+    false
+}
+
+/// `runs_command` is whether the bind starts a program rather than acting on Hyprland itself.
+pub fn categorize(description: str, runs_command: bool) -> Category {
+    let d = std.text.ascii_lower_str(description)
+    if mentions(d, ["workspace", "scratchpad"]) { return .Workspaces }
+    if d.starts_with("zoom") { return .Desktop }
+    if !runs_command || d.contains("window") { return .Windows }
+    // " ai" goes first: the AI capture bind also says "region".
+    if " $d ".contains(" ai ") { return .Apps }
+    if mentions(d, ["volume", "audio", "microphone", "track", "pause", "region", "clipboard", "wallpaper",
+        "appearance", "notification", "session", "caffeine", "focus mode", "demo mode", "keyboard", "color"]) {
+        return .Desktop
+    }
+    .Apps
+}
+
+pub fn from_lua(binds: Vec<LuaBind>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for b in binds {
+        out.push(Entry {
+            chips: parse_combo(b.keys).chips()
+            description: if b.description.is_empty() { b.keys.clone() } else { b.description.clone() }
+            category: categorize(b.description, b.action.starts_with("hl.dsp.exec_cmd"))
+            action: if b.mouse { "" } else { b.action.clone() }
+        })
+    }
+    out
+}
+
+/// Reads `hyprctl binds -j`. Its dispatcher field is an opaque Lua handle, so the action comes
+/// from the Lua file, and only when keys and description both agree: a file edited after the
+/// last reload must not run something other than what the key does.
+pub fn from_hyprctl(json: str, lua: Vec<LuaBind>) -> Vec<Entry> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let walk = std.json.Cursor.new(bytes)
+    let combos: Vec<Combo> = []
+    for b in lua { combos.push(parse_combo(b.keys)) }
+    let out: Vec<Entry> = []
+    while walk.next_elem()? is .Some(item) {
+        let key = std.text.ascii_lower_str(item.field("key")?.as_str()?)
+        if key.is_empty() { key = "code:${item.u64_or("keycode", 0)?}" }
+        let combo = Combo { mods: item.field("modmask")?.as_u64()?, key }
+        let dispatcher = item.str_or("dispatcher", "")?
+        let description = item.str_or("description", "")?
+        let mouse = item.bool_or("mouse", false)?
+        let action = ""
+        for i in 0..lua.len() {
+            if !mouse && combos[i] == combo && lua[i].description == description { action = lua[i].action.clone() }
+        }
+        out.push(Entry {
+            chips: combo.chips()
+            category: categorize(description, dispatcher.contains("exec"))
+            description: if description.is_empty() { dispatcher } else { description }
+            action
+        })
+    }
+    out
+}
+
+/// Kanata's S-expressions as flat tokens: `(`, `)` and atoms.
+priv fn lex_kanata(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let code = line.split(";;")[0].replace("(", " ( ").replace(")", " ) ").replace("\t", " ")
+        for atom in code.split(" ") {
+            if !atom.is_empty() { out.push(atom.clone()) }
+        }
+    }
+    out
+}
+
+/// Index after the atom or list that starts at `i`.
+priv fn past_form(t: Vec<str>, i: u64) -> u64 {
+    let depth: u64 = 0
+    for k in i..t.len() {
+        if t[k] == "(" { depth += 1 }
+        if t[k] == ")" && depth > 0 { depth -= 1 }
+        if depth == 0 { return k + 1 }
+    }
+    t.len()
+}
+
+/// Every top-level list called `head`, each returned without the head itself.
+priv fn sections(t: Vec<str>, head: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == "(" {
+            let end = past_form(t, i)
+            if i + 1 < t.len() && t[i + 1] == head {
+                let body_end = if end > 0 && t[end - 1] == ")" { end - 1 } else { end }
+                out.push(t.slice(i + 2, std.num.max(body_end, i + 2)))
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// First top-level list called `head`, without the head itself.
+priv fn section(t: Vec<str>, head: str) -> Vec<str> {
+    let all = sections(t, head)
+    if all.is_empty() { [] } else { all[0].clone() }
+}
+
+priv fn kanata_mod(name: str) -> u64 {
+    match name {
+        "lctl" | "rctl" => CTRL
+        "lalt" | "ralt" => ALT
+        "lmet" | "rmet" => SUPER
+        "lsft" | "rsft" => SHIFT
+        _ => 0
+    }
+}
+
+/// Readable name of a Kanata action such as `esc`, `(layer-while-held nav)`, or
+/// `(multi lctl lalt lmet lsft)`.
+priv fn kanata_action(t: Vec<str>) -> str {
+    if t.len() >= 3 && t[0] == "(" {
+        match t[1] {
+            "layer-while-held" | "layer-toggle" => return "layer ${t[2]}"
+            "layer-switch" | "layer-next" => return "switch to layer ${t[2]}"
+            "one-shot" | "one-shot-press" | "one-shot-release" if t.len() >= 4 => {
+                return "one-shot ${kanata_action(t.slice(3, t.len() - 1))}"
+            }
+            _ => ()
+        }
+    }
+    let c = Combo { mods: 0, key: "" }
+    for atom in t {
+        if atom == "(" || atom == ")" || atom == "multi" { continue }
+        let bit = kanata_mod(atom)
+        if bit == 0 { c.key = atom.clone() } else { c.mods |= bit }
+    }
+    if c.mods == HYPER && c.key.is_empty() { return "Hyper (Ctrl + Alt + Super + Shift)" }
+    let chips = c.chips()
+    if c.key.is_empty() { chips.truncate(chips.len() - 1) }
+    std.text.join(chips, " + ")
+}
+
+priv fn push_kanata_form(mut out: Vec<Entry>, key: str, prefix: str, form: Vec<str>) {
+    if form.is_empty() { return }
+    if form[0] == "(" && form.len() >= 2 {
+        let head = form[1]
+        // `(tap-hold* TAP_MS HOLD_MS TAP HOLD)`
+        if head.starts_with("tap-hold") && form.len() >= 6 {
+            let tap_end = past_form(form, 4)
+            if tap_end < form.len() {
+                let hold_end = past_form(form, tap_end)
+                let tap = kanata_action(form.slice(4, tap_end))
+                let hold = kanata_action(form.slice(tap_end, hold_end))
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Tap: sends $tap", category: .Keyboard, action: "" })
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Hold ${form[3]} ms: $hold", category: .Keyboard, action: "" })
+            }
+            return
+        }
+        if head == "layer-while-held" || head == "layer-toggle" {
+            if form.len() >= 3 {
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Hold: layer ${form[2]}", category: .Keyboard, action: "" })
+            }
+            return
+        }
+        if head == "layer-switch" || head == "layer-next" {
+            if form.len() >= 3 {
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Switch to layer ${form[2]}", category: .Keyboard, action: "" })
+            }
+            return
+        }
+        if head == "multi" || head.starts_with("one-shot") {
+            let act = kanata_action(form)
+            if !act.is_empty() {
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Sends $act", category: .Keyboard, action: "" })
+            }
+        }
+        return
+    }
+    let atom = form[0]
+    if atom != "_" && atom != "XX" && atom != "lrld" {
+        out.push(Entry { chips: [key.clone()], description: "${prefix}Sends ${kanata_action(form)}", category: .Keyboard, action: "" })
+    }
+}
+
+/// Finds aliases and inline compound bindings across every `deflayer` section of a Kanata file.
+pub fn parse_kanata(text: str) -> Vec<Entry> {
+    let t = lex_kanata(text)
+    let source = section(t, "defsrc")
+    if source.is_empty() { return [] }
+    let aliases: Map<str, Vec<str>> = Map.new()
+    for block in sections(t, "defalias") {
+        let i: u64 = 0
+        while i + 1 < block.len() {
+            let name = block[i].clone()
+            let end = past_form(block, i + 1)
+            aliases.insert(name, block.slice(i + 1, end))
+            i = end
+        }
+    }
+    let layers = sections(t, "deflayer")
+    let out: Vec<Entry> = []
+    let seen: Set<str> = Set.new()
+    for layer_ix in 0..layers.len() {
+        let layer = layers[layer_ix]
+        if layer.len() < 2 { continue }
+        let layer_name = layer[0]
+        let prefix = if layer_ix == 0 { "" } else { "Layer $layer_name · " }
+        let pos: u64 = 1
+        let k: u64 = 0
+        while pos < layer.len() && k < source.len() {
+            let end = past_form(layer, pos)
+            let key = key_label(source[k])
+            if end == pos + 1 && layer[pos].starts_with("@") {
+                let alias_name = layer[pos][1..layer[pos].len()].clone()
+                let dedup = "$key\t@$alias_name"
+                if !seen.contains(dedup) {
+                    if aliases.get_view(alias_name) is .Some(body) {
+                        seen.insert(dedup)
+                        push_kanata_form(mut out, key, prefix, body.to_owned())
+                    }
+                }
+            } else if end > pos + 1 {
+                let form = layer.slice(pos, end)
+                let dedup = "$key\t${std.text.join(form, " ")}"
+                if !seen.contains(dedup) {
+                    seen.insert(dedup)
+                    push_kanata_form(mut out, key, prefix, form)
+                }
+            }
+            pos = end
+            k += 1
+        }
+    }
+    out
+}
+
+/// Quoted words of `text`, in order.
+priv fn quoted(text: str) -> Vec<str> {
+    let parts = text.split("\"")
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        out.push(parts[i].clone())
+        i += 2
+    }
+    out
+}
+
+/// Strips `//` comments outside double-quoted strings.
+priv fn strip_kdl_comment(line: str) -> str {
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if esc {
+            esc = false
+            i += 1
+            continue
+        }
+        if b == '\\' && in_str {
+            esc = true
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = !in_str
+            i += 1
+            continue
+        }
+        if !in_str && b == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' {
+            return line[0..i].clone()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+/// First byte index of `target` outside double-quoted strings.
+priv fn find_unquoted(text: str, target: u8) -> Option<u64> {
+    let in_str = false
+    let esc = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if esc {
+            esc = false
+            continue
+        }
+        if b == '\\' && in_str {
+            esc = true
+            continue
+        }
+        if b == '"' {
+            in_str = !in_str
+            continue
+        }
+        if !in_str && b == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn zellij_is_mode(name: str) -> bool {
+    !name.is_empty() && name != "shared" && name != "shared_except" && name != "shared_among" && name != "unbind"
+}
+
+/// Updates the KDL block stack for every `{` and `}` outside quotes in `line`.
+priv fn update_kdl_stack(mut stack: Vec<str>, line: str) {
+    let head = line.split(" ")[0].trim()
+    let used_head = false
+    let in_str = false
+    let esc = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if esc {
+            esc = false
+            continue
+        }
+        if b == '\\' && in_str {
+            esc = true
+            continue
+        }
+        if b == '"' {
+            in_str = !in_str
+            continue
+        }
+        if in_str { continue }
+        if b == '{' {
+            let label = if !used_head {
+                used_head = true
+                head.clone()
+            } else {
+                ""
+            }
+            stack.push(label)
+        } else if b == '}' {
+            if !stack.is_empty() { stack.truncate(stack.len() - 1) }
+        }
+    }
+}
+
+priv fn zellij_does(action: str) -> Option<str> {
+    let text = match action {
+        "SwitchToMode \"normal\"" => "open command hub"
+        "SwitchToMode \"pane\"" => "pane mode"
+        "SwitchToMode \"tab\"" => "tab mode"
+        "SwitchToMode \"resize\"" => "resize mode"
+        "SwitchToMode \"move\"" => "move pane mode"
+        "SwitchToMode \"scroll\"" => "scroll mode"
+        "SwitchToMode \"session\"" => "session mode"
+        "ToggleFloatingPanes" => "toggle floating panes"
+        "PreviousSwapLayout" => "previous layout"
+        "NextSwapLayout" => "next layout"
+        "Quit" => "quit"
+        "MoveFocus \"left\"" => "focus left pane"
+        "MoveFocus \"down\"" => "focus lower pane"
+        "MoveFocus \"up\"" => "focus upper pane"
+        "MoveFocus \"right\"" => "focus right pane"
+        "NewPane" => "new pane"
+        "NewPane \"right\"" => "new pane right"
+        "NewPane \"down\"" => "new pane below"
+        "CloseFocus" => "close pane"
+        "ToggleFocusFullscreen" => "toggle fullscreen pane"
+        "GoToPreviousTab" => "previous tab"
+        "GoToNextTab" => "next tab"
+        "NewTab" => "new tab"
+        "CloseTab" => "close tab"
+        "Detach" => "detach session"
+        _ => return .None
+    }
+    .Some(text)
+}
+
+priv struct ModeKey {
+    mode: str
+    chips: Vec<str>
+}
+
+/// The main Zellij shortcuts, as the full key sequence from its locked mode. Tracks real KDL
+/// brace nesting so `shared_except`, `ui`, `themes`, and multi-line plugin binds never clobber
+/// the active mode block.
+pub fn parse_zellij(text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let reach: Vec<ModeKey> = [ModeKey { mode: "locked", chips: [] }]
+    let stack: Vec<str> = []
+    for raw in text.lines() {
+        let stripped = strip_kdl_comment(raw).trim()
+        if stripped.is_empty() { continue }
+        // Pop any leading `}` before reading a statement that opens on the same line (e.g. `} pane {`).
+        let start: u64 = 0
+        while start < stripped.len() {
+            let b = stripped.byte(start)
+            if b == '}' {
+                if !stack.is_empty() { stack.truncate(stack.len() - 1) }
+                start += 1
+            } else if b == ' ' || b == '\t' {
+                start += 1
+            } else {
+                break
+            }
+        }
+        let line = stripped[start..stripped.len()].trim()
+        if line.is_empty() { continue }
+        let in_mode = stack.len() == 2 && stack[0] == "keybinds" && zellij_is_mode(stack[1])
+        if in_mode && line.starts_with("bind ") {
+            if find_unquoted(line, '{') is .Some(brace) {
+                let mode = stack[1]
+                let head = line[0..brace].clone()
+                let tail = line[brace + 1..line.len()].clone()
+                let body = if find_unquoted(tail, '}') is .Some(close) { tail[0..close].clone() } else { tail }
+                let keys = quoted(head)
+                let action = body.split(";")[0].trim()
+                if zellij_does(action) is .Some(does) {
+                    let chips: Vec<str> = []
+                    let known = false
+                    for r in reach {
+                        if r.mode == mode {
+                            known = true
+                            chips = r.chips.clone()
+                        }
+                    }
+                    if known && !keys.is_empty() {
+                        if !chips.is_empty() { chips.push(THEN.clone()) }
+                        for part in keys[0].split(" ") {
+                            chips.push(if part == "Ctrl" { "Ctrl" } else { key_label(std.text.ascii_lower_str(part)) })
+                        }
+                        if action.starts_with("SwitchToMode") {
+                            for target in quoted(action) { reach.push(ModeKey { mode: target.clone(), chips: chips.clone() }) }
+                        }
+                        out.push(Entry { chips, description: "Zellij: $does", category: .Keyboard, action: "" })
+                    }
+                }
+            }
+        }
+        update_kdl_stack(mut stack, line)
+    }
+    out
+}

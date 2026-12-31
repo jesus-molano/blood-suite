@@ -1,0 +1,293 @@
+/// Pure application state, messages, keyboard-first reducer, and screenshot presets.
+namespace clip_vault
+
+pub const WIN_W: f32 = 760.0
+pub const WIN_H: f32 = 580.0
+pub const PAGE_JUMP: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    Snippets
+    Transform
+}
+
+@derive(Eq, Show)
+pub enum Action {
+    CopyAndQuit { text: str }
+    CopyStay { text: str, label: str }
+    ShareClipboard { text: str }
+    ReloadClipboard
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    SwitchTab { tab: Tab }
+    FocusSearch
+    QueryChanged { text: str }
+    SelectSnippet { idx: u64 }
+    SelectTransform { idx: u64 }
+    Move { delta: i64 }
+    JumpTop
+    JumpBottom
+    CopyAndClose
+    CopyKeepOpen
+    ShareSelected
+    ReloadClipboard
+    Escape
+    Quit
+    ClearToast { gen: u64 }
+}
+
+pub struct AppState {
+    pub palette: cachy_kit.Palette = cachy_kit.Palette {}
+    pub has_icons: bool = true
+    pub tab: Tab = .Snippets
+    pub snippets: Vec<Snippet> = []
+    pub snippet_source: SnippetSource = .Embedded
+    pub query: str = ""
+    pub search_focused: bool = false
+    pub filtered: Vec<u64> = []
+    pub snippet_sel: u64 = 0
+    pub clipboard_raw: str = ""
+    pub clipboard_err: str = ""
+    pub analysis: TransformAnalysis = TransformAnalysis {
+        kind: .Empty
+        kind_label: "Empty"
+        summary: "Clipboard is empty"
+    }
+    pub transform_sel: u64 = 0
+    pub toast: str = ""
+    pub toast_is_err: bool = false
+    pub toast_gen: u64 = 0
+    pub pending: Vec<Action> = []
+    pub wants_quit: bool = false
+}
+
+/// Stable `ui.Id` of the search `View.field` inside `root -> body -> search_bar -> search`.
+pub fn search_field_id() -> ui.Id {
+    ui.key("root").child("body").child("search_bar").child("search")
+}
+
+/// Realistic minified JSON sample used for `--screenshot ... transform` (never calls `wl-paste`).
+pub fn sample_transform_clipboard() -> str {
+    "{\"app\":\"clip-vault\",\"compositor\":\"Hyprland\",\"mode\":\"layer-shell\",\"sensitive_copy\":true,\"shortcuts\":[\"Enter\",\"y\",\"x\",\"r\"]}"
+}
+
+/// Creates initial state from already-loaded snippets and clipboard text.
+pub fn AppState.new(
+    palette: cachy_kit.Palette,
+    has_icons: bool,
+    loaded: SnippetLoad,
+    clipboard_raw: str,
+    clipboard_err: str,
+    initial_tab: Tab,
+) -> AppState {
+    let filtered = filter_snippets(loaded.items.view_of(), "")
+    let analysis = analyze_clipboard(clipboard_raw)
+    AppState {
+        palette
+        has_icons
+        tab: initial_tab
+        snippets: loaded.items.clone()
+        snippet_source: loaded.source.clone()
+        filtered
+        clipboard_raw: clipboard_raw.clone()
+        clipboard_err: clipboard_err.clone()
+        analysis
+    }
+}
+
+/// Builds a deterministic, host-free state for `--screenshot`.
+pub fn AppState.for_screenshot(palette: cachy_kit.Palette, has_icons: bool, tab: Tab) -> AppState {
+    let loaded = SnippetLoad { items: default_snippets(), source: .Embedded }
+    let clip = sample_transform_clipboard()
+    let s = AppState.new(palette, has_icons, loaded, clip, "", tab)
+    s.snippet_sel = 4
+    s
+}
+
+/// Updates clipboard input and recomputes live transformations, keeping selection valid.
+pub fn AppState.set_clipboard(mut s: AppState, raw: str, err: str) {
+    s.clipboard_raw = raw.clone()
+    s.clipboard_err = err.clone()
+    s.analysis = analyze_clipboard(raw)
+    if s.analysis.items.is_empty() {
+        s.transform_sel = 0
+    } else if s.transform_sel >= s.analysis.items.len() {
+        s.transform_sel = 0
+    }
+}
+
+/// Shows an ephemeral footer status message (error or confirmation).
+pub fn AppState.show_toast(mut s: AppState, msg: str, is_err: bool) -> u64 {
+    s.toast_gen += 1
+    s.toast = msg.clone()
+    s.toast_is_err = is_err
+    s.toast_gen
+}
+
+/// Currently selected snippet on Tab 1, if any.
+pub fn AppState.selected_snippet(s: AppState) -> Option<Snippet> {
+    if s.filtered.is_empty() || s.snippet_sel >= s.filtered.len() { return .None }
+    let idx = s.filtered[s.snippet_sel]
+    s.snippets.get_cloned(idx)
+}
+
+/// Currently selected transform on Tab 2, if any.
+pub fn AppState.selected_transform(s: AppState) -> Option<TransformItem> {
+    if s.analysis.items.is_empty() || s.transform_sel >= s.analysis.items.len() { return .None }
+    s.analysis.items.get_cloned(s.transform_sel)
+}
+
+/// Output payload that `Enter`, `y`, or `x` acts on in the current tab.
+pub fn AppState.active_payload(s: AppState) -> Option<(str, str)> {
+    match s.tab {
+        .Snippets => {
+            let .Some(sn) = s.selected_snippet() else { return .None }
+            .Some((sn.body, sn.title))
+        }
+        .Transform => {
+            let .Some(tx) = s.selected_transform() else { return .None }
+            .Some((tx.output, tx.label))
+        }
+    }
+}
+
+priv fn step_index(cur: u64, len: u64, delta: i64) -> u64 {
+    if len == 0 { return 0 }
+    let last = (len - 1).to_i64()
+    let next = cur.to_i64() + delta
+    if next < 0 {
+        0
+    } else if next > last {
+        len - 1
+    } else {
+        next.to_u64()
+    }
+}
+
+priv fn refilter(mut s: AppState) {
+    s.filtered = filter_snippets(s.snippets.view_of(), s.query)
+    if s.filtered.is_empty() {
+        s.snippet_sel = 0
+    } else if s.snippet_sel >= s.filtered.len() {
+        s.snippet_sel = s.filtered.len() - 1
+    }
+}
+
+/// Pure UI reducer wired into `ui.Scene` / `ui.Window`.
+pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .SwitchTab { tab } => {
+            s.tab = tab
+            if s.search_focused {
+                s.search_focused = false
+                cmds.focus(ui.Id.none())
+            }
+        }
+        .FocusSearch => {
+            s.tab = .Snippets
+            s.search_focused = true
+            cmds.focus(search_field_id())
+        }
+        .QueryChanged { text } => {
+            s.query = text
+            s.search_focused = true
+            s.snippet_sel = 0
+            refilter(mut s)
+        }
+        .SelectSnippet { idx } => {
+            if idx < s.filtered.len() { s.snippet_sel = idx }
+        }
+        .SelectTransform { idx } => {
+            if idx < s.analysis.items.len() { s.transform_sel = idx }
+        }
+        .Move { delta } => match s.tab {
+            .Snippets => s.snippet_sel = step_index(s.snippet_sel, s.filtered.len(), delta)
+            .Transform => s.transform_sel = step_index(s.transform_sel, s.analysis.items.len(), delta)
+        }
+        .JumpTop => match s.tab {
+            .Snippets => s.snippet_sel = 0
+            .Transform => s.transform_sel = 0
+        }
+        .JumpBottom => match s.tab {
+            .Snippets => if !s.filtered.is_empty() { s.snippet_sel = s.filtered.len() - 1 }
+            .Transform => if !s.analysis.items.is_empty() { s.transform_sel = s.analysis.items.len() - 1 }
+        }
+        .CopyAndClose => {
+            if s.active_payload() is .Some((text, _)) {
+                s.pending.push(.CopyAndQuit { text })
+                s.wants_quit = true
+                cmds.quit()
+            } else {
+                let gen = s.show_toast("Nothing selected to copy", true)
+                cmds.after(std.time.millis(2200), .ClearToast { gen })
+            }
+        }
+        .CopyKeepOpen => {
+            if s.active_payload() is .Some((text, label)) {
+                s.pending.push(.CopyStay { text, label: label.clone() })
+                let gen = s.show_toast("Copied: ${truncate_chars(label, 28)}", false)
+                cmds.after(std.time.millis(2200), .ClearToast { gen })
+            } else {
+                let gen = s.show_toast("Nothing selected to copy", true)
+                cmds.after(std.time.millis(2200), .ClearToast { gen })
+            }
+        }
+        .ShareSelected => {
+            if s.active_payload() is .Some((text, _)) {
+                s.pending.push(.ShareClipboard { text })
+                let gen = s.show_toast("Sending to local-share…", false)
+                cmds.after(std.time.millis(2400), .ClearToast { gen })
+            } else {
+                let gen = s.show_toast("Nothing selected to share", true)
+                cmds.after(std.time.millis(2200), .ClearToast { gen })
+            }
+        }
+        .ReloadClipboard => {
+            if s.tab is .Transform {
+                s.pending.push(.ReloadClipboard)
+                let gen = s.show_toast("Clipboard reloaded", false)
+                cmds.after(std.time.millis(1800), .ClearToast { gen })
+            }
+        }
+        .Escape => match s.tab {
+            .Snippets => {
+                if s.search_focused {
+                    if !s.query.is_empty() {
+                        s.query = ""
+                        s.snippet_sel = 0
+                        refilter(mut s)
+                    } else {
+                        s.search_focused = false
+                        cmds.focus(ui.Id.none())
+                    }
+                } else if !s.query.is_empty() {
+                    s.query = ""
+                    s.snippet_sel = 0
+                    refilter(mut s)
+                } else {
+                    s.wants_quit = true
+                    cmds.quit()
+                }
+            }
+            .Transform => {
+                s.wants_quit = true
+                cmds.quit()
+            }
+        }
+        .Quit => {
+            if !s.search_focused {
+                s.wants_quit = true
+                cmds.quit()
+            }
+        }
+        .ClearToast { gen } => {
+            if s.toast_gen == gen {
+                s.toast = ""
+                s.toast_is_err = false
+            }
+        }
+    }
+    cmds
+}

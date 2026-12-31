@@ -1,0 +1,749 @@
+/// The window: header, the dotfiles tabs, the log viewer and the confirmation dialogs. The
+/// appearance tab lives in `look_view.blood`.
+namespace dotf_studio
+
+const WIDTH: f32 = 1080.0
+const HEIGHT: f32 = 720.0
+const SIDE: f32 = 20.0
+const TABS: [str; 4] = ["Home", "Diff", "Appearance", "Bundles"]
+const TAB_ICONS: [str; 4] = [noctalia_ui.ICON_DASHBOARD, noctalia_ui.ICON_DIFF, noctalia_ui.ICON_SYMBOL_COLOR, noctalia_ui.ICON_PACKAGE]
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "$n $one" } else { "$n $many" } }
+
+priv fn header(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    v.col("header", ui.Box {}) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(36.0), gap: 24.0, align: .Center }) { mut v =>
+            write(mut v, "title", TITLE,16.0, noctalia_ui.FACE_TITLE, p.on_surface)
+            for i in 0..TABS.len() { tab(mut v, p, "tab$i", TAB_ICONS[i], TABS[i], i == s.tab, .Tab(i)) }
+            v.space()
+            button(mut v, p, "refresh", if s.loading { "Loading…" } else { "Refresh" }, .Fixed(114.0), 28.0, .Plain, !s.run.active && !s.loading, .Refresh, noctalia_ui.ICON_REFRESH)
+        }
+        hairline(mut v, p, "line")
+    }
+}
+
+// ---- Home ----
+
+/// One end of the line: a place where the dotfiles live.
+struct Station {
+    glyph: str
+    name: str
+    about: str
+    /// An icon calling attention to `about`, or "".
+    badge: str = ""
+}
+
+priv fn station(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, at: Station) {
+    v.col(key, ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+        v.row("name", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            icon(mut v, "icon", at.glyph, 15.0, p.on_surface_variant)
+            write(mut v, "text", at.name, 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
+        }
+        v.row("about", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            if !at.badge.is_empty() { icon(mut v, "icon", at.badge, 12.5, p.primary) }
+            write(mut v, "text", at.about, 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+    }
+}
+
+/// The track between two stations, with what waits to travel each way.
+priv fn track(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, out: str, back: str, busy: bool) {
+    v.col(key, ui.Box { gap: 3.0, align: .Center }) { mut v =>
+        write(mut v, "out", out, 12.0, noctalia_ui.FACE_STRONG, if busy { p.on_surface } else { p.on_surface_variant })
+        let st = v.style(ui.Style.plain().with_bg(if busy { ink(p.primary) } else { wash(p.surface, p.outline, 0.8) }).with_corners(.Sharp))
+        v.rect("rail", ui.Box { h: .Fixed(2.0), style: st })
+        write(mut v, "back", back, 12.0, noctalia_ui.FACE_STRONG, if busy { p.on_surface } else { p.on_surface_variant })
+    }
+}
+
+/// GitHub, the checkout and this machine as three stations of one line.
+priv fn line_map(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let r = s.repo
+    v.row("map", ui.Box { h: .Fixed(52.0), gap: 18.0, align: .Center }) { mut v =>
+        if !s.loaded {
+            write(mut v, "loading", "Reading the repository and chezmoi…", 13.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            return
+        }
+        if !r.error.is_empty() {
+            write(mut v, "error", r.error, 13.0, noctalia_ui.FACE_BODY, p.error)
+            return
+        }
+        let branch = if r.branch.is_empty() { "detached HEAD" } else { r.branch.clone() }
+        station(mut v, p, "origin", Station { glyph: noctalia_ui.ICON_GITHUB, name: "GitHub", about: if r.tracked { "origin/${clip(branch, 20)}" } else { "unpublished branch" } })
+        if r.tracked {
+            track(mut v, p, "sync", "${r.behind} incoming →", "← ${r.ahead} to push", r.ahead + r.behind > 0)
+        } else {
+            track(mut v, p, "sync", "Not compared", "with origin", false)
+        }
+        let files = if r.files.is_empty() { "clean" } else { plural(r.files.len(), "uncommitted file", "uncommitted files") }
+        station(mut v, p, "repo", Station { glyph: noctalia_ui.ICON_FOLDER, name: "~/.dotfiles", about: "${clip(branch, 24)}, $files" })
+        if s.chezmoi_error.is_empty() {
+            let incoming = s.count(.Incoming)
+            track(mut v, p, "apply", "$incoming to apply →", "← ${plural(s.drift(), "local change", "local changes")}", incoming + s.drift() + s.count(.Palette) > 0)
+        } else {
+            track(mut v, p, "apply", "No data", "from chezmoi", false)
+        }
+        let palettes = s.count(.Palette)
+        station(mut v, p, "host", Station {
+            glyph: noctalia_ui.ICON_VM
+            name: "This machine"
+            about: plural(palettes, "pending palette", "pending palettes")
+            badge: if palettes > 0 { noctalia_ui.ICON_SYMBOL_COLOR } else { "" }
+        })
+    }
+}
+
+priv fn next_text(s: State) -> (str, u32) {
+    let p = s.palette
+    if !s.loaded { return ("Reading status", p.on_surface_variant) }
+    if s.run.active { return ("${s.run.title} in progress", p.on_surface) }
+    if !s.repo.error.is_empty() { return (s.repo.error.clone(), p.error) }
+    match s.next_step() {
+        .Adopt => return ("${s.picked()} of ${plural(s.adoptable(), "change", "changes")} selected to collect into the repository", p.on_surface)
+        .Ship => {
+            if s.repo.files.is_empty() { return (plural(s.repo.ahead, "commit to push", "commits to push"), p.on_surface) }
+            return (plural(s.repo.files.len(), "file ready to commit and push", "files ready to commit and push"), p.on_surface)
+        }
+        .Update => return ("Updates are available for this machine", p.on_surface)
+        .Nothing => {}
+    }
+    if s.has_conflicts() { return (s.ship_problem(), p.error) }
+    if !s.chezmoi_error.is_empty() { return (s.chezmoi_error.clone(), p.error) }
+    if s.adoptable() > 0 { return ("Select the changes you want to collect", p.on_surface) }
+    if s.drift() > 0 { return ("${plural(s.drift(), "local change", "local changes")} to resolve manually", p.tertiary) }
+    ("Nothing pending as of the last fetch", p.on_surface)
+}
+
+/// The recommended step as the only filled button, with the other actions beside it.
+priv fn actions(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let next = s.next_step()
+    let n = s.picked()
+    v.row("actions", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
+        let (text, tint) = next_text(s)
+        write(mut v, "next", text, 15.0, noctalia_ui.FACE_TITLE, tint)
+        v.space()
+        if next != .Update { button(mut v, p, "update", "Update", .Fixed(104.0), 34.0, .Plain, s.can_ask(.Update), .Ask(.Update), noctalia_ui.ICON_CLOUD_DOWNLOAD) }
+        if next != .Ship { button(mut v, p, "ship", "Push", .Fixed(90.0), 34.0, .Plain, s.can_ask(.Ship), .Ask(.Ship), noctalia_ui.ICON_CLOUD_UPLOAD) }
+        if next != .Adopt { button(mut v, p, "adopt", "Collect changes", .Fixed(152.0), 34.0, .Plain, s.can_ask(.Adopt), .Ask(.Adopt), noctalia_ui.ICON_ARROW_LEFT) }
+        match next {
+            .Adopt => button(mut v, p, "adopt", "Collect ${plural(n, "change", "changes")}", .Fixed(168.0), 34.0, .Primary, true, .Ask(.Adopt), noctalia_ui.ICON_ARROW_LEFT)
+            .Ship => button(mut v, p, "ship", "Push", .Fixed(106.0), 34.0, .Primary, true, .Ask(.Ship), noctalia_ui.ICON_CLOUD_UPLOAD)
+            .Update => button(mut v, p, "update", "Update", .Fixed(116.0), 34.0, .Primary, true, .Ask(.Update), noctalia_ui.ICON_CLOUD_DOWNLOAD)
+            .Nothing => {}
+        }
+    }
+}
+
+priv fn step_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, step: Step) {
+    v.col_ix(ix, ui.Box {}) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(32.0), gap: 10.0, align: .Center }) { mut v =>
+            write(mut v, "label", clip(step.label, 30), 12.5, noctalia_ui.FACE_BODY, p.on_surface)
+            v.space()
+            if !step.state.glyph().is_empty() { icon(mut v, "mark", step.state.glyph(), 13.0, step.state.tint(p)) }
+            write(mut v, "state", step.state.label(), 12.0, noctalia_ui.FACE_STRONG, step.state.tint(p))
+            if !step.log_path.is_empty() && step.state != .Running {
+                button(mut v, p, "log", "View log", .Fixed(90.0), 24.0, .Plain, true, .ShowLog(ix), noctalia_ui.ICON_EYE)
+            }
+        }
+        if !step.note.is_empty() && (step.state == .Warn || step.state == .Error) {
+            v.col("note", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0, specified: true } }) { mut v =>
+                write(mut v, "text", step.note, 12.0, noctalia_ui.FACE_BODY, step.state.tint(p))
+            }
+        }
+        hairline(mut v, p, "rule")
+    }
+}
+
+priv fn progress(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let empty = s.run.steps.is_empty()
+    v.col("progress", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+            write(mut v, "title", if empty { "Checks" } else { clip(s.run.title, 22) }, 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            v.space()
+            button(mut v, p, "doctor", "Health", .Fixed(82.0), 26.0, .Plain, !s.run.active, .RunDoctor, noctalia_ui.ICON_PULSE)
+            button(mut v, p, "check", "Simulate", .Fixed(94.0), 26.0, .Plain, !s.run.active, .RunCheck, noctalia_ui.ICON_BEAKER)
+        }
+        hairline(mut v, p, "rule")
+        v.scroll("steps", ui.Box { h: .Fill }) { mut v =>
+            if empty { write(mut v, "hint", "Health runs dotf doctor. Simulate runs just check.", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+            for i in 0..s.run.steps.len() { step_row(mut v, p, i, s.run.steps[i]) }
+        }
+    }
+}
+
+priv fn counts(mut v: ui.View<Msg>, p: cachy_kit.Palette, d: FileDiff) {
+    if d.added > 0 { write(mut v, "added", "+${d.added}", 12.0, noctalia_ui.FACE_DIGITS, p.ok) }
+    if d.deleted > 0 { write(mut v, "deleted", "−${d.deleted}", 12.0, noctalia_ui.FACE_DIGITS, p.error) }
+}
+
+priv fn change_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, c: Change, on: bool) {
+    let can = c.origin.can_adopt()
+    v.col_ix(ix, ui.Box {}) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(if on { wash(p.surface, p.primary, 0.10) } else { ink(p.surface) }), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+        v.row("row", ui.Box { h: .Fixed(50.0), gap: 11.0, align: .Center, style: st }) { mut v =>
+            let pick = v.style(ui.Style { radius: 4.0 })
+            v.row("pick", ui.Box { gap: 11.0, align: .Center, h: .Fill, style: pick }) { mut v =>
+                if can {
+                    v.on_click(Msg.Pick(ix))
+                    v.describe_label("Collect ${c.title}")
+                    v.describe_switch(c.picked)
+                    own_press(mut v, .Pick(ix))
+                }
+                tick_box(mut v, p, "tick", if !can { .Locked } else if c.picked { .On } else { .Off })
+                v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+                    write(mut v, "title", tail(c.title, 48), 13.0, noctalia_ui.FACE_STRONG, p.on_surface)
+                    write(mut v, "origin", c.origin.label(), 12.0, noctalia_ui.FACE_BODY, if can { p.on_surface_variant } else { c.origin.tint(p) })
+                }
+            }
+            counts(mut v, p, c.diff)
+            button(mut v, p, "see", "View diff", .Fixed(94.0), 26.0, .Plain, true, .Select(ix), noctalia_ui.ICON_EYE)
+        }
+        hairline(mut v, p, "rule")
+    }
+}
+
+priv fn incoming(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    v.col("incoming", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            write(mut v, "title", "Changes on this machine", 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            v.space()
+            if s.adoptable() > 1 {
+                button(mut v, p, "all", if s.picked() == s.adoptable() { "Deselect all" } else { "Select all" }, .Fixed(112.0), 26.0, .Plain, true, .PickAll)
+            }
+        }
+        hairline(mut v, p, "rule")
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..s.changes.len() { change_row(mut v, p, i, s.changes[i], s.cursor() == .Some(i)) }
+            v.col("notes", ui.Box { gap: 4.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                if !s.chezmoi_error.is_empty() {
+                    write(mut v, "error", "${s.chezmoi_error}: some changes may not be shown.", 12.5, noctalia_ui.FACE_BODY, p.error)
+                } else if s.loaded && s.changes.is_empty() {
+                    write(mut v, "none", "This machine matches the repository.", 12.5, noctalia_ui.FACE_BODY, p.on_surface)
+                }
+                if s.scripts > 0 {
+                    write(mut v, "scripts", "chezmoi will run ${plural(s.scripts, "script", "scripts")} on apply.", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+                }
+            }
+        }
+    }
+}
+
+priv fn center_tab(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    line_map(mut v, s)
+    hairline(mut v, p, "map_rule")
+    if s.log_step is .Some(ix) {
+        if ix < s.run.steps.len() {
+            log_view(mut v, s, s.run.steps[ix])
+            return
+        }
+    }
+    actions(mut v, s)
+    let notice = s.ahead_notice()
+    if !notice.is_empty() { write(mut v, "ahead", notice, 12.0, noctalia_ui.FACE_BODY, p.tertiary) }
+    v.row("lower", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+        incoming(mut v, s)
+        divider(mut v, p, "split")
+        progress(mut v, s)
+    }
+}
+
+// ---- Paged text ----
+
+const MONO: f32 = 12.0
+/// Width of the diff's line numbers and mark, gaps and padding included.
+const GUTTER: f32 = 104.0
+const FILES_W: f32 = 270.0
+
+/// How many monospace columns fit in `width` points.
+priv fn columns(mut v: ui.View<Msg>, width: f32) -> u64 {
+    let ten = v.measure_text("0000000000", ui.Font.sized(MONO, noctalia_ui.FACE_DIGITS))
+    if ten <= 0.0 || width <= 0.0 { return 40 }
+    (width / (ten / 10.0)).to_u64()
+}
+
+/// Page controls; nothing when everything fits on one page.
+priv fn pager(mut v: ui.View<Msg>, p: cachy_kit.Palette, page: Page, go: (u64) -> Msg) {
+    let count = page.count()
+    if count < 2 { return }
+    let at = page.from / PAGE_ROWS
+    v.row("pager", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+        write(mut v, "where", "Page ${at + 1} of $count", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        v.space()
+        button(mut v, p, "first", "First", .Fixed(70.0), 26.0, .Plain, at > 0, go(0))
+        button(mut v, p, "prev", "Previous", .Fixed(78.0), 26.0, .Plain, at > 0, go(at.saturating_sub(1)))
+        button(mut v, p, "next", "Next", .Fixed(78.0), 26.0, .Plain, at + 1 < count, go(at + 1))
+        button(mut v, p, "last", "Last", .Fixed(66.0), 26.0, .Plain, at + 1 < count, go(count - 1))
+    }
+}
+
+priv fn log_page(log: Vec<str>, cols: u64, index: u64) -> Page {
+    let page = Page.at(cols, index)
+    for i in 0..log.len() { page.add(i, log[i]) }
+    // A wider window has fewer pages than the one that was asked for.
+    if page.rows.is_empty() && index > 0 { log_page(log, cols, page.count() - 1) } else { page }
+}
+
+priv fn diff_page(d: FileDiff, cols: u64, index: u64) -> Page {
+    let page = Page.at(cols, index)
+    for i in 0..d.lines.len() { page.add(i, d.lines[i].text) }
+    if page.rows.is_empty() && index > 0 { diff_page(d, cols, page.count() - 1) } else { page }
+}
+
+priv fn log_view(mut v: ui.View<Msg>, s: State, step: Step) {
+    let p = s.palette
+    let cols = columns(mut v, v.width() - 2.0 * SIDE - 34.0)
+    v.col("log", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(30.0), gap: 10.0, align: .Center }) { mut v =>
+            write(mut v, "title", step.label, 14.0, noctalia_ui.FACE_TITLE, p.on_surface)
+            if !step.state.glyph().is_empty() { icon(mut v, "mark", step.state.glyph(), 13.0, step.state.tint(p)) }
+            write(mut v, "state", step.state.label(), 12.0, noctalia_ui.FACE_STRONG, step.state.tint(p))
+            v.space()
+            button(mut v, p, "open", "Open file", .Fixed(104.0), 28.0, .Plain, !step.log_path.is_empty(), .OpenLog)
+            button(mut v, p, "back", "Back", .Fixed(70.0), 28.0, .Plain, true, .HideLog)
+        }
+        let path = wrap(step.log_path, cols)
+        for i in 0..path.len() {
+            v.row_ix(i, ui.Box { h: .Fixed(16.0) }) { mut v => write(mut v, "path", path[i], 11.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant) }
+        }
+        hairline(mut v, p, "rule")
+        if step.log.is_empty() {
+            write(mut v, "empty", "The command produced no output.", 12.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            return
+        }
+        let page = log_page(step.log, cols, s.log_page)
+        v.scroll("lines${page.from}", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..page.rows.len() {
+                let row = page.rows[i]
+                v.row_ix(i, ui.Box { h: .Fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
+                    v.row("mark", ui.Box { w: .Fixed(12.0) }) { mut v => write(mut v, "text", if row.cont { "↪" } else { "" }, MONO, noctalia_ui.FACE_DIGITS, p.on_surface_variant) }
+                    write(mut v, "text", row.text, MONO, noctalia_ui.FACE_DIGITS, p.on_surface)
+                }
+            }
+        }
+        pager(mut v, p, page) { i => Msg.LogPage(i) }
+        scroll_keys(mut v, page.from / PAGE_ROWS, page.count(), true)
+    }
+}
+
+// ---- Diff y archivos ----
+
+priv fn file_row(mut v: ui.View<Msg>, s: State, ix: u64, title: str, note: str, tint: u32) {
+    let p = s.palette
+    let on = ix == s.selected
+    let bg = if on { wash(p.surface, p.primary, 0.14) } else { ink(p.surface) }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { bg } else { ink(p.hover) }), radius: 6.0, pad: ui.Insets.xy(8.0, 6.0) })
+    v.col_at("file", ix, ui.Box { gap: 2.0, style: st }) { mut v =>
+        v.on_click(Msg.Select(ix))
+        own_press(mut v, .Select(ix))
+        v.describe_label(title)
+        if on { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+        write(mut v, "title", tail(title, 34), 12.5, noctalia_ui.FACE_STRONG, p.on_surface)
+        write(mut v, "note", note, 12.0, noctalia_ui.FACE_BODY, tint)
+    }
+}
+
+priv fn git_label(f: RepoFile) -> str {
+    if f.xy == "??" { return "New, untracked" }
+    if f.added { return "New" }
+    if f.deleted { return "Deleted" }
+    "Modified"
+}
+
+priv fn file_list(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    v.scroll("files", ui.Box { w: .Fixed(FILES_W), h: .Fill, gap: 3.0 }) { mut v =>
+        write(mut v, "live", "On this machine", 13.0, noctalia_ui.FACE_TITLE, p.on_surface)
+        for i in 0..s.changes.len() {
+            let c = s.changes[i]
+            file_row(mut v, s, i, c.title, if c.picked { "${c.origin.label()}, selected" } else { c.origin.label() }, if c.origin.can_adopt() { p.on_surface_variant } else { c.origin.tint(p) })
+        }
+        if !s.chezmoi_error.is_empty() {
+            write(mut v, "live_error", s.chezmoi_error, 12.0, noctalia_ui.FACE_BODY, p.error)
+        } else if s.changes.is_empty() {
+            write(mut v, "live_none", if s.loaded { "No differences" } else { "Loading…" }, 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+        v.spacer("gap", .Fill, .Fixed(12.0))
+        write(mut v, "repo", "Uncommitted in ~/.dotfiles", 13.0, noctalia_ui.FACE_TITLE, p.on_surface)
+        for i in 0..s.repo.files.len() {
+            let f = s.repo.files[i]
+            file_row(mut v, s, s.changes.len() + i, f.path, git_label(f), if f.deleted { p.error } else { p.ok })
+        }
+        if !s.repo.error.is_empty() {
+            write(mut v, "repo_error", s.repo.error, 12.0, noctalia_ui.FACE_BODY, p.error)
+        } else if s.repo.files.is_empty() {
+            write(mut v, "repo_none", if s.loaded { "Nothing to commit" } else { "Loading…" }, 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+    }
+}
+
+priv fn number(n: u64) -> str { if n == 0 { "" } else { "$n" } }
+
+priv fn diff_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, line: DiffLine, row: Piece) {
+    let (mark, tint): (str, u32) = match line.kind {
+        .Add => ("+", p.ok)
+        .Del => ("−", p.error)
+        .Hunk => ("", p.secondary)
+        .Note => ("", p.tertiary)
+        .Same => ("", p.on_surface_variant)
+    }
+    let bg = match line.kind {
+        .Add | .Del | .Hunk => wash(p.surface, tint, 0.12)
+        _ => ink(p.surface)
+    }
+    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(4.0, 0.0) })
+    let gutter = v.style(ui.Style { font: ui.Font.aligned(11.0, noctalia_ui.FACE_DIGITS, .Right), color: .Some(ink(p.on_surface_variant)) })
+    v.row_ix(ix, ui.Box { h: .Fixed(19.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.text_box("old", if row.cont { "" } else { number(line.old_no) }, .Fixed(32.0), .Hug, gutter)
+        v.text_box("new", if row.cont { "" } else { number(line.new_no) }, .Fixed(32.0), .Hug, gutter)
+        v.row("mark", ui.Box { w: .Fixed(12.0) }) { mut v => write(mut v, "text", if row.cont { "↪" } else { mark }, MONO, noctalia_ui.FACE_DIGITS, tint) }
+        write(mut v, "text", row.text, MONO, noctalia_ui.FACE_DIGITS, if line.kind == .Same { p.on_surface } else { tint })
+    }
+}
+
+priv fn diff_body(mut v: ui.View<Msg>, s: State, title: str, about: str, d: FileDiff) {
+    let p = s.palette
+    let cols = columns(mut v, v.width() - 2.0 * SIDE - FILES_W - 41.0 - GUTTER)
+    v.row("head", ui.Box { gap: 12.0 }) { mut v =>
+        v.col("names", ui.Box { gap: 3.0 }) { mut v =>
+            let name = wrap(title, 64)
+            for i in 0..name.len() {
+                v.row_ix(i, ui.Box {}) { mut v => write(mut v, "title", name[i], 14.0, noctalia_ui.FACE_TITLE, p.on_surface) }
+            }
+            write(mut v, "about", about, 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+        counts(mut v, p, d)
+    }
+    hairline(mut v, p, "rule")
+    let page = diff_page(d, cols, s.diff_page)
+    v.scroll("lines${s.selected}_${page.from}", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..page.rows.len() { diff_row(mut v, p, i, d.lines[page.rows[i].line], page.rows[i]) }
+    }
+    pager(mut v, p, page) { i => Msg.DiffPage(i) }
+    scroll_keys(mut v, page.from / PAGE_ROWS, page.count(), false)
+}
+
+priv fn diff_view(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    v.col("diff", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        if s.selected < s.changes.len() {
+            let c = s.changes[s.selected]
+            let about = if c.origin == .Incoming { "From this machine to what chezmoi will write" } else { "From the repository to this machine's version" }
+            diff_body(mut v, s, c.title, about, c.diff)
+            return
+        }
+        let at = s.selected - s.changes.len()
+        if at < s.repo.diffs.len() && at < s.repo.files.len() {
+            diff_body(mut v, s, s.repo.files[at].path, "From the last commit to the file in ~/.dotfiles", s.repo.diffs[at])
+        } else {
+            write(mut v, "none", if s.loaded { "There are no files to compare." } else { "Loading…" }, 13.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+    }
+}
+
+// ---- Bundles y Noctalia ----
+
+priv fn bundle_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, b: Bundle) {
+    v.col_ix(ix, ui.Box {}) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(44.0), gap: 10.0, align: .Center }) { mut v =>
+            v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+                write(mut v, "name", b.name, 13.0, noctalia_ui.FACE_STRONG, if b.active { p.on_surface } else { p.on_surface_variant })
+                let what = if b.modules == 0 && b.paths == 0 { "No files of its own" } else { "${plural(b.modules, "module", "modules")}, ${plural(b.paths, "file", "files")}" }
+                write(mut v, "what", what, 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            }
+            write(mut v, "state", if b.active { "Selected" } else { "Not selected" }, 12.0, noctalia_ui.FACE_STRONG, if b.active { p.ok } else { p.on_surface_variant })
+        }
+        hairline(mut v, p, "rule")
+    }
+}
+
+priv fn policy_text(policy: str) -> str {
+    match policy {
+        "minimum" => "Minimum version"
+        "review" => "Needs review"
+        "local" => "Local copy"
+        _ => "Unknown"
+    }
+}
+
+@inline
+priv fn cell(mut v: ui.View<Msg>, key: str, w: ui.Sizing, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { w, align: .Center, gap: 8.0 }) { mut v => body(mut v) }
+}
+
+priv fn plugin_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, g: Plugin) {
+    v.col_ix(ix, ui.Box {}) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(44.0), gap: 12.0, align: .Center }) { mut v =>
+            v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+                write(mut v, "label", g.label, 13.0, noctalia_ui.FACE_STRONG, p.on_surface)
+                write(mut v, "id", g.id, 11.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+            }
+            cell(mut v, "source", .Fixed(84.0)) { mut v => write(mut v, "text", g.source, 12.0, noctalia_ui.FACE_BODY, p.on_surface) }
+            cell(mut v, "policy", .Fixed(116.0)) { mut v => write(mut v, "text", policy_text(g.policy), 12.0, noctalia_ui.FACE_BODY, if g.policy == "review" { p.tertiary } else { p.on_surface }) }
+            cell(mut v, "version", .Fixed(170.0)) { mut v => write(mut v, "text", g.version, 12.0, noctalia_ui.FACE_BODY, p.on_surface) }
+        }
+        hairline(mut v, p, "rule")
+    }
+}
+
+priv fn config_tab(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    if !s.config_error.is_empty() {
+        write(mut v, "error", s.config_error, 13.0, noctalia_ui.FACE_BODY, p.error)
+        v.space()
+        return
+    }
+    if !s.loaded {
+        write(mut v, "loading", "Loading…", 13.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        v.space()
+        return
+    }
+    write(mut v, "about", "Configuration declared in dotfiles.toml and host.toml. Read-only: it does not check what is installed.", 12.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+    v.row("tables", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+        v.col("bundles", ui.Box { w: .Fixed(300.0), h: .Fill, gap: 8.0 }) { mut v =>
+            write(mut v, "title", "Bundles", 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            hairline(mut v, p, "rule")
+            v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..s.bundles.len() { bundle_row(mut v, p, i, s.bundles[i]) }
+                if s.bundles.is_empty() { write(mut v, "none", "None declared", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+            }
+        }
+        divider(mut v, p, "split")
+        v.col("plugins", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            v.row("cols", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                cell(mut v, "name", .Fill) { mut v => write(mut v, "t", "Noctalia plugins", 13.5, noctalia_ui.FACE_TITLE, p.on_surface) }
+                cell(mut v, "source", .Fixed(84.0)) { mut v => write(mut v, "t", "Source", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+                cell(mut v, "policy", .Fixed(116.0)) { mut v => write(mut v, "t", "Policy", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+                cell(mut v, "version", .Fixed(170.0)) { mut v => write(mut v, "t", "Required version", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+            }
+            hairline(mut v, p, "rule")
+            v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..s.plugins.len() { plugin_row(mut v, p, i, s.plugins[i]) }
+                if s.plugins.is_empty() { write(mut v, "none", "None declared", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+            }
+        }
+    }
+}
+
+// ---- Dialogs ----
+
+priv fn message_field(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, subject: str) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, noctalia_ui.FACE_DIGITS)
+        color: .Some(ink(if subject.is_empty() { p.on_surface_variant } else { p.on_surface }))
+        caret_ink: .Some(ink(p.primary))
+        bg: .Some(ink(p.surface))
+        border: .Some(ink(p.outline))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 7.0)
+        focus_for: v.scope_id().child(key)
+    })
+    v.field(key, "type(scope): summary", subject, ui.FieldSpec { h: .Fixed(32.0), style: st, follow_caret: true }) { move text => Msg.Message(text) }
+    // Escape first leaves the field; only the next one closes the dialog.
+    v.on_key(.Escape, ui.Mods {}, .LeaveField)
+    v.on_key(.Enter, ui.Mods {}, .Ignore)
+}
+
+/// Everything the plan will touch. Long paths wrap: nothing is cut before confirming.
+priv fn dialog_list(mut v: ui.View<Msg>, p: cachy_kit.Palette, rows: Vec<str>) {
+    let cols = columns(mut v, 536.0 - 22.0)
+    let lines: Vec<(str, bool)> = []
+    for row in rows {
+        let parts = wrap(row, cols)
+        for i in 0..parts.len() { lines.push((parts[i].clone(), i > 0)) }
+    }
+    let shown = if lines.len() < 8 { lines.len() } else { 8 }
+    v.col("rows", ui.Box { h: .Fixed(shown.to_f32() * 21.0 + 14.0), gap: 6.0 }) { mut v =>
+        hairline(mut v, p, "top")
+        v.scroll("scroll", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+            for i in 0..lines.len() {
+                v.row_ix(i, ui.Box { h: .Fixed(18.0), align: .Center, gap: 6.0 }) { mut v =>
+                    if lines[i].1 { write(mut v, "mark", "↪", MONO, noctalia_ui.FACE_DIGITS, p.on_surface_variant) }
+                    write(mut v, "t", lines[i].0, MONO, noctalia_ui.FACE_DIGITS, p.on_surface)
+                }
+            }
+        }
+        hairline(mut v, p, "bottom")
+    }
+}
+
+priv fn fact(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, name: str, value: str) {
+    let lines = wrap(value, 60)
+    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(70.0) }) { mut v => write(mut v, "name", name, 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+        v.col("value", ui.Box { gap: 2.0 }) { mut v =>
+            for i in 0..lines.len() {
+                v.row_ix(i, ui.Box {}) { mut v => write(mut v, "t", lines[i], 12.0, noctalia_ui.FACE_DIGITS, p.on_surface) }
+            }
+        }
+    }
+}
+
+@inline
+priv fn dialog(mut v: ui.View<Msg>, p: cachy_kit.Palette, title: str, about: str, confirm: Option<Msg>, body: (mut ui.View<Msg>) -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.62)) })
+    v.stack("dialog", ui.Box { h: .Fill, style: scrim }) { mut v =>
+        v.row("backdrop", ui.Box { h: .Fill }) { mut v => v.on_click(Msg.Close) }
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true, bg: .Some(ink(p.surface_variant)), border: .Some(ink(p.outline)), border_w: 1.0
+                radius: 14.0, pad: ui.Insets.all(22.0)
+            })
+            v.col("panel", ui.Box { w: .Fixed(580.0), gap: 13.0, style: st }) { mut v =>
+                write(mut v, "title", title, 17.0, noctalia_ui.FACE_TITLE, p.on_surface)
+                write(mut v, "about", about, 13.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+                body(mut v)
+            }
+        }
+        dialog_keys(mut v, confirm)
+    }
+}
+
+priv fn update_dialog(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let full = s.full_update()
+    let about = if full {
+        "These are the steps of dotf up. It stops at the first failure."
+    } else {
+        "dotf up needs a clean main (now: ${s.repo.branch}, ${plural(s.repo.files.len(), "uncommitted file", "uncommitted files")}). This applies what is already in ~/.dotfiles without fetching updates."
+    }
+    dialog(mut v, p, if full { "Update this machine?" } else { "Apply without fetching updates?" }, about, .Some(.ConfirmUpdate)) { mut v =>
+        let rows: Vec<str> = []
+        for step in plan_update(full) { rows.push("${rows.len() + 1}. ${step.label}") }
+        dialog_list(mut v, p, rows)
+        let local = s.drift()
+        if local > 0 {
+            write(mut v, "warn", "${plural(local, "file has", "files have")} changed on this machine. chezmoi will stop instead of overwriting: collect the changes into dotfiles first.", 12.5, noctalia_ui.FACE_BODY, p.tertiary)
+        }
+        v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+            v.space()
+            button(mut v, p, "cancel", "Cancel", .Fixed(110.0), 36.0, .Plain, true, .Close)
+            button(mut v, p, "ok", if full { "Update" } else { "Apply only" }, .Fixed(130.0), 36.0, .Primary, true, .ConfirmUpdate)
+        }
+    }
+}
+
+priv fn adopt_dialog(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let n = s.picked()
+    dialog(mut v, p, "Collect ${plural(n, "change", "changes")} into ~/.dotfiles?", "Every replaced file is first backed up to ${std.path.join(s.places.state, "dotf-studio/backups")}. No commit is created.", if n > 0 { .Some(.ConfirmAdopt) } else { .None }) { mut v =>
+        let rows: Vec<str> = []
+        for c in s.changes {
+            if c.picked { rows.push("${if c.replaces { "Replace" } else { "Create " }} ${std.path.relative(s.repo.root, c.to)}") }
+        }
+        dialog_list(mut v, p, rows)
+        v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+            v.space()
+            button(mut v, p, "cancel", "Cancel", .Fixed(110.0), 36.0, .Plain, true, .Close)
+            button(mut v, p, "ok", "Back up and collect", .Fixed(178.0), 36.0, .Primary, n > 0, .ConfirmAdopt)
+        }
+    }
+}
+
+priv fn ship_dialog(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let r = s.repo
+    let branch = s.ship_branch()
+    let subject = s.subject()
+    let commits = !r.files.is_empty()
+    let problem = if commits { commit_problem(subject) } else { "" }
+    let about = if branch != r.branch {
+        "${r.branch} does not accept direct pushes: a new branch will be created for the pull request."
+    } else {
+        "This pushes to the current branch."
+    }
+    dialog(mut v, p, if commits { "Commit and push ${plural(r.files.len(), "file", "files")}?" } else { "Push ${plural(r.ahead, "commit", "commits")}?" }, about, if s.can_ship(true) { .Some(.ConfirmShip { push: true }) } else { .None }) { mut v =>
+        fact(mut v, p, "branch", "Branch", branch)
+        fact(mut v, p, "remote", "Remote", if r.remote.is_empty() { "not configured" } else { r.remote.clone() })
+        let notice = s.ahead_notice()
+        if !notice.is_empty() { write(mut v, "ahead", notice, 12.5, noctalia_ui.FACE_BODY, p.tertiary) }
+        if commits {
+            message_field(mut v, p, "dialog_message", subject)
+            if !problem.is_empty() { write(mut v, "problem", problem, 12.0, noctalia_ui.FACE_BODY, p.error) }
+            let rows: Vec<str> = []
+            for f in r.files { rows.push("${f.xy}  ${f.path}") }
+            dialog_list(mut v, p, rows)
+        }
+        v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+            v.space()
+            button(mut v, p, "cancel", "Cancel", .Fixed(110.0), 36.0, .Plain, true, .Close)
+            if commits { button(mut v, p, "commit", "Commit only", .Fixed(130.0), 36.0, .Plain, s.can_ship(false), .ConfirmShip { push: false }) }
+            button(mut v, p, "ok", if commits { "Commit and push" } else { "Push" }, .Fixed(160.0), 36.0, .Primary, s.can_ship(true), .ConfirmShip { push: true })
+        }
+    }
+}
+
+const REPO_HINTS: [(str, str); 5] = [("a", "update"), ("t", "collect"), ("s", "push"), ("h", "health"), ("c", "simulate")]
+const LOOK_HINTS: [(str, str); 9] = [
+    ("j/k", "theme"), ("Tab", "channel"), ("h/l", "adjust"), ("x", "hex"), ("y", "copy")
+    ("0", "restore"), ("c", "keep bar"), ("e", "adopt"), ("Enter", "apply")
+]
+
+/// The keys worth remembering on this screen, in one quiet line.
+priv fn hints(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let rows: Vec<(str, str)> = [("1-4", "tab")]
+    if s.tab == TAB_LOOK {
+        for row in LOOK_HINTS { rows.push((row.0.clone(), row.1.clone())) }
+    } else {
+        if s.list_len() > 0 {
+            rows.push(("j/k", "file"))
+            rows.push(("Space", "select"))
+        } else {
+            rows.push(("j/k", "scroll"))
+        }
+        if s.tab == TAB_CENTER && s.list_len() > 0 { rows.push(("Enter", "view diff")) } else { rows.push(("d/u", "half page")) }
+        if s.tab == TAB_CENTER && s.log_step.is_some() { rows.push(("Esc", "back")) }
+        if s.tab != TAB_BUNDLES {
+            for row in REPO_HINTS { rows.push((row.0.clone(), row.1.clone())) }
+        }
+        rows.push(("r", "refresh"))
+    }
+    rows.push(("q", "quit"))
+    v.col("hints", ui.Box { gap: 10.0 }) { mut v =>
+        hairline(mut v, p, "rule")
+        v.row("keys", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            for i in 0..rows.len() {
+                v.row_ix(i, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    write(mut v, "key", rows[i].0, 11.0, noctalia_ui.FACE_DIGITS, p.on_surface)
+                    write(mut v, "does", rows[i].1, 11.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let bg = v.style(ui.Style { bg: .Some(ink(p.surface)) })
+    v.stack("window", ui.Box { h: .Fill, style: bg }) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(SIDE, 12.0) })
+        v.col("page", ui.Box { h: .Fill, gap: 12.0, style: pad }) { mut v =>
+            header(mut v, s)
+            match s.tab {
+                TAB_CENTER => center_tab(mut v, s)
+                TAB_LOOK => look_tab(mut v, s)
+                TAB_DIFF => v.row("compare", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+                    file_list(mut v, s)
+                    divider(mut v, p, "split")
+                    diff_view(mut v, s)
+                }
+                _ => config_tab(mut v, s)
+            }
+            hints(mut v, s)
+            page_keys(mut v, s)
+        }
+        match s.modal {
+            .None => {}
+            .Update => update_dialog(mut v, s)
+            .Adopt => adopt_dialog(mut v, s)
+            .Ship => ship_dialog(mut v, s)
+        }
+    }
+}

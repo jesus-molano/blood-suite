@@ -1,0 +1,715 @@
+/// Child processes run beside the frame loop, in three lanes: reads, which run at once; one chain
+/// of steps at a time for actions that change the desktop; and a fast lane for volume, which keeps
+/// moving while a slow action such as a Bluetooth connection is still going.
+namespace cachy_cockpit
+
+/// `ai-hub-status` alone takes over ten seconds.
+const PROBE_LIMIT_NS: u64 = 60_000_000_000
+/// Upper bound for one step, so a hung helper cannot block later actions.
+const STEP_LIMIT_NS: u64 = 30_000_000_000
+const LANE_LIMIT_NS: u64 = 3_000_000_000
+/// Shortest time between two volume commands: a drag sends many more positions than PipeWire needs.
+const LANE_GAP_NS: u64 = 60_000_000
+/// An HDMI sink takes a moment to appear after its card changes profile.
+const SINK_RETRY_NS: u64 = 100_000_000
+const SINK_TRIES: u64 = 30
+/// Time a stopped server gets to let go of its port, or to be started again by its supervisor.
+const RECHECK_NS: u64 = 2_000_000_000
+const SIGTERM: i32 = 15
+const COPY_WAIT_NS: u64 = 250_000_000
+
+enum Step {
+    Run(Vec<str>)
+    /// Waits for a sink with exactly this name, or starting with it when `prefix`.
+    AwaitSink { name: str, prefix: bool }
+    /// Moves everything that is playing to this sink.
+    MoveStreams(str)
+    Pause(u64)
+    /// Starts something that needs the keyboard, and closes the panel.
+    HandOff(Vec<str>)
+    /// Checks once more that the process is the one the user saw, then asks it to exit.
+    Terminate(Port)
+}
+
+/// Texts that report an action: while it runs, once it is done, and if it fails.
+struct Report { doing: str, done: str, failed: str }
+
+/// The action in progress.
+struct Chain {
+    report: Report
+    steps: Vec<Step>
+    at: u64 = 0
+    tries: u64 = 0
+    /// Earliest time to start the current step.
+    due: u64 = 0
+    then: Vec<Probe>
+}
+
+struct LaneCmd {
+    /// Commands for the same knob replace each other while they wait.
+    key: str
+    argv: Vec<str>
+}
+
+/// A stopped server to look at again.
+struct Recheck { port: Port, due: u64 }
+
+enum Task {
+    Read(Probe)
+    Step
+    Lane
+    Recheck(Port)
+}
+
+struct Job {
+    task: Task
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    started: u64
+    /// `Snapshot.audio_rev` when it started.
+    rev: u64
+    /// Asked for again while running, so this answer may already be old.
+    again: bool = false
+}
+
+/// Kept apart from `Snapshot` because a child must be closed exactly once.
+struct Jobs {
+    list: Vec<Job>
+    chain: Option<Chain> = .None
+    lane: Vec<LaneCmd> = []
+    lane_sent: u64 = 0
+    rechecks: Vec<Recheck> = []
+    /// An audio listing was thrown away because the user was changing the volume.
+    audio_stale: bool = false
+    /// Where to keep the quotas, or "" to leave the disk alone.
+    cache_path: str = ""
+    /// Something finished since the last `take_changed`.
+    changed: bool = false
+}
+
+fn Jobs.new() -> Jobs { Jobs { list: Vec.new_linear<Job>() } }
+
+fn Jobs.running(q: Jobs, want: |Task| -> bool) -> bool {
+    for i in 0..q.list.len() {
+        if want(q.list[i].task) { return true }
+    }
+    false
+}
+
+fn Jobs.is_idle(q: Jobs) -> bool {
+    q.list.len() == 0 && q.chain.is_none() && q.lane.is_empty() && q.rechecks.is_empty() && !q.audio_stale
+}
+
+fn Jobs.reading(q: Jobs, p: Probe) -> bool { q.running { t => t is .Read(other) && other == p } }
+
+fn Jobs.probing(q: Jobs) -> bool { q.running { t => t is .Read(_) } }
+
+fn Jobs.reading_audio(q: Jobs) -> bool { q.running { t => t is .Read(p) && p.is_audio() } }
+
+fn Jobs.lane_busy(q: Jobs) -> bool { !q.lane.is_empty() || q.running { t => t is .Lane } }
+
+/// Whether an action that changes the desktop is still going.
+fn Jobs.acting(q: Jobs) -> bool { q.chain.is_some() }
+
+/// Whether the loop should look at the jobs on every frame.
+fn Jobs.brisk(q: Jobs) -> bool { q.acting() || q.lane_busy() || q.audio_stale }
+
+fn Jobs.take_changed(mut q: Jobs) -> bool {
+    let was = q.changed
+    q.changed = false
+    was
+}
+
+fn task_limit_ns(task: Task) -> u64 {
+    match task {
+        .Read(_) => PROBE_LIMIT_NS
+        .Step | .Recheck(_) => STEP_LIMIT_NS
+        .Lane => LANE_LIMIT_NS
+    }
+}
+
+/// Safe timeout check: a backwards clock jump (`now < started`) saturates to `0`.
+fn job_timed_out(task: Task, started: u64, now: u64) -> bool { now.saturating_sub(started) > task_limit_ns(task) }
+
+// ---- Host helpers ----
+
+priv fn find_helper(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { return cachy_kit.resolve_helper(name, home) }
+    std.sys.which(name, .BinaryOnly)
+}
+
+/// Resolves `argv[0]` in `~/.local/bin` and then `PATH`. An explicit path or a name nobody has is
+/// kept, so that starting it reports the error.
+pub fn resolve_argv(argv: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if argv.is_empty() { return [] }
+    let program = argv[0].clone()
+    if !program.is_empty() && !program.contains("/") { program = find_helper(program) ?? program.clone() }
+    let out: Vec<str> = [program]
+    for i in 1..argv.len() { out.push(argv[i].clone()) }
+    out
+}
+
+/// The text of `path`, or "" when there is none to read. For files whose absence says nothing.
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Everything the stop rules need to know about `pid`, straight from `/proc`.
+fn inspect_process(pid: u64) -> Process needs { std.sys.Env, std.sys.Fs } {
+    let dir = "/proc/$pid"
+    let programs = parse_programs(read_file("$dir/cmdline"))
+    if (try std.sys.Fs.read_link("$dir/exe")) is .Ok(exe) { programs.push(base_name(exe)) }
+    let folder: Option<str> = try std.sys.Fs.read_link("$dir/cwd")
+    let cwd = folder ?? ""
+    Process {
+        comm: read_file("$dir/comm").trim()
+        programs
+        uid: parse_uid(read_file("$dir/status"))
+        cgroup: read_file("$dir/cgroup")
+        start: cachy_kit.process_start_time(pid)
+        project: if cwd == (std.sys.Env.var("HOME") ?? "") { "" } else { base_name(cwd) }
+    }
+}
+
+priv fn own_uid() -> u64 needs { std.sys.Fs } { parse_uid(read_file("/proc/self/status")) ?? std.u64.MAX }
+
+priv fn identify_all(mut list: Vec<Port>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let self_pid = std.sys.Process.pid().to_u64()
+    let self_uid = own_uid()
+    for i in 0..list.len() {
+        let info = if list[i].pid == 0 { Process {} } else { inspect_process(list[i].pid) }
+        list[i].identify(info, self_pid, self_uid)
+    }
+}
+
+/// Starts `argv` in its own session with no streams attached, and lets go of it.
+fn launch(argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(std.sys.argv_command(resolve_argv(argv)), options) catch { std.sys.IoError { .. } => return false }
+    match move child.detach() {
+        .Ok(_) => true
+        .Err(std.sys.IoDetachError { child: kept, .. }) => {
+            kept.abort()
+            false
+        }
+    }
+}
+
+/// Copies through `wl-copy`, which keeps serving the clipboard after the panel closes. Answers
+/// `false` when the caller must use the window's own clipboard instead.
+fn copy_detached(text: str) -> bool needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(std.sys.argv_command(["wl-copy", "--", text.clone()]), options) catch { std.sys.IoError { .. } => return false }
+    // It leaves a copy of itself behind and exits as soon as it owns the clipboard.
+    let exit = child.wait_within(COPY_WAIT_NS) catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
+    }
+    match exit {
+        .Some(code) => code is .Code(0)
+        .None => true
+    }
+}
+
+// ---- Files ----
+
+/// Writes `text` for this user only, replacing the file in one step.
+fn write_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let dir = std.path.parent(path) ?? "/"
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        if (try file.write_all(std.bytes.of_str(text))) is .Err(_) {
+            file.abort()
+            return false
+        }
+        file.commit()?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// `$XDG_STATE_HOME/cachy-cockpit/ai-cache.json`, or "" without a usable home.
+fn ai_cache_path() -> str needs { std.sys.Env } {
+    let .Some(base) = cachy_kit.state_dir() else { return "" }
+    std.path.join(base, "cachy-cockpit/ai-cache.json")
+}
+
+/// Shows the quotas of the last run while the new ones load.
+fn load_ai_cache(mut s: Snapshot, path: str) needs { std.sys.Fs } {
+    let hub = parse_hub(read_file(path)) catch { std.json.Bad { .. } => return }
+    s.set_hub(hub)
+}
+
+priv fn read_mode(mut s: Snapshot) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(base) = cachy_kit.state_dir() else {
+        s.miss(.ModeFile)
+        return
+    }
+    let path = std.path.join(base, "dotfiles/desktop-focus-mode/state")
+    // Only a missing file means Normal. One that cannot be read says nothing.
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => { s.miss(.ModeFile); return } }
+    if !there {
+        s.set_mode(.Normal, "")
+        return
+    }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => { s.miss(.ModeFile); return } }
+    let since = try {
+        since_text(std.time.local(std.sys.Fs.stat(path)?.modified)?, std.time.local(std.sys.Clock.wall())?)
+    } catch { std.sys.IoError { .. } => "an unknown date" }
+    s.set_mode(parse_mode(text), since)
+}
+
+priv fn read_audio_conf(mut s: Snapshot) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(base) = cachy_kit.state_dir() else { return }
+    let _ = s.accept(.AudioConf, read_file(std.path.join(base, "dotfiles/generated/audio.conf")))
+}
+
+// ---- Reads ----
+
+/// Starts reading `p`. If it is already being read, reads it once more afterwards.
+fn Jobs.read(mut q: Jobs, mut s: Snapshot, p: Probe) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    for i in 0..q.list.len() {
+        if q.list[i].task is .Read(other) && other == p {
+            q.list[i].again = true
+            return
+        }
+    }
+    if p == .ModeFile {
+        read_mode(mut s)
+        return
+    }
+    if p == .AudioConf {
+        read_audio_conf(mut s)
+        return
+    }
+    // `hyprctl` answers for the compositor this session belongs to; outside of one there is none.
+    if p == .Scanout && (std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "").is_empty() {
+        s.miss(p)
+        return
+    }
+    let argv = s.argv(p)
+    if argv.is_empty() { return }
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(std.sys.argv_command(resolve_argv(argv)), options) catch { std.sys.IoError { .. } => {
+        s.miss(p)
+        return
+    } }
+    q.list.push_linear(Job { task: .Read(p), child: move child, out: std.bytes.Bytes.new(), started: std.sys.Clock.now(), rev: s.audio_rev })
+    s.refreshing = true
+}
+
+fn Jobs.read_all(mut q: Jobs, mut s: Snapshot, probes: Vec<Probe>) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    for p in probes { q.read(mut s, p) }
+}
+
+fn audio_probes() -> Vec<Probe> { [.Defaults, .Sinks, .Sources, .Cards] }
+
+fn Jobs.refresh(mut q: Jobs, mut s: Snapshot) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    q.read_all(mut s, [.ModeFile, .AudioConf])
+    q.read_all(mut s, audio_probes())
+    q.read_all(mut s, [.Devices, .DevPorts, .Caffeine, .Dnd, .Power, .Scanout, .Units, .Backup, .Provider, .Quotas])
+    if s.show_system { q.read(mut s, .Sockets) }
+}
+
+fn Jobs.finish_read(mut q: Jobs, mut s: Snapshot, p: Probe, ok: bool, text: str, rev: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if p.is_audio() && rev != s.audio_rev {
+        q.audio_stale = true
+        return
+    }
+    if !ok {
+        s.miss(p)
+        return
+    }
+    if p == .DevPorts || p == .Sockets {
+        let list = merge_listeners(if p == .DevPorts { parse_dev_ports(text) } else { parse_sockets(text) })
+        identify_all(mut list)
+        s.set_ports(list, p == .Sockets)
+        return
+    }
+    let next = s.accept(p, text)
+    q.read_all(mut s, next)
+    if p.is_audio() && !q.reading_audio() {
+        s.rebuild_audio()
+        if !(s.audio_load is .Failed(_)) { s.audio_load = .Ready }
+    }
+    if p == .Quotas && s.quotas_load is .Ready && !q.cache_path.is_empty() { let _ = write_private(q.cache_path, text) }
+}
+
+// ---- Actions ----
+
+/// Starts an action unless another one is still going.
+fn Jobs.act(mut q: Jobs, mut s: Snapshot, report: Report, steps: Vec<Step>, then: Vec<Probe>) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if q.acting() {
+        s.say("Wait for the previous action to finish", true)
+        return
+    }
+    s.say(report.doing, false)
+    q.chain = .Some(Chain { report: report.clone(), steps: steps.clone(), then: then.clone() })
+    q.start_step(mut s)
+}
+
+/// Ends the action. An empty `text` keeps whatever the last step said.
+priv fn Jobs.end_chain(mut q: Jobs, mut s: Snapshot, text: str, bad: bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(c) = std.mem.take(mut q.chain) else { return }
+    if !text.is_empty() { s.say(text, bad) }
+    q.changed = true
+    // A failed audio action leaves an old error behind that a good listing should clear.
+    if c.then.contains(.Sinks) { s.audio_load = .Ready }
+    q.read_all(mut s, c.then)
+}
+
+priv fn Jobs.fail_chain(mut q: Jobs, mut s: Snapshot) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if q.chain is .Some(c) { q.end_chain(mut s, c.report.failed.clone(), true) }
+}
+
+/// The command that carries out `step`, or an empty list when it needs none.
+priv fn Step.argv(step: Step) -> Vec<str> {
+    match step {
+        .Run(argv) => argv.clone()
+        .AwaitSink { .. } => ["pactl", "list", "short", "sinks"]
+        .MoveStreams(_) => ["pactl", "list", "short", "sink-inputs"]
+        .Terminate(_) => ["ss", "-H", "-ltnp"]
+        .Pause(_) | .HandOff(_) => []
+    }
+}
+
+/// Runs the current step, going straight through the ones that need no child process.
+priv fn Jobs.start_step(mut q: Jobs, mut s: Snapshot) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    loop {
+        let .Some(c) = q.chain.clone() else { return }
+        if c.at >= c.steps.len() {
+            q.end_chain(mut s, c.report.done.clone(), false)
+            return
+        }
+        let step = c.steps[c.at].clone()
+        match step {
+            .Pause(ns) => {
+                c.at += 1
+                c.due = std.sys.Clock.now() + ns
+                q.chain = .Some(c)
+                return
+            }
+            .HandOff(argv) => {
+                if !launch(argv) {
+                    q.fail_chain(mut s)
+                    return
+                }
+                s.leave = true
+                c.at += 1
+                q.chain = .Some(c)
+                continue
+            }
+            _ => {}
+        }
+        // Closing the panel must not cut an action short, so each step has its own session.
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: if step is .Run(_) { .Null } else { .Capture }, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+        let child = std.sys.spawn_io(std.sys.argv_command(resolve_argv(step.argv())), options) catch { std.sys.IoError { .. } => {
+            q.fail_chain(mut s)
+            return
+        } }
+        q.list.push_linear(Job { task: .Step, child: move child, out: std.bytes.Bytes.new(), started: std.sys.Clock.now(), rev: s.audio_rev })
+        return
+    }
+}
+
+/// Moves on from the current step now that its command has finished.
+priv fn Jobs.finish_step(mut q: Jobs, mut s: Snapshot, ok: bool, text: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(c) = q.chain.clone() else { return }
+    if c.at >= c.steps.len() { return }
+    match c.steps[c.at].clone() {
+        .Run(_) => if !ok {
+            q.fail_chain(mut s)
+            return
+        }
+        .AwaitSink { name, prefix } => {
+            if !(ok && sink_listed(text, name, prefix)) {
+                c.tries += 1
+                if c.tries >= SINK_TRIES {
+                    q.fail_chain(mut s)
+                    return
+                }
+                c.due = std.sys.Clock.now() + SINK_RETRY_NS
+                q.chain = .Some(c)
+                return
+            }
+        }
+        .MoveStreams(sink) => {
+            // A stream may end before its turn, or refuse to move. Neither undoes the switch.
+            for id in stream_ids(text) { let _ = launch(["pactl", "move-sink-input", id.clone(), sink.clone()]) }
+        }
+        .Terminate(p) => {
+            q.terminate(mut s, p, ok, text)
+            return
+        }
+        .Pause(_) | .HandOff(_) => {}
+    }
+    c.at += 1
+    c.tries = 0
+    q.chain = .Some(c)
+    q.start_step(mut s)
+}
+
+/// Whether `p` is still the process the user saw: same start time, still theirs, still allowed and
+/// still listening according to `sockets`.
+fn still_same(p: Port, info: Process, sockets: str, self_pid: u64, self_uid: u64) -> bool {
+    p.start != 0 && info.start == .Some(p.start) && guard_of(p.pid, info, self_pid, self_uid) == .Allowed && listens(sockets, p.number, p.pid)
+}
+
+fn Jobs.terminate(mut q: Jobs, mut s: Snapshot, p: Port, ok: bool, sockets: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let same = ok && still_same(p, inspect_process(p.pid), sockets, std.sys.Process.pid().to_u64(), own_uid())
+    if !same {
+        q.end_chain(mut s, "${p.process} on :${p.number} has changed. Nothing was stopped", true)
+        return
+    }
+    if (try std.sys.Process.kill(p.pid, SIGTERM)) is .Err(_) {
+        q.fail_chain(mut s)
+        return
+    }
+    q.rechecks.push(Recheck { port: p.clone(), due: std.sys.Clock.now() + RECHECK_NS })
+    q.end_chain(mut s, "Asked ${p.process} to stop", false)
+}
+
+fn recheck_text(p: Port, sockets: str) -> (str, bool) {
+    if listens(sockets, p.number, p.pid) { return ("Still listening: ${p.process} has not let go of :${p.number}", true) }
+    if anyone_listens(sockets, p.number) { return ("Still listening: something started again on :${p.number}", true) }
+    ("Stopped ${p.process} on :${p.number}", false)
+}
+
+// ---- Fast lane ----
+
+/// Queues a volume or mute command, replacing one for the same knob that has not run yet.
+fn Jobs.tune(mut q: Jobs, key: str, argv: Vec<str>) {
+    for i in 0..q.lane.len() {
+        if q.lane[i].key == key {
+            q.lane[i].argv = argv.clone()
+            return
+        }
+    }
+    q.lane.push(LaneCmd { key: key.clone(), argv: argv.clone() })
+}
+
+/// Sends the next command, one at a time and no closer than `LANE_GAP_NS`.
+priv fn Jobs.pump_lane(mut q: Jobs, mut s: Snapshot) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let sending = q.running { t => t is .Lane }
+    if sending { return }
+    if q.lane.is_empty() {
+        if q.audio_stale {
+            q.audio_stale = false
+            q.read_all(mut s, audio_probes())
+        }
+        return
+    }
+    let now = std.sys.Clock.now()
+    if q.lane_sent != 0 && now.saturating_sub(q.lane_sent) < LANE_GAP_NS && now >= q.lane_sent { return }
+    let cmd = q.lane.remove(0) catch { NotFound => return }
+    q.lane_sent = now
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(std.sys.argv_command(resolve_argv(cmd.argv)), options) catch { std.sys.IoError { .. } => {
+        q.lane_failed(mut s)
+        return
+    } }
+    q.list.push_linear(Job { task: .Lane, child: move child, out: std.bytes.Bytes.new(), started: now, rev: s.audio_rev })
+}
+
+/// The slider moved ahead of the command, so what PipeWire really has must be read again.
+priv fn Jobs.lane_failed(mut q: Jobs, mut s: Snapshot) {
+    s.say("PipeWire did not accept the change", true)
+    q.audio_stale = true
+}
+
+// ---- Loop ----
+
+/// Takes whatever the child has written so far, without waiting.
+priv fn drain(mut j: Job) {
+    loop {
+        let n = j.child.read_stdout_within(mut j.out, 0) catch { std.sys.IoError { .. } => return }
+        if n == 0 { return }
+    }
+}
+
+priv fn Jobs.finish(mut q: Jobs, mut s: Snapshot, task: Task, ok: bool, text: str, rev: u64, again: bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    q.changed = true
+    match task {
+        .Read(p) => if again { q.read(mut s, p) } else { q.finish_read(mut s, p, ok, text, rev) }
+        .Step => q.finish_step(mut s, ok, text)
+        .Lane => if !ok { q.lane_failed(mut s) }
+        .Recheck(p) => {
+            if ok {
+                let (said, bad) = recheck_text(p, text)
+                s.say(said, bad)
+            } else {
+                s.say("Could not check :${p.number} again", true)
+            }
+            q.read(mut s, .DevPorts)
+            if s.show_system { q.read(mut s, .Sockets) }
+        }
+    }
+}
+
+priv fn Jobs.start_rechecks(mut q: Jobs) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < q.rechecks.len() {
+        if now < q.rechecks[i].due {
+            i += 1
+            continue
+        }
+        let r = q.rechecks.remove(i) catch { NotFound => return }
+        let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+        let child = std.sys.spawn_io(std.sys.argv_command(resolve_argv(["ss", "-H", "-ltnp"])), options) catch { std.sys.IoError { .. } => continue }
+        q.list.push_linear(Job { task: .Recheck(r.port), child: move child, out: std.bytes.Bytes.new(), started: now, rev: 0 })
+    }
+}
+
+/// Collects every finished child and starts whatever is due. Returns whether anything is left.
+fn Jobs.poll(mut q: Jobs, mut s: Snapshot) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let i: u64 = 0
+    while i < q.list.len() {
+        let quiet = q.list[i].task is .Lane
+        // Asking for the exit first makes the drain below see all of a finished child's output.
+        let exit = q.list[i].child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if !quiet { drain(mut q.list[i]) }
+        // Read the clock here: finishing one job can start another later in this same pass.
+        let late = job_timed_out(q.list[i].task, q.list[i].started, std.sys.Clock.now())
+        if exit.is_none() && !late {
+            i += 1
+            continue
+        }
+        let job = q.list.remove(i) catch { NotFound => break }
+        let Job { task, child, out, rev, again, .. } = move job
+        if exit is .Some(code) {
+            // The status is already known; closing only releases the pipes.
+            child.close_exit() catch { std.sys.IoError { .. } => code }
+            q.finish(mut s, task, code is .Code(0), out.to_str() ?? "", rev, again)
+        } else {
+            child.abort()
+            q.finish(mut s, task, false, "", rev, again)
+        }
+    }
+    let stepping = q.running { t => t is .Step }
+    if q.chain is .Some(c) && !stepping && std.sys.Clock.now() >= c.due { q.start_step(mut s) }
+    q.start_rechecks()
+    q.pump_lane(mut s)
+    s.refreshing = q.probing()
+    !q.is_idle()
+}
+
+/// Whether closing now would leave an action half done.
+fn Jobs.unfinished(q: Jobs) -> bool {
+    match q.chain {
+        // The last step runs in its own session and finishes without the panel, except the one that
+        // only reads and would never get to send its signal.
+        .Some(c) => c.at + 1 < c.steps.len() || (c.at < c.steps.len() && !(c.steps[c.at] is .Run(_)))
+        .None => false
+    }
+}
+
+/// Stops unfinished reads, sends the volume the user left behind, and lets actions finish alone.
+fn Jobs.close(move q: Jobs) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let Jobs { list, lane, .. } = move q
+    for cmd in lane { let _ = launch(cmd.argv) }
+    list.drain_with { move job =>
+        let Job { task, child, .. } = move job
+        if task is .Step || task is .Lane {
+            match move child.detach() {
+                .Ok(_) => {}
+                // Only Windows refuses to detach, and it hands the child back.
+                .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
+            }
+        } else {
+            child.abort()
+        }
+    }
+}
+
+// ---- Wishes ----
+
+priv fn switch_steps(sink: str) -> Vec<Step> { [.Run(["pactl", "set-default-sink", sink.clone()]), .MoveStreams(sink.clone())] }
+
+/// Steps from one mode to another. Focus and Demo save what they change and refuse to start on top
+/// of each other, so going between them passes through Normal.
+fn mode_steps(from: Mode, to: Mode) -> Vec<Step> {
+    let out: Vec<Step> = []
+    if from == to { return out }
+    if from != .Normal { out.push(.Run(["desktop-focus-mode", "off"])) }
+    match to {
+        .Normal => {}
+        .Focus => out.push(.Run(["desktop-focus-mode", "on"]))
+        // It asks in a dialog that needs the keyboard, and then records the screen.
+        .Demo => out.push(.HandOff(["desktop-focus-mode", "demo"]))
+    }
+    out
+}
+
+/// Starts what the user asked for. Copying needs the window and stays with the event loop.
+fn run_wish(mut s: Snapshot, mut q: Jobs, wish: Wish) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match wish {
+        .Copy { .. } => {}
+        .Refresh => {
+            if !(s.audio_load is .Ready) { s.audio_load = .Pending }
+            q.refresh(mut s)
+        }
+        .ShowSockets => q.read(mut s, .Sockets)
+        .SetVolume { output, node, percent } => {
+            q.tune("volume $node", ["pactl", if output { "set-sink-volume" } else { "set-source-volume" }, node.clone(), "$percent%"])
+        }
+        .SetMute { output, node, muted } => {
+            q.tune("mute $node", ["pactl", if output { "set-sink-mute" } else { "set-source-mute" }, node.clone(), if muted { "1" } else { "0" }])
+        }
+        .UseOutput { sink, label } => {
+            q.act(mut s, Report { doing: "Switching to $label…", done: "Playing on $label", failed: "Could not switch to $label" }, switch_steps(sink), audio_probes())
+        }
+        .UseScreen { sink, profile, label } => {
+            let steps: Vec<Step> = [.Run(["pactl", "set-card-profile", s.audio_conf.card.clone(), profile.clone()]), .AwaitSink { name: sink.clone(), prefix: false }]
+            for step in switch_steps(sink) { steps.push(step.clone()) }
+            q.act(mut s, Report { doing: "Switching to $label…", done: "Playing on $label", failed: "Could not switch to $label" }, steps, audio_probes())
+        }
+        .UseInput { source, label } => {
+            q.act(mut s, Report { doing: "Switching to $label…", done: "Recording from $label", failed: "Could not switch to $label" }, [.Run(["pactl", "set-default-source", source.clone()])], audio_probes())
+        }
+        .UseHeadset { card, profile, mode } => {
+            let done = if mode == .Music { "Headset set to music" } else { "Headset set to calls" }
+            // Its sink goes away and comes back; `audio-route-manager` then routes to it again.
+            q.act(mut s, Report { doing: "Changing the headset…", done, failed: "The headset did not change" }, [.Run(["pactl", "set-card-profile", card.clone(), profile.clone()]), .AwaitSink { name: s.audio_conf.preferred_prefix.clone(), prefix: true }], audio_probes())
+        }
+        .Connect { mac, name } => {
+            let steps: Vec<Step> = [.Run(["bluetoothctl", "--timeout", "20", "connect", mac.clone()])]
+            let then: Vec<Probe> = [.Devices]
+            if mac == preferred_mac(s.audio_conf.preferred_prefix) {
+                steps.push(.AwaitSink { name: s.audio_conf.preferred_prefix.clone(), prefix: true })
+                for p in audio_probes() { then.push(p) }
+            }
+            q.act(mut s, Report { doing: "Connecting $name…", done: "$name connected", failed: "$name did not connect. Is it on and nearby?" }, steps, then)
+        }
+        .Disconnect { mac, name } => {
+            let then: Vec<Probe> = [.Devices]
+            if mac == preferred_mac(s.audio_conf.preferred_prefix) { for p in audio_probes() { then.push(p) } }
+            q.act(mut s, Report { doing: "Disconnecting $name…", done: "$name disconnected", failed: "$name did not disconnect" }, [.Run(["bluetoothctl", "--timeout", "10", "disconnect", mac.clone()])], then)
+        }
+        .SetMode { from, to } => {
+            let label = MODE_LABELS[to.index()]
+            q.act(mut s, Report { doing: "Switching to $label…", done: "$label mode is on", failed: "Could not switch to $label" }, mode_steps(from, to), [.ModeFile, .Caffeine, .Dnd, .Power])
+        }
+        // Noctalia answers before the change shows up where it is read.
+        .ToggleCaffeine => q.act(mut s, Report { doing: "Changing Caffeine…", done: "Caffeine changed", failed: "Could not change Caffeine" }, [.Run(["noctalia", "msg", "caffeine-toggle"]), .Pause(250_000_000)], [.Caffeine])
+        .ToggleDnd => q.act(mut s, Report { doing: "Changing Do not disturb…", done: "Do not disturb changed", failed: "Could not change Do not disturb" }, [.Run(["noctalia", "msg", "notification-dnd-toggle"]), .Pause(100_000_000)], [.Dnd])
+        .SetPower(i) => q.act(mut s, Report { doing: "Changing the power profile…", done: "Power set to ${POWER_LABELS[i]}", failed: "Could not change the power profile" }, [.Run(["noctalia", "msg", "power-set", POWER_IDS[i].clone()]), .Pause(250_000_000)], [.Power])
+        .ToggleScanout => q.act(mut s, Report { doing: "Changing direct scanout…", done: "Direct scanout changed", failed: "Could not change direct scanout" }, [.Run(["direct-scanout-toggle"])], [.Scanout])
+        .SetProvider(i) => q.act(mut s, Report { doing: "Switching to ${PROVIDER_LABELS[i]}…", done: "Default AI is ${PROVIDER_LABELS[i]}", failed: "Could not change the default AI" }, [.Run(["ai-provider", "set", PROVIDER_IDS[i].clone()])], [.Provider])
+        .Open(url) => {
+            let ok = launch(["xdg-open", url.clone()])
+            s.say(if ok { "Opened $url" } else { "Could not open $url" }, !ok)
+        }
+        .StopPort(p) => q.act(mut s, Report { doing: "Stopping ${p.process}…", done: "", failed: "Could not stop ${p.process}" }, [.Terminate(p.clone())], [.DevPorts])
+        .DismissUnit(unit) => q.act(mut s, Report { doing: "Dismissing ${unit_title(unit)}…", done: "Dismissed ${unit_title(unit)}", failed: "Could not dismiss ${unit_title(unit)}" }, [.Run(["systemctl", "--user", "reset-failed", "--", unit.clone()])], [.Units])
+    }
+}

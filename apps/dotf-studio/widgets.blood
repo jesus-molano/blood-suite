@@ -1,0 +1,146 @@
+/// Shared pieces, painted with the live Noctalia palette. `ui.kit` has a dialog, a checkbox and a
+/// slider, but all take their colors from the fixed `ui.tokens.Theme`, so they cannot follow
+/// Noctalia's roles.
+namespace dotf_studio
+
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+fn wash(base: u32, tint: u32, amount: f32) -> ui.Color { ink(cachy_kit.blend_rgb(base, tint, amount)) }
+
+fn write(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(rgb)) })
+    v.text(key, text, st)
+}
+
+/// An icon beside a label that already names it, centered in a box so uneven glyphs still line up.
+fn icon(mut v: ui.View<Msg>, key: str, glyph: str, size: f32, rgb: u32) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, noctalia_ui.FACE_ICON, .Center), color: .Some(ink(rgb)) })
+    v.text_box(key, glyph, .Fixed(size + 2.0), .Hug, st)
+    v.decorative()
+}
+
+@derive(Copy, Eq)
+enum Tone { Primary, Plain }
+
+fn button(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, label: str, w: ui.Sizing, h: f32, tone: Tone, enabled: bool, msg: Msg, glyph: str = "") {
+    let bg = match tone {
+        .Primary => ink(p.primary)
+        .Plain => ink(p.hover)
+    }
+    let label_rgb = if !enabled { p.on_surface_variant } else if tone == .Primary { p.on_primary } else { p.on_surface }
+    let fg = ink(label_rgb)
+    let edge = if tone == .Primary { ink(p.primary) } else { wash(p.hover, p.outline, 0.6) }
+    let size: f32 = if h > 32.0 { 13.5 } else { 12.0 }
+    let st = if enabled {
+        v.style(ui.Style {
+            bg: .Some(bg)
+            hover_bg: .Some(ui.Color.over_srgb(bg, fg, 0.10))
+            pressed_bg: .Some(ui.Color.over_srgb(bg, fg, 0.18))
+            border: .Some(edge)
+            border_w: 1.0
+            radius: 8.0
+            focus_for: v.scope_id().child(key)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(wash(p.surface_variant, p.hover, 0.6))
+            border: .Some(wash(p.surface_variant, p.outline, 0.35)), border_w: 1.0, radius: 8.0
+        })
+    }
+    v.row(key, ui.Box { w, h: .Fixed(h), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        if enabled {
+            v.on_click(msg.clone())
+            v.describe_label(label)
+            own_press(mut v, msg)
+        } else {
+            v.describe(ui.DISABLED, "")
+        }
+        if !glyph.is_empty() { icon(mut v, "icon", glyph, size + 1.5, label_rgb) }
+        write(mut v, "label", label, size, noctalia_ui.FACE_STRONG, label_rgb)
+    }
+}
+
+fn hairline(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str) {
+    let st = v.style(ui.Style.plain().with_bg(wash(p.surface, p.outline, 0.45)).with_corners(.Sharp))
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+}
+
+fn divider(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str) {
+    let st = v.style(ui.Style.plain().with_bg(wash(p.surface, p.outline, 0.45)).with_corners(.Sharp))
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: st })
+}
+
+/// A tab; only the active one carries the accent, on its icon and as a rule underneath.
+fn tab(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, glyph: str, label: str, active: bool, msg: Msg) {
+    v.col(key, ui.Box { w: .Hug, h: .Fixed(36.0) }) { mut v =>
+        let id = v.scope_id().child("label")
+        let lit = active || v.hover_within(id)
+        let st = v.style(ui.Style { bg: .Some(ink(p.surface)), hover_bg: .Some(ink(p.surface)), pressed_bg: .Some(ink(p.hover)), radius: 4.0, focus_for: id })
+        v.row("label", ui.Box { w: .Hug, h: .Fixed(34.0), gap: 7.0, align: .Center, style: st }) { mut v =>
+            v.on_click(msg.clone())
+            v.describe_label(label)
+            if active { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+            own_press(mut v, msg)
+            icon(mut v, "icon", glyph, 14.5, if active { p.primary } else if lit { p.on_surface } else { p.on_surface_variant })
+            write(mut v, "text", label, 13.0, noctalia_ui.FACE_STRONG, if lit { p.on_surface } else { p.on_surface_variant })
+        }
+        let rule = v.style(ui.Style.plain().with_bg(ink(if active { p.primary } else { p.surface })).with_corners(.Sharp))
+        v.rect("rule", ui.Box { h: .Fixed(2.0), style: rule })
+    }
+}
+
+@derive(Copy, Eq)
+enum Tick { Off, On, Locked }
+
+/// The checkbox square alone; its row owns the click and the accessible label.
+fn tick_box(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, tick: Tick) {
+    let on = tick == .On
+    let edge = match tick {
+        .On => ink(p.primary)
+        .Off => ink(p.on_surface_variant)
+        .Locked => wash(p.surface_variant, p.outline, 0.5)
+    }
+    let st = v.style(ui.Style { bg: .Some(ink(if on { p.primary } else { p.surface })), border: .Some(edge), border_w: 1.5, radius: 4.0 })
+    v.row(key, ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.decorative()
+        if on { icon(mut v, "mark", noctalia_ui.ICON_CHECK, 11.0, p.on_primary) }
+    }
+}
+
+/// Colors by meaning, shared by the lists and the diff.
+fn Origin.tint(o: Origin, p: cachy_kit.Palette) -> u32 {
+    match o {
+        .Palette => p.primary
+        .Local => p.secondary
+        .Template | .Special | .Removed => p.tertiary
+        .Incoming => p.ok
+    }
+}
+
+fn StepState.tint(s: StepState, p: cachy_kit.Palette) -> u32 {
+    match s {
+        .Waiting => p.on_surface_variant
+        .Running => p.primary
+        .Ok => p.ok
+        .Warn => p.tertiary
+        .Error => p.error
+    }
+}
+
+/// The mark of a finished step, or "" while it has no result.
+fn StepState.glyph(s: StepState) -> str {
+    match s {
+        .Waiting | .Running => ""
+        .Ok => noctalia_ui.ICON_CHECK
+        .Warn => noctalia_ui.ICON_WARNING
+        .Error => noctalia_ui.ICON_ERROR
+    }
+}
+
+/// Shortens a path from the left, where the least useful part is.
+pub fn tail(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let from = text.len() - limit
+    while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+    "…${text[from..text.len()]}"
+}

@@ -1,0 +1,297 @@
+/// Per-layout key counters, weak-key ranking, persisted machine preferences, and the stats file.
+namespace blood_type
+
+priv const HISTORY_MAX: u64 = 50
+/// Added to every key's attempts so one early slip does not outrank a real pattern.
+priv const SMOOTHING: f64 = 4.0
+priv const MIN_SCORE: f64 = 0.03
+
+@derive(Copy, Eq, Show)
+pub struct KeyStat {
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    /// Sum of the pauses before each hit, in milliseconds.
+    pub ms: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Outcome {
+    pub mode: str
+    pub goal: str
+    pub wpm: u64
+    pub accuracy: u64
+    /// Unix seconds.
+    pub at: i64
+}
+
+@derive(std.Json)
+priv struct KeyRow {
+    key: str
+    hits: u64
+    misses: u64
+    ms: u64
+}
+
+@derive(std.Json)
+priv struct LayoutKeys {
+    us: Vec<KeyRow>
+    us_intl: Vec<KeyRow>
+    es: Vec<KeyRow>
+}
+
+@derive(std.Json)
+priv struct StatsFileV3 {
+    version: u64
+    layout_pref: str
+    shape: str
+    layouts: LayoutKeys
+    history: Vec<Outcome>
+}
+
+pub struct Stats {
+    /// Per-layout counters, each with `SLOT_COUNT` entries.
+    pub us_keys: Vec<KeyStat>
+    pub us_intl_keys: Vec<KeyStat>
+    pub es_keys: Vec<KeyStat>
+    pub history: Vec<Outcome>
+    pub layout_pref: LayoutPref
+    pub shape: Shape
+}
+
+pub fn Stats.new() -> Stats {
+    Stats {
+        us_keys: Vec.filled(SLOT_COUNT, KeyStat {})
+        us_intl_keys: Vec.filled(SLOT_COUNT, KeyStat {})
+        es_keys: Vec.filled(SLOT_COUNT, KeyStat {})
+        history: []
+        layout_pref: .Auto
+        shape: .ANSI
+    }
+}
+
+pub fn Stats.keys_for(s: Stats, layout: Layout) -> Vec<KeyStat> {
+    match layout {
+        .US => s.us_keys.clone()
+        .USIntl => s.us_intl_keys.clone()
+        .ES => s.es_keys.clone()
+    }
+}
+
+pub fn Stats.set_keys_for(mut s: Stats, layout: Layout, move keys: Vec<KeyStat>) {
+    match layout {
+        .US => { s.us_keys = move keys }
+        .USIntl => { s.us_intl_keys = move keys }
+        .ES => { s.es_keys = move keys }
+    }
+}
+
+/// Clears key counters and session history while keeping local layout/shape preferences.
+pub fn Stats.clear_history(mut s: Stats) {
+    s.us_keys = Vec.filled(SLOT_COUNT, KeyStat {})
+    s.us_intl_keys = Vec.filled(SLOT_COUNT, KeyStat {})
+    s.es_keys = Vec.filled(SLOT_COUNT, KeyStat {})
+    s.history = []
+}
+
+pub fn KeyStat.attempts(k: KeyStat) -> u64 { k.hits + k.misses }
+
+/// Share of misses, damped while there are few attempts.
+pub fn KeyStat.heat(k: KeyStat) -> f64 { k.misses.to_f64() / (k.attempts().to_f64() + SMOOTHING) }
+
+pub fn KeyStat.plus(a: KeyStat, b: KeyStat) -> KeyStat {
+    KeyStat { hits: a.hits + b.hits, misses: a.misses + b.misses, ms: a.ms + b.ms }
+}
+
+pub fn combine(a: Vec<KeyStat>, b: Vec<KeyStat>) -> Vec<KeyStat> {
+    let out: Vec<KeyStat> = []
+    for i in 0..SLOT_COUNT { out.push(a[i].plus(b[i])) }
+    out
+}
+
+priv fn mean_ms(k: KeyStat) -> f64 { if k.hits == 0 { 0.0 } else { k.ms.to_f64() / k.hits.to_f64() } }
+
+/// Misses dominate; a key slower than the user's average adds up to 0.15.
+priv fn weakness(k: KeyStat, average_ms: f64) -> f64 {
+    let slow = if k.hits < 5 || average_ms <= 0.0 { 0.0 } else { mean_ms(k) / average_ms - 1.0 }
+    k.heat() + 0.15 * std.num.clamp(slow, 0.0, 1.0)
+}
+
+/// Counters of one physical key, all its layers together.
+pub fn key_total(keys: Vec<KeyStat>, key: u64) -> KeyStat {
+    if key == ESC_KEY { return keys[ESC_SLOT] }
+    let sum = keys[key]
+        .plus(keys[key + KEY_COUNT])
+        .plus(keys[key + 2 * KEY_COUNT])
+        .plus(keys[key + 3 * KEY_COUNT])
+    if key == 19 { sum.plus(keys[DIAERESIS_U_SLOT]) } else { sum }
+}
+
+/// Weakest slots first, at most `limit`. The space bar and unused slots are left out.
+pub fn weak_keys(keys: Vec<KeyStat>, layout: Layout, limit: u64) -> Vec<u64> {
+    let hits: u64 = 0
+    let ms: u64 = 0
+    for k in keys {
+        hits += k.hits
+        ms += k.ms
+    }
+    let average = if hits == 0 { 0.0 } else { ms.to_f64() / hits.to_f64() }
+    let out: Vec<u64> = []
+    while out.len() < limit {
+        let best: Option<u64> = .None
+        let top = MIN_SCORE
+        for i in 0..SLOT_COUNT {
+            if slot_key(i) == SPACE_KEY || slot_char(layout, i) == 0 { continue }
+            let score = weakness(keys[i], average)
+            if score > top && !out.contains(i) {
+                best = .Some(i)
+                top = score
+            }
+        }
+        let .Some(i) = best else { break }
+        out.push(i)
+    }
+    out
+}
+
+pub fn Stats.record(mut s: Stats, layout: Layout, session: Vec<KeyStat>, move result: Outcome) {
+    let merged = combine(s.keys_for(layout), session)
+    s.set_keys_for(layout, move merged)
+    s.history.push(move result)
+    let len = s.history.len()
+    if len > HISTORY_MAX { s.history = s.history.slice(len - HISTORY_MAX, len) }
+}
+
+priv fn encode_rows(layout: Layout, keys: Vec<KeyStat>) -> Vec<KeyRow> {
+    let rows: Vec<KeyRow> = []
+    for i in 0..SLOT_COUNT {
+        let k = keys[i]
+        let ch = slot_char(layout, i)
+        if k.attempts() > 0 && ch != 0 {
+            rows.push(KeyRow { key: std.text.from_scalar(ch), hits: k.hits, misses: k.misses, ms: k.ms })
+        }
+    }
+    rows
+}
+
+pub fn Stats.to_json(s: Stats) -> str {
+    std.json.encode_pretty(StatsFileV3 {
+        version: 3
+        layout_pref: s.layout_pref.slug()
+        shape: s.shape.slug()
+        layouts: LayoutKeys {
+            us: encode_rows(.US, s.us_keys)
+            us_intl: encode_rows(.USIntl, s.us_intl_keys)
+            es: encode_rows(.ES, s.es_keys)
+        }
+        history: s.history.clone()
+    })
+}
+
+priv fn decode_key_array(arr: std.json.Cursor, layout: Layout, mut dst: Vec<KeyStat>) fails { std.json.Bad } {
+    let walk = arr
+    while walk.next_elem()? is .Some(item) {
+        let key = item.field("key")?.as_str()?
+        let row = KeyStat {
+            hits: item.field("hits")?.as_u64()?
+            misses: item.field("misses")?.as_u64()?
+            ms: item.field("ms")?.as_u64()?
+        }
+        if slot_named(layout, key) is .Some(i) { dst[i] = dst[i].plus(row) }
+    }
+}
+
+priv fn decode_legacy_keys(arr: std.json.Cursor, mut s: Stats) fails { std.json.Bad } {
+    let walk = arr
+    while walk.next_elem()? is .Some(item) {
+        let key = item.field("key")?.as_str()?
+        let row = KeyStat {
+            hits: item.field("hits")?.as_u64()?
+            misses: item.field("misses")?.as_u64()?
+            ms: item.field("ms")?.as_u64()?
+        }
+        // Migrate legacy flat counters into US; legacy v2 AltGr Spanish keys land in US Intl.
+        if slot_named(.US, key) is .Some(i) {
+            s.us_keys[i] = s.us_keys[i].plus(row)
+        } else if slot_named(.USIntl, key) is .Some(i) {
+            s.us_intl_keys[i] = s.us_intl_keys[i].plus(row)
+        }
+    }
+}
+
+priv fn decode_history(arr: std.json.Cursor) -> Vec<Outcome> fails { std.json.Bad } {
+    let walk = arr
+    let out: Vec<Outcome> = []
+    while walk.next_elem()? is .Some(item) {
+        out.push(Outcome {
+            mode: item.field("mode")?.as_str()?
+            goal: item.field("goal")?.as_str()?
+            wpm: item.field("wpm")?.as_u64()?
+            accuracy: item.field("accuracy")?.as_u64()?
+            at: item.field("at")?.as_i64()?
+        })
+    }
+    out
+}
+
+/// Parses version 1, 2, or 3 stats files. Missing `layout_pref` / `shape` default to
+/// `Auto` / `ANSI`, legacy flat `keys` migrate into `US`, and legacy mode names (e.g.
+/// `"Español"`) are preserved verbatim.
+pub fn parse_stats(text: str) -> Stats fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let _version = root.field("version")?.as_u64()?
+    let s = Stats.new()
+    if root.opt_str("layout_pref")? is .Some(lp) {
+        if parse_layout_pref(lp) is .Some(pref) { s.layout_pref = pref }
+    }
+    if root.opt_str("shape")? is .Some(sh) {
+        if parse_shape(sh) is .Some(shape) { s.shape = shape }
+    }
+    if root.opt_field("layouts")? is .Some(layouts) {
+        if layouts.opt_field("us")? is .Some(arr) { decode_key_array(arr, .US, mut s.us_keys)? }
+        if layouts.opt_field("us_intl")? is .Some(arr) { decode_key_array(arr, .USIntl, mut s.us_intl_keys)? }
+        if layouts.opt_field("es")? is .Some(arr) { decode_key_array(arr, .ES, mut s.es_keys)? }
+    }
+    if root.opt_field("keys")? is .Some(arr) {
+        decode_legacy_keys(arr, mut s)?
+    }
+    let hist = root.field("history")?
+    s.history = decode_history(hist)?
+    s
+}
+
+/// Loads the stats file, or empty stats when there is none. An unreadable document is moved to
+/// `<path>.bak` so the next save cannot destroy it; a failed move is reported to the caller.
+pub fn load_stats(path: str) -> Stats needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return Stats.new() }
+    try { parse_stats(std.sys.Fs.read_text(path)?)? } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => {
+            std.sys.Fs.rename(path, "$path.bak")?
+            Stats.new()
+        }
+        _ => ?
+    }
+}
+
+/// The stats to start with. When the file cannot be read, the session runs on empty counters and
+/// `readable` is false, so the caller never overwrites a history it could not see.
+pub struct Opened {
+    pub stats: Stats
+    pub readable: bool
+}
+
+pub fn open_stats(path: str) -> Opened needs { std.sys.Fs } {
+    let loaded: Option<Stats> = try load_stats(path)
+    match move loaded {
+        .Some(stats) => Opened { stats: move stats, readable: true }
+        .None => Opened { stats: Stats.new(), readable: false }
+    }
+}
+
+/// Writes a sibling file and renames it, so a crash never leaves a truncated document.
+pub fn save_stats(path: str, s: Stats) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let temp = "$path.tmp"
+    std.sys.write_text(temp, s.to_json())?
+    std.sys.Fs.rename(temp, path)?
+}

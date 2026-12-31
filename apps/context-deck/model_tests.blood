@@ -1,0 +1,570 @@
+/// Unit tests for palette luminance, CLI flags, recent-shot gating, English dates/grammar,
+/// draft 0600, screenshot error reporting, clipboard classification and keyboard scene routing.
+namespace context_deck
+
+priv fn sample_shot(name: str, w: u32, h: u32, bytes: u64, selected: bool) -> ShotItem {
+    ShotItem {
+        path: "/home/user/Pictures/Screenshots/$name"
+        filename: name.clone()
+        label: clean_shot_name(name)
+        src_w: w
+        src_h: h
+        thumb_w: 232
+        thumb_h: 122
+        file_bytes: bytes
+        modified_ns: 1_000
+        selected
+    }
+}
+
+test "cli parser handles --window, --toggle, --screenshot, --screenshot-empty, --help and invalid flags" {
+    let empty_args: [str; 0] = []
+    assert parse_cli(empty_args)? == CliArgs {}
+    assert parse_cli(["--window"])? == CliArgs { standard_window: true }
+    assert parse_cli(["--toggle"])? == CliArgs { toggle: true }
+    assert parse_cli(["--window", "--toggle"])? == CliArgs { standard_window: true, toggle: true }
+    assert parse_cli(["--toggle", "--window"])? == CliArgs { standard_window: true, toggle: true }
+    assert parse_cli(["--screenshot", "/tmp/deck.png"])?
+        == CliArgs { screenshot_path: .Some("/tmp/deck.png"), screenshot_empty: false }
+    assert parse_cli(["--screenshot-empty", "/tmp/empty.png"])?
+        == CliArgs { screenshot_path: .Some("/tmp/empty.png"), screenshot_empty: true }
+    assert parse_cli(["--help"])? == CliArgs { show_help: true }
+    assert parse_cli(["-h"])? == CliArgs { show_help: true }
+
+    let rejected_missing_shot = try parse_cli(["--screenshot"])
+    assert rejected_missing_shot.is_err()
+    if rejected_missing_shot is .Err(BadCliArg { msg }) {
+        assert msg.contains("Missing PNG path")
+    }
+    let rejected_empty_shot = try parse_cli(["--screenshot", ""])
+    assert rejected_empty_shot.is_err()
+    let rejected_missing_empty = try parse_cli(["--screenshot-empty"])
+    assert rejected_missing_empty.is_err()
+    let rejected_conflict = try parse_cli(["--screenshot", "/tmp/a.png", "--screenshot-empty", "/tmp/b.png"])
+    assert rejected_conflict.is_err()
+    if rejected_conflict is .Err(BadCliArg { msg }) {
+        assert msg.contains("Only one screenshot option")
+    }
+    let rejected_unknown = try parse_cli(["--bogus"])
+    assert rejected_unknown.is_err()
+    if rejected_unknown is .Err(BadCliArg { msg }) {
+        assert msg == "Unknown option: --bogus"
+    }
+}
+
+test "palette derives is_light from mSurface luminance even under dark JSON key" {
+    // Real Noctalia active-palette.json wraps Washi Paper (light) under `"dark"`.
+    let washi_under_dark = """
+    {
+      "dark": {
+        "mPrimary": "#0b6e7f",
+        "mOnPrimary": "#ffffff",
+        "mSecondary": "#345995",
+        "mTertiary": "#a66c00",
+        "mError": "#ba1a1a",
+        "mSurface": "#f5f1e8",
+        "mOnSurface": "#1c1917",
+        "mSurfaceVariant": "#ebe5d9",
+        "mOnSurfaceVariant": "#57534e",
+        "mOutline": "#a8a29e",
+        "mHover": "#e2dacb",
+        "mOnHover": "#1c1917",
+        "terminal": { "normal": { "green": "#2e7d32" } }
+      }
+    }
+    """
+    let light = cachy_kit.parse_active_palette(washi_under_dark)
+    assert light.is_light
+    assert light.surface == 0xf5f1e8
+    assert light.ok == 0x2e7d32
+
+    // Dark surface must stay dark even if wrapped under `"light"`.
+    let dark_under_light = """
+    {
+      "light": {
+        "mPrimary": "#5ed3e6",
+        "mOnPrimary": "#07171b",
+        "mSecondary": "#7ea4e8",
+        "mTertiary": "#e6b450",
+        "mError": "#f06e78",
+        "mSurface": "#0d1015",
+        "mOnSurface": "#eef2f7",
+        "mSurfaceVariant": "#151a22",
+        "mOnSurfaceVariant": "#919eb2",
+        "mOutline": "#556073"
+      }
+    }
+    """
+    let dark = cachy_kit.parse_active_palette(dark_under_light)
+    assert !dark.is_light
+    assert dark.surface == 0x0d1015
+    assert dark.on_hover == 0xeef2f7
+    assert dark.ok == 0x7ea4e8
+
+    assert cachy_kit.is_light_surface(0xffffff)
+    assert cachy_kit.is_light_surface(0xf5f1e8)
+    assert !cachy_kit.is_light_surface(0x0d1015)
+    assert !cachy_kit.is_light_surface(0x1e2028)
+
+    assert cachy_kit.parse_active_palette("") == cachy_kit.Palette {}
+    assert cachy_kit.parse_active_palette("{broken") == cachy_kit.Palette {}
+    assert cachy_kit.parse_active_palette("{\"dark\":{\"mPrimary\":\"bad\"}}") == cachy_kit.Palette {}
+}
+
+test "recent screenshot preselection rejects old shots and accepts shots under 2 minutes" {
+    let now: i64 = 1_760_000_000_000_000_000
+    let sec: i64 = 1_000_000_000
+    assert is_recent_shot(now, now)
+    assert is_recent_shot(now - 30 * sec, now)
+    assert is_recent_shot(now - 120 * sec, now)
+    assert !is_recent_shot(now - 121 * sec, now)
+    // Two months old must never preselect.
+    assert !is_recent_shot(now - 60 * 86400 * sec, now)
+    assert !is_recent_shot(0, now)
+    assert !is_recent_shot(now + 10 * sec, now)
+}
+
+test "english dates, relative ages and singular/plural grammar" {
+    assert month_short(1u8) == .Some("Jan")
+    assert month_short(2u8) == .Some("Feb")
+    assert month_short(3u8) == .Some("Mar")
+    assert month_short(4u8) == .Some("Apr")
+    assert month_short(5u8) == .Some("May")
+    assert month_short(6u8) == .Some("Jun")
+    assert month_short(7u8) == .Some("Jul")
+    assert month_short(8u8) == .Some("Aug")
+    assert month_short(9u8) == .Some("Sep")
+    assert month_short(10u8) == .Some("Oct")
+    assert month_short(11u8) == .Some("Nov")
+    assert month_short(12u8) == .Some("Dec")
+    assert month_short(0u8) == .None
+    assert month_short(13u8) == .None
+
+    assert clean_shot_name("2026-10-08_13-22-43-region.png") == "Oct 8, 13:22"
+    assert clean_shot_name("context-2026-09-09_19-56-10-3061289.png") == "Sep 9, 19:56"
+    assert clean_shot_name("2026-08-24_17-28-08-region.png") == "Aug 24, 17:28"
+    assert clean_shot_name("2026-01-05_09-04-00.png") == "Jan 5, 09:04"
+    assert clean_shot_name("2026-12-31_23-59-00.png") == "Dec 31, 23:59"
+
+    let now: i64 = 1_760_000_000_000_000_000
+    let sec: i64 = 1_000_000_000
+    assert format_relative_age(now - 20 * sec, now, "Oct 8, 13:22") == "just now"
+    assert format_relative_age(now - 180 * sec, now, "Oct 8, 13:22") == "3 min ago"
+    assert format_relative_age(now - 7200 * sec, now, "Oct 8, 13:22") == "2h ago"
+    assert format_relative_age(now - 86400 * sec, now, "Oct 8, 13:22") == "yesterday"
+    assert format_relative_age(now - 3 * 86400 * sec, now, "Oct 8, 13:22") == "3 days ago"
+    assert format_relative_age(now - 14 * 86400 * sec, now, "Oct 8, 13:22") == "Oct 8, 13:22"
+
+    assert format_item_count(0) == "0 items"
+    assert format_item_count(1) == "1 item"
+    assert format_item_count(2) == "2 items"
+    assert format_line_count(1) == "1 line"
+    assert format_line_count(3) == "3 lines"
+}
+
+test "markdown bundle assembles selected screenshots, snippets and note" {
+    let s = DeckState {
+        shots: [
+            sample_shot("2026-10-08_13-22-43-region.png", 1879, 763, 2_791_278, true)
+            sample_shot("2026-08-24_17-28-08-region.png", 449, 289, 56_670, false)
+        ]
+        note: "  Align the screenshots and check contrast.  "
+    }
+    assert s.add_snippet("line one\n```blood\nlet x = 1\n```")
+    assert s.add_snippet("excluded snippet")
+    assert s.toggle_snippet(2)
+
+    assert s.piece_count() == 3
+    let md = build_markdown(s)
+    assert md.starts_with("## Context\n")
+    assert md.contains("### Screenshots\n")
+    assert md.contains("`/home/user/Pictures/Screenshots/2026-10-08_13-22-43-region.png` (1879×763, 2.7 MB)")
+    assert !md.contains("2026-08-24_17-28-08-region.png")
+    assert md.contains("### Snippets\n")
+    assert md.contains("````text\n")
+    assert !md.contains("excluded snippet")
+    assert md.contains("### Note\nAlign the screenshots and check contrast.\n")
+}
+
+test "fit_thumb preserves aspect ratio without upscaling" {
+    assert fit_thumb(1920, 1080, 464, 208) == ThumbSize { w: 370, h: 208 }
+    assert fit_thumb(1879, 763, 464, 208) == ThumbSize { w: 464, h: 188 }
+    assert fit_thumb(1080, 1920, 464, 208) == ThumbSize { w: 117, h: 208 }
+    assert fit_thumb(120, 80, 464, 208) == ThumbSize { w: 120, h: 80 }
+    assert fit_thumb(0, 100, 464, 208) == ThumbSize { w: 1, h: 1 }
+}
+
+test "draft saves with 0600 permissions, restores, clears and undoes snippet removal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("context-deck-draft-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try {
+                dir.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+
+        let file = draft_path(dir.path(), "")
+        let s = DeckState {
+            shots: [
+                sample_shot("a.png", 800, 600, 2048, true)
+                sample_shot("b.png", 800, 600, 2048, false)
+            ]
+            note: "Private draft"
+        }
+        assert s.add_snippet("first snippet")
+        assert s.add_snippet("second snippet")
+
+        // Remove and undo must restore snippet at its exact original index.
+        assert s.remove_snippet(1)
+        assert s.snippets.len() == 1
+        assert s.snippets[0].id == 2
+        assert s.undo_remove_snippet()
+        assert s.snippets.len() == 2
+        assert s.snippets[0].id == 1
+        assert s.snippets[1].id == 2
+        assert !s.undo_remove_snippet()
+
+        let save_ok = try {
+            save_draft_file(file, s.to_draft())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert save_ok
+
+        let mode_ok = try {
+            let st = std.sys.Fs.stat(file)?
+            (st.mode & 511u16) == 384u16
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert mode_ok
+
+        let loaded = load_draft_file(file)
+        assert loaded is .Some(_)
+        let .Some(draft) = loaded else { return }
+
+        let restored = DeckState {
+            shots: [
+                sample_shot("a.png", 800, 600, 2048, false)
+                sample_shot("b.png", 800, 600, 2048, false)
+            ]
+        }
+        assert restored.apply_draft(draft)
+        assert restored.note == "Private draft"
+        assert restored.snippets.len() == 2
+        assert restored.shots[0].selected
+        assert !restored.shots[1].selected
+
+        // Clear empties in-memory state and deletes the persisted draft file.
+        restored.clear_all()
+        assert !restored.has_content()
+        let del_ok = try {
+            delete_draft_file(file)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert del_ok
+        assert !(std.sys.Fs.exists(file) ?? true)
+    }
+}
+
+test "load_recent_shots distinguishes missing dir, empty dir and corrupt PNG decode errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("context-deck-thumbs-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try {
+                dir.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+
+        // Missing directory reports NotFound, not empty.
+        let missing = std.path.join(dir.path(), "does-not-exist")
+        let r_missing = load_recent_shots(missing, 6, 464, 244)
+        assert r_missing.status == ShotDirStatus.NotFound
+        assert format_shot_report_warning(r_missing.status, r_missing.total_pngs, r_missing.shots.len(), r_missing.failed_read, r_missing.failed_decode).contains("does not exist")
+
+        // Existing empty directory reports Ok with 0 PNGs and no warning.
+        let r_empty = load_recent_shots(dir.path(), 6, 464, 244)
+        assert r_empty.status == ShotDirStatus.Ok
+        assert r_empty.total_pngs == 0
+        assert r_empty.shots.is_empty()
+        assert format_shot_report_warning(r_empty.status, r_empty.total_pngs, r_empty.shots.len(), r_empty.failed_read, r_empty.failed_decode) == ""
+
+        // Corrupt PNG must be counted and reported rather than silently treated as empty.
+        let bad_png = std.path.join(dir.path(), "2026-10-08_13-22-43-corrupt.png")
+        let wrote = try {
+            std.sys.Fs.write(bad_png, std.bytes.of_str("not a real png"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert wrote
+        let r_bad = load_recent_shots(dir.path(), 6, 464, 244)
+        assert r_bad.status == ShotDirStatus.Ok
+        assert r_bad.total_pngs == 1
+        assert r_bad.failed_decode == 1
+        assert r_bad.shots.is_empty()
+        let warn = format_shot_report_warning(r_bad.status, r_bad.total_pngs, r_bad.shots.len(), r_bad.failed_read, r_bad.failed_decode)
+        assert warn.contains("decode")
+    }
+}
+
+test "clipboard MIME classification and default client parsing" {
+    assert classify_clipboard_types("text/plain;charset=utf-8\nUTF8_STRING\n") == ClipboardKind.Text
+    assert classify_clipboard_types("image/png\n") == ClipboardKind.ImagePng
+    assert classify_clipboard_types("text/html\nimage/png\n") == ClipboardKind.ImagePng
+    assert classify_clipboard_types("") == ClipboardKind.Empty
+
+    assert parse_client_index("t3code\n") == .Some(0)
+    assert parse_client_index("claude") == .Some(1)
+    assert parse_client_index("ANTIGRAVITY ") == .Some(2)
+    assert parse_client_index("codex") == .Some(3)
+    assert parse_client_index("unknown") == .None
+}
+
+test "scene routes initial focus, Ctrl+Enter, Ctrl+Shift+V, Ctrl+R, ClearAll and two-step Escape without host side effects" {
+    let s = DeckState {
+        shots: [
+            sample_shot("2026-10-08_13-22-43-region.png", 1879, 763, 2_791_278, true)
+            sample_shot("2026-08-24_17-28-08-region.png", 449, 289, 56_670, false)
+        ]
+        default_client: 1
+        note: "Check the layout"
+    }
+    let w = ui.Scene.open<Msg>(256, PANEL_W, PANEL_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Initial focus lands on the note field.
+    w.input_with(mut s, .Focus { id: note_field_id() }, draw, on)
+    assert w.focused() == note_field_id()
+    assert s.editing_note
+
+    // Ctrl+Shift+V triggers PasteClipboard even while Note is focused (both cmd and ctrl mods).
+    w.input_with(mut s, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert s.wishes == [Wish.PasteClipboard]
+    s.wishes.clear()
+    w.input_with(mut s, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { ctrl: true, shift: true } }, draw, on)
+    assert s.wishes == [Wish.PasteClipboard]
+    s.wishes.clear()
+
+    // Ctrl+Enter sends to `default_client` (1 = claude) even while focused in the note field.
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.wishes == [Wish.SendTo(1)]
+    s.wishes.clear()
+
+    // Literal `ctrl: true` also works alongside Linux `cmd: true`.
+    w.input_with(mut s, .Key { key: .Char { ch: 'r' }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert s.wishes == [Wish.ReloadShots]
+    s.wishes.clear()
+
+    // First Escape leaves Note into navigation mode on the first shot without quitting.
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !w.quit
+    assert s.wishes.is_empty()
+    assert !s.editing_note
+    assert w.focused() == shot_card_id(0)
+
+    // Arrow navigation moves focus across thumbnails.
+    w.input_with(mut s, .Key { key: .Right }, draw, on)
+    assert w.focused() == shot_card_id(1)
+
+    // ClearAll empties state, refocuses Note and requests draft removal.
+    let clear_btn = ui.key("root").child("header").child("clear")
+    w.input_with(mut s, .Activate { id: clear_btn }, draw, on)
+    assert !s.has_content()
+    assert s.notice == "Deck cleared"
+    assert s.editing_note
+    assert w.focused() == note_field_id()
+    assert s.wishes == [Wish.ClearDraft]
+    s.wishes.clear()
+
+    // From Note on an empty deck: 1st Escape exits Note, 2nd Escape quits.
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !w.quit
+    assert !s.editing_note
+    assert w.focused() != note_field_id()
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert w.quit
+    assert s.wishes == [Wish.Quit]
+}
+
+test "typing normal text in Note never triggers navigation shortcuts" {
+    let s = DeckState {
+        shots: [
+            sample_shot("2026-10-08_13-22-43-region.png", 1879, 763, 2_791_278, true)
+            sample_shot("2026-08-24_17-28-08-region.png", 449, 289, 56_670, false)
+        ]
+        default_client: 0
+        capture_context_bin: .Some("/usr/local/bin/capture-context")
+    }
+    assert s.add_snippet("example critical log")
+    let w = ui.Scene.open<Msg>(256, PANEL_W, PANEL_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: note_field_id() }, draw, on)
+    assert w.focused() == note_field_id()
+
+    let keys: [u32; 17] = [
+        'h', 'j', 'k', 'l', 'x', 'u', 'c', 'p', 'm', '1', '2', '3', '4', '/', 'i', 'r', 'q'
+    ]
+    for k in keys {
+        w.input_with(mut s, .Key { key: .Char { ch: k } }, draw, on)
+    }
+    w.input_with(mut s, .Key { key: .Space }, draw, on)
+    w.input_with(mut s, .Key { key: .Up }, draw, on)
+    w.input_with(mut s, .Key { key: .Down }, draw, on)
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+
+    assert !w.quit
+    assert s.editing_note
+    assert w.focused() == note_field_id()
+    assert s.wishes.is_empty()
+    assert !s.show_markdown
+    assert s.shots[0].selected
+    assert s.snippets.len() == 1
+    assert s.note == "hjklxucpm1234/irq "
+}
+
+test "navigation mode routes hjkl, arrows, Space, Enter, x, u, c, p, m, 1-4, r, slash, i and q" {
+    let s = DeckState {
+        shots: [
+            sample_shot("2026-10-08_13-22-43-region.png", 1879, 763, 2_791_278, true)
+            sample_shot("2026-09-09_19-56-10.png", 1200, 800, 120_000, false)
+            sample_shot("2026-08-24_17-28-08-region.png", 449, 289, 56_670, false)
+        ]
+        capture_context_bin: .Some("/usr/local/bin/capture-context")
+    }
+    assert s.add_snippet("first snippet")
+    assert s.add_snippet("second snippet")
+
+    let w = ui.Scene.open<Msg>(256, PANEL_W, PANEL_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: note_field_id() }, draw, on)
+
+    // Esc exits Note and highlights Shot(0).
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.editing_note
+    assert s.nav_target == .Some(NavTarget.Shot(0))
+    assert w.focused() == shot_card_id(0)
+
+    // Grid navigation with h/j/k/l and crossing down into snippets and back up.
+    w.input_with(mut s, .Key { key: .Char { ch: 'l' } }, draw, on)
+    assert s.nav_target == .Some(NavTarget.Shot(1))
+    assert w.focused() == shot_card_id(1)
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'j' } }, draw, on)
+    assert s.nav_target == .Some(NavTarget.Shot(2))
+    assert w.focused() == shot_card_id(2)
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'j' } }, draw, on)
+    assert s.nav_target == .Some(NavTarget.Snippet(0))
+    assert w.focused() == snippet_pick_id(1)
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'j' } }, draw, on)
+    assert s.nav_target == .Some(NavTarget.Snippet(1))
+    assert w.focused() == snippet_pick_id(2)
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' } }, draw, on)
+    assert s.nav_target == .Some(NavTarget.Snippet(0))
+    assert w.focused() == snippet_pick_id(1)
+
+    // Space and Enter toggle focused snippet.
+    w.input_with(mut s, .Key { key: .Space }, draw, on)
+    assert !s.snippets[0].selected
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.snippets[0].selected
+
+    // x removes focused snippet; u restores it and keeps focus on it once the frame steps.
+    w.input_with(mut s, .Key { key: .Char { ch: 'x' } }, draw, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.snippets.len() == 1
+    assert s.snippets[0].id == 2
+    assert s.notice == "Snippet removed"
+    assert w.focused() == snippet_pick_id(2)
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'u' } }, draw, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.snippets.len() == 2
+    assert s.snippets[0].id == 1
+    assert s.notice == "Snippet restored"
+    assert w.focused() == snippet_pick_id(1)
+
+    // Climb back up to Shot(2) -> Shot(0), toggle Shot(0) with Space and Enter.
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' } }, draw, on)
+    assert s.nav_target == .Some(NavTarget.Shot(2))
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' } }, draw, on)
+    assert s.nav_target == .Some(NavTarget.Shot(0))
+    w.input_with(mut s, .Key { key: .Space }, draw, on)
+    assert !s.shots[0].selected
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.shots[0].selected
+
+    // Navigation actions: c, p, m, r, 1-4.
+    w.input_with(mut s, .Key { key: .Char { ch: 'c' } }, draw, on)
+    assert s.wishes == [Wish.CaptureRegion]
+    s.wishes.clear()
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'p' } }, draw, on)
+    assert s.wishes == [Wish.PasteClipboard]
+    s.wishes.clear()
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'm' } }, draw, on)
+    assert s.show_markdown
+    w.input_with(mut s, .Key { key: .Char { ch: 'm' } }, draw, on)
+    assert !s.show_markdown
+
+    w.input_with(mut s, .Key { key: .Char { ch: 'r' } }, draw, on)
+    assert s.wishes == [Wish.ReloadShots]
+    s.wishes.clear()
+
+    for digit_ix in 0u64..4u64 {
+        let ch: u32 = '1' + digit_ix.to_u32()
+        w.input_with(mut s, .Key { key: .Char { ch } }, draw, on)
+        assert s.wishes == [Wish.SendTo(digit_ix)]
+        s.wishes.clear()
+    }
+
+    // `/` (unshifted and shifted for ES keyboards) and `i` refocus Note.
+    w.input_with(mut s, .Key { key: .Char { ch: '/' } }, draw, on)
+    assert s.editing_note
+    assert w.focused() == note_field_id()
+
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.editing_note
+    w.input_with(mut s, .Key { key: .Char { ch: '/' }, mods: ui.Mods { shift: true } }, draw, on)
+    assert s.editing_note
+    assert w.focused() == note_field_id()
+
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.editing_note
+    w.input_with(mut s, .Key { key: .Char { ch: 'i' } }, draw, on)
+    assert s.editing_note
+    assert w.focused() == note_field_id()
+
+    // Esc -> q saves and quits cleanly.
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !w.quit
+    w.input_with(mut s, .Key { key: .Char { ch: 'q' } }, draw, on)
+    assert w.quit
+    assert s.wishes == [Wish.Quit]
+}

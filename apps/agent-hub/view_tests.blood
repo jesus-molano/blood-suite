@@ -1,0 +1,149 @@
+namespace agent_hub
+
+priv fn root() -> ui.Id { ui.Id.root().child("root") }
+priv fn turn(i: u64) -> ui.Id { talk_id().child("turn").index(i) }
+priv fn words(key: ui.Id) -> ui.Id { key.child("page").child("text") }
+priv fn group(title: str) -> ui.Id { root().child("trees").child("repos").child(title) }
+
+test "every past turn stays on screen while a confirmation is in progress" {
+    let s = Session.demo()
+    s.ask("Yes")
+    assert s.phase == .Thinking
+    let w = panel(s)
+    let asked: [str; 2] = ["How are the threads I left running", "Archive the finished ones."]
+    for i in 0..s.history.len() {
+        assert w.a11y.speak(words(turn(i).child("user"))).contains(asked[i])
+        assert w.a11y.speak(words(turn(i).child("jarvis"))).contains("Polish Neon")
+    }
+    assert w.a11y.speak(words(talk_id().child("heard"))).starts_with("Yes")
+}
+
+test "a long transcript opens at its end" {
+    let s = long_talk()
+    let w = panel(s)
+    assert w.scroll_of(talk_id()) == 0.0
+    show_latest(mut w, mut s)
+    assert w.scroll_of(talk_id()) > 400.0
+}
+
+test "an answer that arrives behind the worktrees tab does not scroll the diff" {
+    let s = with_repos()
+    let w = panel(s)
+    show_latest(mut w, mut s)
+    assert w.scroll_of(diff_id()) == 0.0
+    assert s.moves.is_empty()
+}
+
+test "suggestions only appear while there is no conversation" {
+    let first = talk_id().child("blank").child("quick").child(QUICK_LABELS[0])
+    assert panel(Session {}).rect_of(first).is_some()
+    assert panel(Session.demo()).rect_of(first).is_none()
+}
+
+test "sending is dimmed and has no effect while busy" {
+    let send = root().child("composer").child("send")
+    let quick = talk_id().child("blank").child("quick").child(QUICK_LABELS[0])
+    for phase in [Phase.Listening, .Transcribing, .Thinking] {
+        let s = Session { phase, draft: "Another" }
+        let w = panel(s)
+        for id in [send, quick] {
+            assert w.a11y.speak(id).contains("dimmed")
+            w.input_with(mut s, .Activate { id }, draw, on)
+            let .Some(r) = w.rect_of(id) else { fail NotFound {} }
+            w.input_with(mut s, .Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, on)
+            w.input_with(mut s, .Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, on)
+        }
+        assert s.wishes.is_empty() && s.draft == "Another" && s.phase == phase
+    }
+}
+
+test "the language control switches between ES and Auto" {
+    let s = Session {}
+    let w = panel(s)
+    let language = root().child("footer").child("language")
+    assert w.a11y.speak(language.child("ES")).contains("selected")
+    w.input_with(mut s, .Activate { id: language.child("Auto") }, draw, on)
+    assert s.auto_language
+    redraw(mut w, s)
+    assert w.a11y.speak(language.child("Auto")).contains("selected")
+    assert !w.a11y.speak(language.child("ES")).contains("selected")
+}
+
+test "the tabs work with the pointer and say which one is open" {
+    let s = Session {}
+    s.trees = with_repos().trees
+    let w = panel(s)
+    let tabs = root().child("header").child("tabs")
+    assert w.a11y.speak(tabs.child("voice")).contains("Voice & Threads")
+    assert w.a11y.speak(tabs.child("worktrees")).contains("Worktrees & Diffs")
+    assert w.a11y.speak(tabs.child("voice")).contains("selected")
+    w.input_with(mut s, .Activate { id: tabs.child("worktrees") }, draw, on)
+    assert s.tab == .Trees
+    redraw(mut w, s)
+    assert w.a11y.speak(tabs.child("worktrees")).contains("selected")
+}
+
+test "a voice step stays in sight from the worktrees tab" {
+    let s = with_repos()
+    let status = root().child("header").child("tabs").child("status")
+    assert panel(s).a11y.speak(status).contains("2 with changes")
+    s.phase = .Listening
+    let heard = panel(s).a11y.speak(status)
+    assert heard.contains("Recording") && heard.contains("0:00")
+}
+
+test "clean repositories are folded until asked for" {
+    let s = with_repos()
+    let list = group("Local repositories")
+    let clean = list.child("repo").index(2)
+    let w = panel(s)
+    assert w.rect_of(list.child("repo").index(1)).is_some()
+    assert w.rect_of(clean).is_none()
+    assert w.rect_of(group("T3 worktrees")).is_none()
+    w.input_with(mut s, .Activate { id: list.child("fold") }, draw, on)
+    redraw(mut w, s)
+    assert w.rect_of(clean).is_some()
+    w.input_with(mut s, .Activate { id: list.child("repo").index(1) }, draw, on)
+    assert s.trees.repo == 1
+}
+
+test "a cut diff and a broken repository say so" {
+    let detail = root().child("trees").child("detail")
+    let s = with_repos()
+    assert panel(s).rect_of(detail.child("cut")).is_none()
+    s.trees.repos[0].diff_files_truncated = true
+    s.trees.repos[0].diff_files_total = 92
+    assert panel(s).a11y.speak(detail.child("cut").child("text")).contains("Partial diff: 6 of 92 files")
+    s.trees.repos[0].open_error = "missing HEAD"
+    let w = panel(s)
+    assert w.a11y.speak(detail.child("why")).contains("missing HEAD")
+    assert w.rect_of(diff_id()).is_none()
+    assert w.a11y.speak(root().child("footer").child("link")).contains("dimmed")
+}
+
+test "the file strip follows the selected file" {
+    let s = with_repos()
+    let files = root().child("trees").child("detail").child("files")
+    assert panel(s).rect_of(files.child("file").index(5)).is_none()
+    s.trees.file = 5
+    let w = panel(s)
+    assert w.a11y.speak(files.child("file").index(5)).contains("selected")
+    assert w.rect_of(files.child("file").index(0)).is_none()
+}
+
+test "without the icon font every button falls back to its words" {
+    let send = root().child("composer").child("send")
+    for icons in [true, false] {
+        let s = Session.demo()
+        s.icons = icons
+        let w = panel(s)
+        assert w.a11y.speak(send).contains("Send")
+        assert w.rect_of(send.child("icon")).is_some() == icons
+    }
+}
+
+test "counter reads like a recorder" {
+    assert counter(0) == "0:00"
+    assert counter(67_900_000_000) == "1:07"
+    assert counter(TAPE_NS) == "2:00"
+}

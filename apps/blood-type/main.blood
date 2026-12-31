@@ -1,0 +1,247 @@
+/// blood-type: command line, single instance, live Hyprland layout polling, host wiring and persistence.
+namespace blood_type
+
+const APP: str = "blood-type"
+priv const HYPRCTL_TIMEOUT_NS: u64 = 500_000_000
+const USAGE: str = """
+Usage: blood-type [--toggle] [--window] [--layout auto|us|us-intl|es] [--shape ansi|iso]
+       blood-type --screenshot PATH.png [--layout us|us-intl|es] [--shape ansi|iso]
+
+  --toggle               close the running instance, or open one if there is none
+  --window               open a regular window; this is the default, accepted for consistency with the suite
+  --screenshot PATH.png  save a capture with sample data, without opening a window
+  --layout LAYOUT        start with a specific keyboard layout (auto, us, us-intl, es)
+  --shape SHAPE          start with a specific physical keyboard shape (ansi, iso)
+  -h, --help             show this help
+"""
+
+@derive(Eq, Show)
+pub struct Cli {
+    pub toggle: bool = false
+    pub screenshot: Option<str> = .None
+    pub layout: Option<LayoutPref> = .None
+    pub shape: Option<Shape> = .None
+    pub help: bool = false
+}
+
+/// Reads the command line, or `.None` when an option is unknown or incomplete.
+pub fn parse_cli(args: [str]) -> Option<Cli> {
+    let out = Cli {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "-h" | "--help" => out.help = true
+            "--toggle" => out.toggle = true
+            "--window" => {}
+            "--screenshot" => {
+                i += 1
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { return .None }
+                out.screenshot = .Some(args[i].clone())
+            }
+            "--layout" => {
+                i += 1
+                if i >= args.len() { return .None }
+                let .Some(pref) = parse_layout_pref(args[i]) else { return .None }
+                out.layout = .Some(pref)
+            }
+            "--shape" => {
+                i += 1
+                if i >= args.len() { return .None }
+                let .Some(sh) = parse_shape(args[i]) else { return .None }
+                out.shape = .Some(sh)
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$APP: $text") }
+
+/// `.None` without a usable home, where the session can only live in memory.
+pub fn stats_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = cachy_kit.state_dir() else { return .None }
+    .Some(std.path.join(base, "blood-type/stats.json"))
+}
+
+/// A failed `font` call resets the slot to the system face, so the first hit must end the search.
+priv fn load_code_font(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    for family in ["JetBrains Mono", "JetBrainsMono Nerd Font", "DejaVu Sans Mono"] {
+        if sh.font(FACE_CODE, family, ui.FACE_REGULAR) { return true }
+    }
+    false
+}
+
+/// Registers every face and names the first group that is missing, or nothing.
+priv fn load_faces(mut sh: ui.Window) -> str needs { ui.WindowHost } {
+    let text = noctalia_ui.load_fonts(mut sh)
+    let icons = noctalia_ui.load_icons(mut sh)
+    let code = load_code_font(mut sh)
+    if !code { "the monospace font" } else if !icons { "JetBrainsMono Nerd Font" } else if !text { "the interface fonts" } else { "" }
+}
+
+/// Takes the palette Noctalia last wrote; a missing or broken file keeps the current colors.
+pub fn follow_theme(mut watch: cachy_kit.ThemeWatch, mut a: App) needs { std.sys.Fs } {
+    if watch.poll() is .Some(p) { a.palette = p }
+}
+
+/// Queries Hyprland (read-only) for the active keyboard layout; degrades to `.None` when unavailable.
+pub fn detect_hyprland_layout() -> Option<Layout> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("hyprctl")
+    if (std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "").is_empty() { cmd.args = ["-i", "0"] }
+    cmd.args.push("devices")
+    cmd.args.push("-j")
+    cmd.timeout_ns = HYPRCTL_TIMEOUT_NS
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if !(out.status is .Code(0)) || out.timed_out { return .None }
+    parse_hyprctl_devices(out.stdout)
+}
+
+/// Updates `a.detected_layout` from Hyprland when layout preference is `Auto`.
+pub fn follow_layout(mut a: App) needs { std.sys.Process, std.sys.Env } {
+    if !(a.stats.layout_pref is .Auto) { return }
+    if detect_hyprland_layout() is .Some(l) { a.set_detected_layout(l) }
+}
+
+/// Writes a finished session, a confirmed wipe, or updated machine preferences.
+/// Memory-only sessions never touch the file.
+pub fn persist(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !a.unsaved && !a.wiped && !a.prefs_dirty { return }
+    if a.unsaved {
+        let last = a.stats.history.len() - 1
+        a.stats.history[last].at = std.sys.Clock.wall().ns / 1_000_000_000
+    }
+    a.unsaved = false
+    a.wiped = false
+    a.prefs_dirty = false
+    if a.memory_only { return }
+    try {
+        save_stats(path, a.stats)?
+        a.store_notice = ""
+    } catch { std.sys.IoError { .. } => { a.store_notice = "Could not save to $path" } }
+}
+
+priv fn run_window(cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let watch = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    let _ = watch.poll()
+    let found = stats_path()
+    let store = found ?? ""
+    let opened_stats = if found.is_some() { open_stats(store) } else { Opened { stats: Stats.new(), readable: false } }
+    let readable = opened_stats.readable
+    let state = App.new(move opened_stats.stats, watch.current, std.sys.Clock.now() / 1_000_000 % 1000)
+    if cli_layout is .Some(pref) { state.stats.layout_pref = pref }
+    if cli_shape is .Some(sh) { state.stats.shape = sh }
+    follow_layout(mut state)
+    if !readable {
+        warn("could not read the history; this session will not be saved")
+        state.memory_only = true
+        state.store_notice = "Could not read your history. New results will not be saved."
+    }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let opened = false
+    while r.next(mut state,
+        { a, mut sh =>
+            sh.window_with(ui.app.MAIN, APP, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: WIDTH, h: HEIGHT }, min: .Some(ui.Size { w: 720.0, h: 494.0 }) }
+                theme: noctalia_ui.window_theme(a.palette)
+                capacity: SCENE_NODES
+            })
+            sh.every("palette", std.time.millis(1500), Msg.PollPalette)
+            if a.is_running() { sh.every("clock", std.time.millis(100), Msg.Tick) }
+        },
+        { _id, a, mut v => draw(a, mut v) },
+        { mut a, move msg, mut cmds =>
+            if msg is .PollPalette {
+                follow_theme(mut watch, mut a)
+                follow_layout(mut a)
+            }
+            let was_cycle = msg is .CycleLayout || msg is .SetLayoutPref(_)
+            a.reduce(msg, std.sys.Clock.now())
+            if was_cycle && a.stats.layout_pref is .Auto { follow_layout(mut a) }
+            persist(mut a, store)
+            if a.quitting { cmds.quit() }
+        }) {
+        if opened { continue }
+        if !r.is_open(ui.app.MAIN) {
+            warn("could not open the window (Wayland or Vulkan unavailable)")
+            return 2
+        }
+        opened = true
+        // `Runner.font` does not report a missing family, so the fallback runs on the open window.
+        let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = load_faces(mut sh) }
+        r.invalidate_all()
+    }
+    0
+}
+
+/// Opens the window unless there is one already. Without a private runtime folder there is nowhere
+/// safe to keep the lock, so every launch opens its own. `--toggle` may end this process with
+/// SIGTERM: results reach the disk as soon as a session finishes, so nothing is left to save.
+priv fn run_single(cli: Cli) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_window(cli.layout, cli.shape) }
+    let got = cachy_kit.acquire(rt_dir, APP, cli.toggle) catch {
+        std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
+            warn("could not check whether it is already running")
+            return 1
+        }
+    }
+    match got {
+        .Owned(lock) => {
+            defer lock.release()
+            run_window(cli.layout, cli.shape)
+        }
+        .ToggledOff => 0
+        .AlreadyRunning => {
+            warn("already running; use --toggle to close it")
+            1
+        }
+    }
+}
+
+/// Renders the sample session offscreen. Never reads or writes the stats file or calls `hyprctl`.
+priv fn capture(path: str, cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let watch = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    let _ = watch.poll()
+    let layout = match cli_layout {
+        .Some(.Manual(l)) => l
+        _ => Layout.US
+    }
+    let shape = cli_shape ?? Shape.ANSI
+    let state = if layout is .US && shape is .ANSI { sample(watch.current) } else { sample_for(watch.current, layout, shape) }
+    let sh = noctalia_ui.open_headless(WIDTH, HEIGHT, APP, state.palette)
+    defer sh.close()
+    if !sh.is_open() {
+        warn("could not open the GPU surface")
+        return 2
+    }
+    let missing = load_faces(mut sh)
+    if !missing.is_empty() { warn("could not find $missing; falling back to the system font") }
+    let scene = ui.Scene.open<Msg>(SCENE_NODES, WIDTH, HEIGHT)
+    scene.prefer(.Instant)
+    let _ = scene.step_host_with(state, mut sh, draw)
+    scene.invalidate()
+    let kind = scene.step_host_with(state, mut sh, draw)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    if !sh.screenshot(path) {
+        warn("could not save $path")
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let .Some(cli) = parse_cli(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        if cli.help {
+            std.sys.Stdio.write_out("$USAGE\n") catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if cli.screenshot is .Some(path) { return capture(path, cli.layout, cli.shape) }
+        run_single(cli)
+    }
+}

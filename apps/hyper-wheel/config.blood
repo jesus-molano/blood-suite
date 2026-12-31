@@ -1,0 +1,50 @@
+/// The wheel's actions, read from `wheel.toml`.
+namespace hyper_wheel
+
+pub const MAX_ACTIONS: u64 = 8
+
+pub struct Action {
+    pub label: str
+    pub description: str
+    /// Program followed by its arguments. No shell interprets it.
+    pub command: Vec<str>
+}
+
+pub struct BadConfig { pub reason: str }
+
+priv fn required(table: toml.Value, key: str, n: u64) -> str fails { BadConfig } {
+    let text = table.get_str(key) ?? ""
+    if text.trim().is_empty() { fail BadConfig { reason: "action $n has no \"$key\"" } }
+    text
+}
+
+priv fn parse_command(table: toml.Value, n: u64) -> Vec<str> fails { BadConfig } {
+    let command: Vec<str> = []
+    for part in table.get_array("command") ?? [] {
+        let toml.Value.Str { v } = part else {
+            fail BadConfig { reason: "action $n has a \"command\" with non-text values" }
+        }
+        command.push(v.clone())
+    }
+    if command.is_empty() || command[0].is_empty() { fail BadConfig { reason: "action $n has no \"command\"" } }
+    command
+}
+
+/// Reads the `[[action]]` tables in file order, which is also their order on the wheel.
+pub fn parse_actions(text: str) -> Vec<Action> fails { BadConfig } {
+    let root = toml.parse(text) catch {
+        toml.Error { line, msg, .. } => fail BadConfig { reason: "line $line: $msg" }
+    }
+    let actions: Vec<Action> = []
+    for table in root.get_array("action") ?? [] {
+        let n = actions.len() + 1
+        actions.push(Action {
+            label: required(table, "label", n)?
+            description: table.get_str("description") ?? ""
+            command: parse_command(table, n)?
+        })
+    }
+    if actions.is_empty() { fail BadConfig { reason: "no [[action]] defined" } }
+    if actions.len() > MAX_ACTIONS { fail BadConfig { reason: "more than $MAX_ACTIONS actions defined" } }
+    actions
+}

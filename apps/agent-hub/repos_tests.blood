@@ -1,0 +1,213 @@
+/// The Git reader and the review marks, over repositories made in a `TempDir`.
+namespace agent_hub
+
+fn sample_repo(project: str, changed: u64) -> RepoEntry {
+    let files: Vec<ChangedFile> = []
+    let lines: Vec<DiffLine> = []
+    let jumps: Vec<DiffFileJump> = []
+    for i in 0..changed {
+        files.push(ChangedFile { xy: "M ", path: "src/$i.rs", staged: true, unstaged: false, untracked: false })
+        jumps.push(DiffFileJump { path: "src/$i.rs", line_index: lines.len() })
+        lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/src/$i.rs b/src/$i.rs" })
+        lines.push(DiffLine { kind: .Hunk, text: "@@ -1,30 +1,30 @@" })
+        for n in 0..30 { lines.push(DiffLine { kind: .Added, text: "+line $n" }) }
+    }
+    RepoEntry {
+        project: project.clone(), label: project.clone(), path: "/src/$project", branch: "main"
+        head_oid_hex: "0123456789abcdef0123456789abcdef01234567", head_summary: "0123456 init"
+        changed_count: changed, staged_count: changed, unstaged_count: 0, untracked_count: 0
+        files, diff_lines: lines, diff_file_jumps: jumps, diff_files_shown: changed, diff_files_total: changed
+        diff_source: if changed > 0 { "staged" } else { "clean" }, diff_hash: "hash-$project-$changed"
+    }
+}
+
+/// The smallest folder Git accepts as a repository, with one untracked file.
+fn seed_repo(root: str, branch: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.git/objects")?
+    std.sys.Fs.make_dir_all("$root/.git/refs/heads")?
+    std.sys.write_text("$root/.git/HEAD", "ref: refs/heads/$branch\n")?
+    std.sys.write_text("$root/new.txt", "first\nsecond\n")?
+}
+
+test "deleted Lua and SQL comments inside a hunk are not file headers" {
+    let raw = "diff --git a/init.lua b/init.lua\r\n--- a/init.lua\n+++ b/init.lua\n@@ -1,3 +1,3 @@\n--- deleted comment\n+++ added\n local ok = true\n\\ No newline at end of file\ndiff --git a/b.sql b/b.sql\n--- a/b.sql\n+++ b/b.sql\n@@ -1 +1 @@\n--- SELECT 1\n+-- SELECT 2"
+    let got: Vec<DiffLine> = []
+    assert !append_diff_lines(mut got, raw, 40)
+    let kinds: Vec<DiffLineKind> = []
+    for line in got { kinds.push(line.kind) }
+    assert kinds == [
+        DiffLineKind.FileHeader, .FileHeader, .FileHeader, .Hunk, .Removed, .Added, .Context, .Meta
+        .FileHeader, .FileHeader, .FileHeader, .Hunk, .Removed, .Added
+    ]
+    assert got[0].text == "diff --git a/init.lua b/init.lua"
+    assert got[4].text == "--- deleted comment"
+    let short: Vec<DiffLine> = []
+    assert append_diff_lines(mut short, raw, 3)
+    assert short.len() == 3
+}
+
+test "a repository with an empty .git shows its error instead of looking clean" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hub-broken")?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/dev/jump-rope-app"
+        std.sys.Fs.make_dir_all("$root/.git")?
+        let repos = scan_repos(tmp.path(), .None)
+        assert repos.len() == 1
+        assert repos[0].open_error.contains("missing HEAD")
+        assert repos[0].branch == "(error)"
+        assert repos[0].counter() == "err"
+        assert repos[0].needs_attention()
+        assert scan_repos("", .None).is_empty()
+    }
+}
+
+test "the global ignore file hides untracked files, with ** and negations" {
+    let config = "[user]\n\tname = Test\n[core]\n\texcludesFile = \"~/.gitignore_global\" # note\n"
+    assert parse_core_excludes_file(config, "/home/u") == .Some("/home/u/.gitignore_global")
+    let rules = parse_global_ignore("# note\nnode_modules/\n.env.*\n!.env.example\ndocs/state.md\n**/.claude/DRAFT\n*.swp\n")
+    for path in ["node_modules/a/b.js", ".env.local", "docs/state.md", ".claude/DRAFT", "x/.claude/DRAFT", "src/a.swp"] { assert rules.is_ignored(path) }
+    for path in [".env.example", "other/docs/state.md", "src/a.blood"] { assert !rules.is_ignored(path) }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hub-ignore")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        seed_repo("$home/dev/demo", "main")?
+        std.sys.write_text("$home/dev/demo/a.swp", "x")?
+        assert scan_repos(home, .None)[0].untracked_count == 2
+        std.sys.write_text("$home/.gitignore_global", "*.swp\n")?
+        let e = scan_repos(home, .None)[0]
+        assert e.open_error == ""
+        assert e.untracked_count == 1 && e.changed_count == 1
+        assert e.files[0].path == "new.txt"
+        assert e.diff_lines.contains(DiffLine { kind: .Added, text: "+first" })
+    }
+}
+
+test "worktrees come before local repositories and each group starts with what changed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hub-order")?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        seed_repo("$home/dev/alpha", "main")?
+        std.sys.Fs.remove("$home/dev/alpha/new.txt")?
+        seed_repo("$home/dev/beta", "main")?
+        seed_repo("$home/.t3/worktrees/gamma/t3-1", "feat/g")?
+        let repos = scan_repos(home, .None)
+        let names: Vec<str> = []
+        for e in repos { names.push(e.project.clone()) }
+        assert names == ["gamma", "beta", "alpha"]
+        assert repos[0].is_worktree && !repos[1].is_worktree
+    }
+}
+
+test "untracked files are previewed after tracked changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hub-mixed")?
+        defer tmp.close_quiet()
+        std.sys.write_text("${tmp.path()}/new.txt", "first\n")?
+        let dc = DiffCollector { lines: [DiffLine { kind: .Added, text: "+fn tracked() {}" }], files_shown: 1, files_total: 1 }
+        let files: Vec<ChangedFile> = [
+            ChangedFile { xy: "M ", path: "tracked.rs", staged: true, unstaged: false, untracked: false }
+            ChangedFile { xy: "??", path: "new.txt", staged: false, unstaged: false, untracked: true }
+        ]
+        assert collect_untracked_preview(tmp.path(), files, mut dc)
+        assert dc.files_shown == 2 && dc.files_total == 2
+        assert dc.jumps == [DiffFileJump { path: "new.txt", line_index: 1 }]
+        assert dc.lines[0].text == "+fn tracked() {}"
+        assert dc.lines[dc.lines.len() - 1].text == "+first"
+    }
+}
+
+test "the branch's own upstream is the base" {
+    let config = "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"
+    assert parse_branch_upstream(config, "main") == .Some(("refs/remotes/origin/main", "origin/main"))
+    assert parse_branch_upstream(config, "other").is_none()
+}
+
+test "reviewed.json lives in the state folder and ties a mark to its commit and diff" {
+    assert reviewed_path(.Some("/s")) == "/s/agent-hub/reviewed.json"
+    assert reviewed_path(.None) == ""
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hub-marks")?
+        defer tmp.close_quiet()
+        let path = reviewed_path(.Some(tmp.path().clone()))
+        assert load_reviewed(path).entries.is_empty()
+        let store = ReviewedStore {}
+        store.set_reviewed("/repo/a", "oid-1", "hash-1", true)
+        assert save_reviewed(path, store)
+        let back = load_reviewed(path)
+        assert back.is_reviewed("/repo/a", "oid-1", "hash-1")
+        assert !back.is_reviewed("/repo/a", "oid-2", "hash-1")
+        assert !back.is_reviewed("/repo/a", "oid-1", "hash-2")
+        back.set_reviewed("/repo/a", "oid-1", "hash-1", false)
+        assert save_reviewed(path, back)
+        assert load_reviewed(path).entries.is_empty()
+        std.sys.write_text(path, "{broken")?
+        assert load_reviewed(path).entries.is_empty()
+        assert !save_reviewed("", store)
+    }
+}
+
+test "the counter and the notices say what is there and what is missing" {
+    let e = sample_repo("demo", 0)
+    assert e.counter() == ""
+    e.behind_count = 2
+    assert e.counter() == "↓2"
+    e.ahead_count = 1
+    assert e.counter() == "↑1"
+    e.changed_count = 3
+    assert e.counter() == "3 ↑1"
+    e.ahead_count = MAX_REV_COUNT
+    assert e.counter() == "3 ↑200+"
+    assert e.cut_notice() == ""
+    e.diff_files_shown = 4
+    e.diff_files_total = 92
+    e.diff_files_truncated = true
+    assert e.cut_notice() == "Partial diff: 4 of 92 files"
+    e.diff_lines_truncated = true
+    assert e.cut_notice() == "Partial diff: 4 of 92 files, cut at 400 lines"
+}
+
+test "the breakdown names every kind of change" {
+    let e = sample_repo("demo", 0)
+    assert e.breakdown() == "No changes"
+    e.staged_count = 2
+    e.unstaged_count = 1
+    e.untracked_count = 3
+    e.ahead_count = 1
+    e.base_ref = "origin/main"
+    assert e.breakdown() == "2 staged · 1 unstaged · 3 untracked · ↑1 origin/main"
+}
+
+test "a new reading follows the selected repository and file by path" {
+    let t = Trees {}
+    assert !t.replace([sample_repo("a", 2), sample_repo("b", 3), sample_repo("clean", 0)], ReviewedStore {})
+    assert t.step_repo(1)
+    assert t.repo == 1
+    // The clean one is folded away, so there is nothing below.
+    assert !t.step_repo(1)
+    assert t.step_file(-1)
+    assert t.file == 2
+    assert t.file_line() == 64
+    assert t.replace([sample_repo("new", 9), sample_repo("b", 3), sample_repo("a", 2)], ReviewedStore {})
+    assert t.repo == 1 && t.file == 2
+    assert !t.replace([sample_repo("b", 5)], ReviewedStore {})
+    assert t.repo == 0 && t.file == 2
+    assert !t.replace([sample_repo("other", 1)], ReviewedStore {})
+    assert t.repo == 0 && t.file == 0
+    assert !t.replace([], ReviewedStore {})
+    assert t.current().is_none()
+}
+
+test "folding the clean repositories never leaves the selection on a hidden row" {
+    let t = Trees { repos: [sample_repo("a", 1), sample_repo("clean", 0)] }
+    assert !t.is_shown(1)
+    assert !t.fold_clean()
+    assert t.step_repo(1)
+    assert !t.mark_reviewed()
+    assert t.fold_clean()
+    assert t.repo == 0
+    let calm = Trees { repos: [sample_repo("x", 0), sample_repo("y", 0)] }
+    assert calm.is_shown(0) && calm.is_shown(1)
+}

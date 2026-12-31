@@ -1,0 +1,297 @@
+/// Application state, messages, pure state transitions, and demo sheet for Desk Pad.
+namespace desk_pad
+
+pub const WIDTH: f32 = 700.0
+pub const HEIGHT: f32 = 540.0
+
+@derive(Eq, Show)
+pub struct PadLine {
+    pub id: u64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct DeletedLine {
+    pub index: u64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    EditLine { id: u64, text: str }
+    SelectRow { index: u64, edit: bool }
+    MoveUp
+    MoveDown
+    GoTop
+    GoBottom
+    EnterEdit
+    ExitEdit
+    InsertLineBelow
+    DeleteLine
+    UndoDelete
+    CopyLine
+    CopySheet
+    ClearNotice
+    Quit
+}
+
+pub struct State {
+    pub palette: cachy_kit.Palette = cachy_kit.Palette {}
+    pub lines: Vec<PadLine> = []
+    pub sheet: SheetEval = SheetEval {}
+    pub active: u64 = 0
+    pub editing: bool = true
+    pub next_id: u64 = 1
+    pub undo_deleted: Vec<DeletedLine> = []
+    pub dirty: bool = false
+    pub notice: str = ""
+    pub pending_copy: Option<str> = .None
+    pub quit_requested: bool = false
+    pub icons_ok: bool = true
+    pub screenshot_mode: bool = false
+}
+
+/// Stable `ui.Id` for the single-line input of `line_id`.
+pub fn line_field_id(line_id: u64) -> ui.Id {
+    ui.key("desk").child("sheet").index(line_id).child("in")
+}
+
+/// Realistic 9-line demonstration sheet for `--screenshot`.
+pub fn demo_lines() -> Vec<str> {
+    [
+        "# Deployment notes"
+        "subtotal = 49.90 * 3"
+        "subtotal + 21%"
+        "0.1 + 0.2"
+        "873 MB in GiB"
+        "2h 40m + 45m"
+        "0x5ed3e6"
+        "1920 px to rem"
+        "ts 1735660000"
+    ]
+}
+
+pub fn State.from_lines(raw_lines: [str], palette: cachy_kit.Palette, screenshot_mode: bool) -> State {
+    let lines: Vec<PadLine> = []
+    let next_id: u64 = 1
+    for line in raw_lines {
+        lines.push(PadLine { id: next_id, text: line.clone() })
+        next_id += 1
+    }
+    if lines.is_empty() {
+        lines.push(PadLine { id: 1, text: "" })
+        next_id = 2
+    }
+    let s = State {
+        palette
+        lines
+        active: if screenshot_mode && raw_lines.len() >= 3 { 2 } else { 0 }
+        editing: !screenshot_mode
+        next_id
+        screenshot_mode
+    }
+    s.recompute()
+    s
+}
+
+pub fn State.raw_lines(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.lines { out.push(line.text.clone()) }
+    out
+}
+
+pub fn State.active_id(s: State) -> u64 {
+    if s.active < s.lines.len() { s.lines[s.active].id } else { 0 }
+}
+
+pub fn State.recompute(mut s: State) {
+    let raw = s.raw_lines()
+    s.sheet = eval_sheet(raw.view_of())
+}
+
+pub fn State.format_sheet_copy(s: State) -> str {
+    let out: Vec<str> = []
+    for i in 0..s.lines.len() {
+        let trimmed = s.lines[i].text.trim()
+        if trimmed.is_empty() { continue }
+        let row = s.sheet.rows[i]
+        if row.kind == .Value && !row.copy_text.is_empty() {
+            out.push("$trimmed = ${row.copy_text}")
+        } else {
+            out.push(trimmed.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn focus_active(s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.editing && !s.screenshot_mode && s.active < s.lines.len() {
+        cmds.focus(line_field_id(s.lines[s.active].id))
+    } else {
+        cmds.focus(ui.NO_KEY)
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .EditLine { id, text } => {
+            for i in 0..s.lines.len() {
+                if s.lines[i].id == id {
+                    if s.lines[i].text != text {
+                        s.lines[i].text = text
+                        s.active = i
+                        s.dirty = true
+                        s.notice = ""
+                        s.recompute()
+                    }
+                    break
+                }
+            }
+        }
+        .SelectRow { index, edit } => {
+            if index < s.lines.len() {
+                s.active = index
+                s.editing = edit
+                s.notice = ""
+                focus_active(s, mut cmds)
+            }
+        }
+        .MoveUp => {
+            if s.active > 0 {
+                s.active -= 1
+                s.notice = ""
+                focus_active(s, mut cmds)
+            }
+        }
+        .MoveDown => {
+            if s.active + 1 < s.lines.len() {
+                s.active += 1
+                s.notice = ""
+                focus_active(s, mut cmds)
+            }
+        }
+        .GoTop => {
+            s.active = 0
+            s.notice = ""
+            focus_active(s, mut cmds)
+        }
+        .GoBottom => {
+            if !s.lines.is_empty() {
+                s.active = s.lines.len() - 1
+                s.notice = ""
+                focus_active(s, mut cmds)
+            }
+        }
+        .EnterEdit => {
+            s.editing = true
+            s.notice = ""
+            focus_active(s, mut cmds)
+        }
+        .ExitEdit => {
+            s.editing = false
+            cmds.focus(ui.NO_KEY)
+        }
+        .InsertLineBelow => {
+            let new_id = s.next_id
+            s.next_id += 1
+            let insert_at = if s.lines.is_empty() { 0 } else { s.active + 1 }
+            let next_lines: Vec<PadLine> = []
+            for i in 0..insert_at {
+                next_lines.push(PadLine { id: s.lines[i].id, text: s.lines[i].text.clone() })
+            }
+            next_lines.push(PadLine { id: new_id, text: "" })
+            for i in insert_at..s.lines.len() {
+                next_lines.push(PadLine { id: s.lines[i].id, text: s.lines[i].text.clone() })
+            }
+            s.lines = next_lines
+            s.active = insert_at
+            s.editing = true
+            s.dirty = true
+            s.notice = ""
+            s.recompute()
+            focus_active(s, mut cmds)
+        }
+        .DeleteLine => {
+            if s.lines.is_empty() { return cmds }
+            let idx = s.active
+            let removed = s.lines[idx].text.clone()
+            if s.lines.len() == 1 {
+                if !removed.is_empty() {
+                    s.undo_deleted.push(DeletedLine { index: 0, text: removed })
+                    s.lines[0].text = ""
+                    s.dirty = true
+                    s.recompute()
+                }
+            } else {
+                s.undo_deleted.push(DeletedLine { index: idx, text: removed })
+                let next_lines: Vec<PadLine> = []
+                for i in 0..s.lines.len() {
+                    if i != idx {
+                        next_lines.push(PadLine { id: s.lines[i].id, text: s.lines[i].text.clone() })
+                    }
+                }
+                s.lines = next_lines
+                if s.active >= s.lines.len() { s.active = s.lines.len() - 1 }
+                s.dirty = true
+                s.recompute()
+            }
+            s.notice = ""
+            focus_active(s, mut cmds)
+        }
+        .UndoDelete => {
+            let entry = s.undo_deleted.pop() catch { NotFound {} => return cmds }
+            if s.lines.len() == 1 && s.lines[0].text.is_empty() && entry.index == 0 {
+                s.lines[0].text = entry.text
+                s.active = 0
+            } else {
+                let new_id = s.next_id
+                s.next_id += 1
+                let at = if entry.index <= s.lines.len() { entry.index } else { s.lines.len() }
+                let next_lines: Vec<PadLine> = []
+                for i in 0..at {
+                    next_lines.push(PadLine { id: s.lines[i].id, text: s.lines[i].text.clone() })
+                }
+                next_lines.push(PadLine { id: new_id, text: entry.text })
+                for i in at..s.lines.len() {
+                    next_lines.push(PadLine { id: s.lines[i].id, text: s.lines[i].text.clone() })
+                }
+                s.lines = next_lines
+                s.active = at
+            }
+            s.dirty = true
+            s.notice = "Line restored"
+            s.recompute()
+            focus_active(s, mut cmds)
+            cmds.after(std.time.millis(1800), .ClearNotice)
+        }
+        .CopyLine => {
+            if s.active < s.sheet.rows.len() {
+                let row = s.sheet.rows[s.active]
+                if row.kind == .Value && !row.copy_text.is_empty() {
+                    s.pending_copy = .Some(row.copy_text.clone())
+                    s.notice = "Result copied"
+                    cmds.after(std.time.millis(1800), .ClearNotice)
+                } else {
+                    s.notice = "No result to copy"
+                    cmds.after(std.time.millis(1400), .ClearNotice)
+                }
+            }
+        }
+        .CopySheet => {
+            let body = s.format_sheet_copy()
+            if !body.is_empty() {
+                s.pending_copy = .Some(body)
+                s.notice = "Sheet copied"
+                cmds.after(std.time.millis(1800), .ClearNotice)
+            }
+        }
+        .ClearNotice => {
+            s.notice = ""
+        }
+        .Quit => {
+            s.quit_requested = true
+            cmds.quit()
+        }
+    }
+    cmds
+}

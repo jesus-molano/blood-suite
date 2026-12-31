@@ -1,0 +1,99 @@
+/// Matching of the typed filter against the actions.
+namespace hyper_wheel
+
+/// Percent of the best density that a weaker loose match needs to stay.
+const LOOSE_CUT: u64 = 60
+
+const ACCENTS: [(str, str); 14] = [
+    ("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u"), ("ü", "u"), ("ñ", "n")
+    ("Á", "a"), ("É", "e"), ("Í", "i"), ("Ó", "o"), ("Ú", "u"), ("Ü", "u"), ("Ñ", "n")
+]
+
+/// Lowercase and without Spanish marks, so `cafe` finds a slice the user named "Café".
+priv fn fold(text: str) -> str {
+    let out = text.clone()
+    for (from, to) in ACCENTS { out = out.replace(from, to) }
+    std.text.ascii_lower_str(out)
+}
+
+priv fn is_word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80 }
+
+/// 2 when `needle` starts a word of `text`, 1 when it is only inside one and 0 when it is absent.
+priv fn literal_score(needle: str, text: str) -> u64 {
+    let best: u64 = 0
+    let i: u64 = 0
+    while i + needle.len() <= text.len() {
+        if std.bytes.of_str(text)[i..i + needle.len()] == std.bytes.of_str(needle) {
+            if i == 0 || !is_word_byte(text.byte(i - 1)) { return 2 }
+            best = 1
+        }
+        i += 1
+    }
+    best
+}
+
+/// Percent of the shortest stretch of `text` holding the letters of `needle` in order that those
+/// letters fill, or 0 when it does not hold them.
+priv fn loose_score(needle: str, text: str) -> u64 {
+    let best: u64 = 0
+    for start in 0..text.len() {
+        if text.byte(start) != needle.byte(0) { continue }
+        let at = start
+        let k: u64 = 0
+        while at < text.len() && k < needle.len() {
+            if text.byte(at) == needle.byte(k) { k += 1 }
+            at += 1
+        }
+        if k == needle.len() { best = std.num.max(best, needle.len() * 100 / (at - start)) }
+    }
+    best
+}
+
+/// Whether each action passes a filter, and the one to select.
+pub struct Found {
+    pub matches: Vec<bool>
+    pub best: Option<u64> = .None
+}
+
+/// Weighs where `needle` appears literally. Each field outweighs all those below it together: the
+/// user reads labels on the wheel and descriptions in the core, but never sees program names.
+priv fn field_score(needle: str, a: Action) -> u64 {
+    let program: u64 = 0
+    for name in program_names(a.command) { program = std.num.max(program, literal_score(needle, fold(name))) }
+    literal_score(needle, fold(a.label)) * 9 + literal_score(needle, fold(a.description)) * 3 + program
+}
+
+/// Finds the actions that contain `query`, which must not be empty, or, when none does, those whose
+/// label and description hold its letters in order. The two kinds are not mixed: most short queries
+/// appear in some description as scattered letters.
+pub fn find_actions(actions: Vec<Action>, query: str) -> Found {
+    let needle = fold(query)
+    let out = Found { matches: Vec.filled(actions.len(), false) }
+    let top: u64 = 0
+    for i in 0..actions.len() {
+        let score = field_score(needle, actions[i])
+        out.matches[i] = score > 0
+        if score > top {
+            top = score
+            out.best = .Some(i)
+        }
+    }
+    if out.best.is_some() { return out }
+    let scores: Vec<u64> = []
+    let densest: u64 = 0
+    for a in actions {
+        let score = loose_score(needle, fold("${a.label} ${a.description}"))
+        densest = std.num.max(densest, score)
+        scores.push(score)
+    }
+    for i in 0..actions.len() {
+        if scores[i] == 0 || scores[i] * 100 < densest * LOOSE_CUT { continue }
+        out.matches[i] = true
+        let score = loose_score(needle, fold(actions[i].label)) * 101 + scores[i]
+        if score > top {
+            top = score
+            out.best = .Some(i)
+        }
+    }
+    out
+}

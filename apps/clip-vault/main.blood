@@ -1,0 +1,240 @@
+/// CLI, single-instance lock, live Noctalia theme sync, and overlay window loop for `clip-vault`.
+namespace clip_vault
+
+const APP_NAME: str = "clip-vault"
+const APP_TITLE: str = "Clip Vault"
+const THEME_POLL_NS: u64 = 1_000_000_000
+
+@derive(Eq, Show)
+pub enum CliMode {
+    Run { standard: bool, toggle: bool }
+    Screenshot { path: str, tab: Tab }
+    Help
+}
+
+pub struct CliError {
+    pub message: str
+}
+
+/// Parses CLI arguments (`--window`, `--toggle`, `--screenshot PATH [snippets|transform]`, `--help`).
+pub fn parse_cli(args: [str]) -> CliMode fails { CliError } {
+    let standard = false
+    let toggle = false
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        match a {
+            "-h" | "--help" => return .Help
+            "--window" => standard = true
+            "--toggle" => toggle = true
+            "--screenshot" => {
+                if i + 1 >= args.len {
+                    fail CliError { message: "Missing PNG path after --screenshot" }
+                }
+                let path = args[i + 1].clone()
+                if path.is_empty() || path.starts_with("-") {
+                    fail CliError { message: "Invalid PNG path after --screenshot" }
+                }
+                let tab: Tab = .Transform
+                if i + 2 < args.len {
+                    let which = args[i + 2]
+                    match which {
+                        "snippets" => tab = .Snippets
+                        // `transformar` stays accepted so existing scripts keep working.
+                        "transform" | "transformar" => tab = .Transform
+                        _ => fail CliError { message: "Unknown tab for --screenshot: $which (use snippets or transform)" }
+                    }
+                    i += 3
+                } else {
+                    i += 2
+                }
+                if i < args.len {
+                    fail CliError { message: "Unexpected argument: ${args[i]}" }
+                }
+                return .Screenshot { path, tab }
+            }
+            _ => fail CliError { message: "Unknown option: $a" }
+        }
+        i += 1
+    }
+    .Run { standard, toggle }
+}
+
+priv fn help_text() -> str {
+    "clip-vault — permanent snippets and live clipboard transforms\n\nUsage:\n  clip-vault [--window] [--toggle]\n  clip-vault --screenshot PATH.png [snippets|transform]\n  clip-vault --help\n\nOptions:\n  --window      Open a regular window instead of a layer-shell panel\n  --toggle      Close the running instance if one is already open\n  --screenshot  Render a windowless screenshot using sample data\n  --help, -h    Show this help\n\nShortcuts:\n  1 / 2         Switch between Snippets and Transform\n  /             Focus snippet search (Ctrl+J/K or Ctrl+N/P to move)\n  j / k         Move selection (d/u to jump, g/G for first/last)\n  Enter         Copy the result with wl-copy --sensitive and close\n  y             Copy without closing\n  x             Share via local-share clipboard (non-blocking)\n  r             Reload the clipboard in Transform\n  Esc           Clear the filter, leave search, or close\n  q             Close (outside search)\n"
+}
+
+priv fn load_initial_palette() -> (cachy_kit.Palette, Option<cachy_kit.ThemeWatch>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = cachy_kit.active_palette_path() else { return (cachy_kit.Palette {}, .None) }
+    let watch = cachy_kit.ThemeWatch.new(path)
+    let _ = watch.poll()
+    (watch.current, .Some(watch))
+}
+
+priv fn run_screenshot(path: str, tab: Tab) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let (palette, _) = load_initial_palette()
+    let sh = noctalia_ui.open_headless(WIN_W, WIN_H, APP_TITLE, palette)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("clip-vault: could not open a headless surface")
+        return 2
+    }
+    defer sh.close()
+    let _ = noctalia_ui.load_fonts(mut sh)
+    let has_icons = noctalia_ui.load_icons(mut sh)
+    let state = AppState.for_screenshot(palette, has_icons, tab)
+    let w = ui.Scene.open<Msg>(1024, WIN_W, WIN_H)
+    let kind = w.step_host_with(state, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    if !sh.screenshot(path) {
+        std.sys.Stdio.eprintln("clip-vault: could not save the screenshot to $path")
+        return 1
+    }
+    0
+}
+
+priv fn drain_actions(mut state: AppState, mut sh: ui.Window, mut w: ui.Scene<Msg>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    if state.pending.is_empty() { return }
+    let actions = std.mem.take(mut state.pending)
+    for act in actions {
+        match act {
+            .CopyAndQuit { text } => {
+                let _ = copy_clipboard_live(text, true, sh)
+            }
+            .CopyStay { text, label } => {
+                if copy_clipboard_live(text, true, sh) {
+                    let _ = state.show_toast("Copied: ${truncate_chars(label, 28)}", false)
+                } else {
+                    let _ = state.show_toast("Could not copy to clipboard", true)
+                }
+                w.invalidate()
+            }
+            .ShareClipboard { text } => {
+                let shared = try share_clipboard_live(text, sh)
+                if shared is .Err(SysError { message }) {
+                    let _ = state.show_toast(message, true)
+                } else {
+                    let _ = state.show_toast("Sent to local-share", false)
+                }
+                w.invalidate()
+            }
+            .ReloadClipboard => {
+                let read = try read_clipboard_live(sh)
+                match move read {
+                    .Ok(text) => state.set_clipboard(text, "")
+                    .Err(SysError { message }) => {
+                        state.set_clipboard("", message.clone())
+                        let _ = state.show_toast(message, true)
+                    }
+                }
+                w.invalidate()
+            }
+        }
+    }
+}
+
+priv fn run_live(standard: bool, toggle: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, ui.WaylandHost } {
+    let lock_opt: Option<cachy_kit.InstanceLock> = .None
+    if cachy_kit.runtime_dir() is .Some(rt_dir) {
+        let acq = cachy_kit.acquire(rt_dir, APP_NAME, toggle) catch {
+            std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
+                std.sys.Stdio.eprintln("clip-vault: warning: could not create the single-instance lock")
+                cachy_kit.Acquire.AlreadyRunning
+            }
+        }
+        match move acq {
+            .Owned(lock) => lock_opt = .Some(lock)
+            .ToggledOff => return 0
+            .AlreadyRunning => return 0
+        }
+    }
+    defer {
+        if lock_opt is .Some(lock) { lock.release() }
+    }
+
+    let (palette, watcher_opt) = load_initial_palette()
+    let opts = ui.WaylandOptions {
+        r#layer: .Some(.Top)
+        keyboard: .Exclusive
+    }
+    let sh = noctalia_ui.open_overlay(WIN_W, WIN_H, APP_TITLE, palette, opts, standard)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("clip-vault: could not open the window")
+        return 2
+    }
+    defer sh.close()
+
+    let _ = noctalia_ui.load_fonts(mut sh)
+    let has_icons = noctalia_ui.load_icons(mut sh)
+    let loaded = load_snippets(cachy_kit.config_dir())
+    let clip_raw = ""
+    let clip_err = ""
+    match try read_clipboard_live(sh) {
+        .Ok(text) => clip_raw = text
+        .Err(SysError { message }) => clip_err = message
+    }
+    let state = AppState.new(palette, has_icons, loaded, clip_raw, clip_err, .Snippets)
+    let w = ui.Scene.open<Msg>(1024, WIN_W, WIN_H)
+    let ev = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let last_poll = std.sys.Clock.now()
+
+    loop {
+        let kind = w.step_host_with(state, mut sh, draw)
+        let active = w.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+            let _ = sh.present(mut w, kind, active)
+        }
+        if state.wants_quit { break }
+        let alive = sh.poll_inputs_with(
+            32,
+            mut ev.items.slice_mut(0, ev.len()),
+            mut w,
+            mut state,
+            ui.OutlineText {},
+            draw,
+            on,
+        )
+        drain_actions(mut state, mut sh, mut w)
+        if !alive || state.wants_quit { break }
+
+        let now = std.sys.Clock.now()
+        if now >= last_poll + THEME_POLL_NS {
+            last_poll = now
+            match move watcher_opt {
+                .Some(watcher) => {
+                    if watcher.poll() is .Some(next) {
+                        state.palette = next
+                        let _ = sh.set_theme(noctalia_ui.window_theme(next))
+                        w.invalidate()
+                    }
+                    watcher_opt = .Some(watcher)
+                }
+                .None => watcher_opt = .None
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+        let args = std.os.args()
+        let mode = parse_cli(args.view_of()) catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("clip-vault: $message")
+                return 2
+            }
+        }
+        match move mode {
+            .Help => {
+                std.sys.Stdio.write_out(std.bytes.of_str(help_text())) catch {
+                    std.sys.IoError { .. } => return 1
+                }
+                0
+            }
+            .Screenshot { path, tab } => run_screenshot(path, tab)
+            .Run { standard, toggle } => run_live(standard, toggle)
+        }
+    }
+}

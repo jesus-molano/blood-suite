@@ -1,0 +1,1007 @@
+namespace blood_type
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn letter(c: u8) -> u32 { c.to_u32() }
+
+priv fn roles(mode: str, primary: str) -> str {
+    """
+    {"$mode": {"mPrimary": "$primary", "mOnPrimary": "#07171b", "mSecondary": "#7ea4e8", "mTertiary": "#e6b450",
+    "mError": "#f06e78", "mSurface": "#0d1015", "mOnSurface": "#eef2f7", "mSurfaceVariant": "#151a22",
+    "mOnSurfaceVariant": "#919eb2", "mOutline": "#303a4b", "mHover": "#1e2633", "mOnHover": "#f5f8fc",
+    "terminal": {"normal": {"green": "#6ac49e"}}}}
+    """
+}
+
+/// What the node at `path`, below the page, says in this state; empty when it is not there. The
+/// toolkit reports each byte outside ASCII as `?`.
+priv fn said(a: App, path: str) -> str {
+    let w = ui.Scene.open<Msg>(SCENE_NODES, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(a, mut sh, ui.OutlineText {}, draw)
+    let id = ui.key("root").child("page").child("body")
+    for part in path.split("/") { id = id.child(part) }
+    w.a11y.speak(id)
+}
+
+/// What the node at `path`, directly below `page` (e.g. `header/input/layout`), says.
+priv fn page_said(a: App, path: str) -> str {
+    let w = ui.Scene.open<Msg>(SCENE_NODES, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(a, mut sh, ui.OutlineText {}, draw)
+    let id = ui.key("root").child("page")
+    for part in path.split("/") { id = id.child(part) }
+    w.a11y.speak(id)
+}
+
+/// Sends one key through the window bindings and reports whether it requested quitting.
+priv fn press_key_quit(mut a: App, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bool {
+    let w = ui.Scene.open<Msg>(SCENE_NODES, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, ui.Input.Key { key, mods }, draw) { mut a, move msg, move cmds =>
+        a.reduce(msg, now)
+        if a.quitting { cmds.quit() }
+        cmds
+    }
+    w.quit
+}
+
+/// Sends one key through the window bindings.
+priv fn press_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, now: u64) {
+    let _ = press_key_quit(mut a, key, mods, now)
+}
+
+priv fn type_right(mut a: App, count: u64, start: u64, step: u64) {
+    for i in 0..count {
+        let ch = a.lesson.text[a.position()]
+        a.reduce(.Type(a.accents.expected(ch)), start + i * step)
+    }
+}
+
+test "net_wpm counts five correct characters as a word and accuracy rounds" {
+    assert net_wpm(50, 60 * SECOND) == 10
+    assert net_wpm(41, 7_224_000_000) == 68
+    assert net_wpm(10, 0) == 0
+    assert accuracy(0, 0) == 100
+    assert accuracy(41, 2) == 95
+    assert accuracy(1, 1) == 50
+    assert accuracy(0, 3) == 0
+}
+
+test "a session tracks errors, streak and corrections without forgiving the miss" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    type_right(mut a, 5, SECOND, 200_000_000)
+    assert a.streak == 5
+    a.reduce(.Type(letter('#')), 2 * SECOND)
+    assert a.streak == 0 && a.misses == 1 && a.best_streak == 5
+    assert !a.is_right(5)
+    a.reduce(.Erase, 3 * SECOND)
+    type_right(mut a, 1, 3 * SECOND, 1)
+    assert a.position() == 6 && a.correct() == 6
+    assert a.misses == 1 && accuracy(a.hits, a.misses) == 83
+    a.reduce(.Restart, 4 * SECOND)
+    assert a.position() == 0 && a.started == 0 && a.misses == 0
+}
+
+test "a phrase finishes on its last character and records one outcome" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    let total = a.lesson.text.len()
+    type_right(mut a, total, SECOND, 100_000_000)
+    assert a.done && a.unsaved
+    assert a.stats.history.len() == 1
+    assert a.stats.history[0].accuracy == 100
+    let hits: u64 = 0
+    for k in a.stats.keys_for(.US) { hits += k.hits }
+    assert hits == total
+    // The finished session is already merged, so the live view must not count it twice.
+    assert a.live_keys() == a.stats.keys_for(.US)
+    a.reduce(.Type(letter('x')), 99 * SECOND)
+    assert a.position() == total
+}
+
+test "a timed session stops at its limit and discards a stray key press" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    a.reduce(.SetGoal(.Seconds15), 0)
+    assert a.lesson.text.len() >= 300
+    type_right(mut a, 30, SECOND, 100_000_000)
+    a.reduce(.Tick, 15 * SECOND)
+    assert !a.done
+    a.reduce(.Type(letter('x')), 17 * SECOND)
+    assert a.done && a.position() == 30 && a.elapsed_ns() == 15 * SECOND
+    assert a.unsaved
+    let b = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    b.reduce(.SetGoal(.Seconds15), 0)
+    type_right(mut b, 3, SECOND, 100_000_000)
+    b.reduce(.Tick, 20 * SECOND)
+    assert b.done && !b.unsaved && b.stats.history.is_empty()
+}
+
+test "US strokes give the key, its finger and Shift on the opposite hand" {
+    let .Some(brace) = stroke_for(.US, .ANSI, letter('{')) else { fail NotFound {} }
+    assert brace.shift && base_char(.US, brace.key) == "["
+    assert finger_name(brace.key) == "Right pinky"
+    assert shift_hand(brace.key) is .Left
+    let .Some(t) = stroke_for(.US, .ANSI, letter('T')) else { fail NotFound {} }
+    assert t.shift && finger_name(t.key) == "Left index finger"
+    assert shift_hand(t.key) is .Right
+    let .Some(six) = stroke_for(.US, .ANSI, letter('6')) else { fail NotFound {} }
+    assert !six.shift && finger_name(six.key) == "Right index finger"
+    let .Some(space) = stroke_for(.US, .ANSI, letter(' ')) else { fail NotFound {} }
+    assert !space.shift && finger_of(space.key) is .Thumb
+    assert stroke_for(.US, .ANSI, fold(0xf1)) == stroke_for(.US, .ANSI, letter('n'))
+    assert stroke_for(.US, .ANSI, 0x20ac) is .None
+    assert stroke_for(.US, .ANSI, 0xf1) is .None
+    let expected: [(u8, Finger, Hand); 8] = [
+        ('a', .Pinky, .Left), ('w', .Ring, .Left), ('3', .Middle, .Left), ('b', .Index, .Left)
+        ('y', .Index, .Right), (',', .Middle, .Right), ('l', .Ring, .Right), ('/', .Pinky, .Right)
+    ]
+    for (c, finger, hand) in expected {
+        let .Some(s) = stroke_for(.US, .ANSI, letter(c)) else { fail NotFound {} }
+        assert finger_of(s.key) == finger && hand_of(s.key) == hand
+    }
+}
+
+test "ES keymap maps Ñ, ¡/¿, shifted digits, punctuation, AltGr symbols and ISO < > accurately" {
+    // Ñ sits on the right pinky home key (key 35).
+    let .Some(enie) = stroke_for(.ES, .ISO, 0xf1) else { fail NotFound {} }
+    assert enie.key == 35 && !enie.shift && !enie.altgr && enie.dead is .None
+    assert finger_name(enie.key) == "Right pinky"
+    assert reach_text(.ES, .ISO, enie.key) == "Already resting on its home key."
+    assert reach_text(.US, .ANSI, 35) == "Already resting on its home key."
+    assert reach_text(.ES, .ISO, 36) == "Reach sideways from Ñ, then return."
+    assert reach_text(.US, .ANSI, 36) == "Reach sideways from ;, then return."
+
+    // ¡ and ¿ share key 12 (= position).
+    let .Some(open_bang) = stroke_for(.ES, .ISO, 0xa1) else { fail NotFound {} }
+    let .Some(open_q) = stroke_for(.ES, .ISO, 0xbf) else { fail NotFound {} }
+    assert open_bang.key == 12 && !open_bang.shift && !open_bang.altgr
+    assert open_q.key == 12 && open_q.shift && !open_q.altgr
+
+    // Shifted digits & punctuation on ES.
+    let shifted: [(u8, u64); 10] = [
+        ('"', 2), ('&', 6), ('/', 7), ('(', 8), (')', 9), ('=', 10), ('?', 11), (';', 44), (':', 45), ('_', 46)
+    ]
+    for (c, k) in shifted {
+        let .Some(s) = stroke_for(.ES, .ISO, letter(c)) else { fail NotFound {} }
+        assert s.key == k && s.shift && !s.altgr
+    }
+    let .Some(minus) = stroke_for(.ES, .ISO, letter('-')) else { fail NotFound {} }
+    assert minus.key == 46 && !minus.shift
+    let .Some(plus) = stroke_for(.ES, .ISO, letter('+')) else { fail NotFound {} }
+    let .Some(star) = stroke_for(.ES, .ISO, letter('*')) else { fail NotFound {} }
+    assert plus.key == 24 && !plus.shift && star.key == 24 && star.shift
+    let .Some(cedilla) = stroke_for(.ES, .ISO, 0xe7) else { fail NotFound {} }
+    assert cedilla.key == 25 && !cedilla.shift
+    // Key 25 (ç) sits on the home row on ISO and the upper row on ANSI.
+    assert reach_text(.ES, .ISO, 25) == "Reach sideways from Ñ, then return."
+    assert reach_text(.ES, .ANSI, 25) == "Reach up one row from Ñ, then return."
+
+    // AltGr symbols on ES: \ | @ # ~ € [ ] { }
+    let altgr_pairs: [(u32, u64); 10] = [
+        ('\\', 0), ('|', 1), ('@', 2), ('#', 3), ('~', 4), (0x20ac, 15), ('[', 23), (']', 24), ('}', 25), ('{', 36)
+    ]
+    for (ch, k) in altgr_pairs {
+        let .Some(s) = stroke_for(.ES, .ISO, ch) else { fail NotFound {} }
+        assert s.key == k && s.altgr && !s.shift
+    }
+
+    // 49th ISO key `< >` sits between shortened Left Shift and Z (left pinky).
+    let .Some(lt) = stroke_for(.ES, .ISO, letter('<')) else { fail NotFound {} }
+    let .Some(gt) = stroke_for(.ES, .ISO, letter('>')) else { fail NotFound {} }
+    assert lt.key == ISO_KEY && !lt.shift && finger_name(lt.key) == "Left pinky"
+    assert gt.key == ISO_KEY && gt.shift && shift_hand(gt.key) is .Right
+    assert reach_text(.ES, .ISO, ISO_KEY) == "Reach down one row from A, then return."
+    // Physical ANSI has no 49th `< >` key under ES.
+    assert stroke_for(.ES, .ANSI, letter('<')) is .None
+    assert stroke_for(.ES, .ANSI, letter('>')) is .None
+}
+
+test "ES dead-key strokes model acute and diaeresis and coach them explicitly" {
+    let acute_pairs: [(u32, str, bool); 6] = [
+        (0xe1, "a", false), (0xe9, "e", false), (0xed, "i", false)
+        (0xf3, "o", false), (0xfa, "u", false), (0xc1, "A", true)
+    ]
+    for (ch, vowel, upper) in acute_pairs {
+        let .Some(s) = stroke_for(.ES, .ISO, ch) else { fail NotFound {} }
+        assert s.dead is .Acute && s.shift == upper && !s.altgr
+        let text = modifier_text(.ES, s)
+        assert text.contains("Press ´ (right pinky), then") && text.contains(vowel)
+    }
+    let .Some(umlaut) = stroke_for(.ES, .ISO, 0xfc) else { fail NotFound {} }
+    assert umlaut.dead is .Diaeresis && !umlaut.shift && base_char(.ES, umlaut.key) == "u"
+    assert modifier_text(.ES, umlaut) == "Press Shift + ´ (¨, right pinky), then u"
+    let .Some(cap_umlaut) = stroke_for(.ES, .ISO, 0xdc) else { fail NotFound {} }
+    assert cap_umlaut.dead is .Diaeresis && cap_umlaut.shift
+    assert modifier_text(.ES, cap_umlaut).contains("Shift + ´ (¨, right pinky)")
+
+    // Live UI Finger Coach on ES + Strict when next char is `é` (index 43 of Spanish phrase 0).
+    let a = sample_for(cachy_kit.Palette {}, .ES, .ISO)
+    assert a.lesson.text[a.position()] == 0xe9
+    assert said(a, "side/coach/hold").contains("right pinky), then e")
+    assert said(a, "side/coach/target/who/key").contains("then E")
+}
+
+test "every lesson can be typed under its accent rule on US, US Intl, and ES ISO" {
+    // Base accents work across US, US Intl, and ES ISO.
+    for layout in [Layout.US, Layout.USIntl, Layout.ES] {
+        let shape = if layout is .ES { Shape.ISO } else { Shape.ANSI }
+        for mode in [Mode.Spanish, Mode.Code, Mode.Shell, Mode.Weak] {
+            for index in 0..40 {
+                let l = make_lesson(mode, index, 0, [], .Base, layout)
+                assert l.text.len() >= 20
+                for c in l.text {
+                    let .Some(s) = stroke_for(layout, shape, Accents.Base.expected(c)) else { fail NotFound {} }
+                    assert layout is .ES || !s.altgr
+                }
+                assert l.notes[l.notes.len() - 1].end == l.text.len()
+            }
+        }
+    }
+    // Strict accents work across US Intl and ES ISO.
+    for layout in [Layout.USIntl, Layout.ES] {
+        let shape = if layout is .ES { Shape.ISO } else { Shape.ANSI }
+        for mode in [Mode.Spanish, Mode.Code, Mode.Shell, Mode.Weak] {
+            for index in 0..40 {
+                let l = make_lesson(mode, index, 0, [], .Strict, layout)
+                assert l.text.len() >= 20
+                for c in l.text {
+                    let .Some(_) = stroke_for(layout, shape, Accents.Strict.expected(c)) else { fail NotFound {} }
+                }
+                assert l.notes[l.notes.len() - 1].end == l.text.len()
+            }
+        }
+    }
+}
+
+test "weak keys rank by damped miss rate, then by latency" {
+    let keys: Vec<KeyStat> = Vec.filled(SLOT_COUNT, KeyStat { hits: 50, misses: 0, ms: 10_000 })
+    assert weak_keys(keys, .US, 3).is_empty()
+    let k = slot_named(.US, "k") ?? 0
+    let q = slot_named(.US, "q") ?? 0
+    let bracket = slot_named(.US, "[") ?? 0
+    keys[k] = KeyStat { hits: 40, misses: 10, ms: 8_000 }
+    keys[bracket] = KeyStat { hits: 10, misses: 10, ms: 2_000 }
+    keys[q] = KeyStat { hits: 50, misses: 0, ms: 30_000 }
+    keys[SPACE_KEY] = KeyStat { hits: 1, misses: 90, ms: 0 }
+    assert weak_keys(keys, .US, 3) == [bracket, k, q]
+}
+
+test "the drill puts a weak stroke in every word across US Intl and ES" {
+    let targets: Vec<u64> = [slot_named(.US, "k") ?? 0, slot_named(.US, "[") ?? 0, slot_named(.US, "(") ?? 0]
+    let words = drill(targets, 7, 30, .Base, .US)
+    assert words.len() == 30
+    for i in 0..words.len() { assert uses_slot(words[i], targets[i % 3], .Base, .US) }
+    assert drill(targets, 7, 30, .Base, .US) == words
+    assert drill(targets, 8, 30, .Base, .US) != words
+    for layout in [Layout.USIntl, Layout.ES] {
+        let all: Vec<u64> = []
+        for i in 0..SLOT_COUNT {
+            let ch = slot_char(layout, i)
+            if ch != 0 && slot_key(i) != SPACE_KEY && !(layout is .USIntl && slot_key(i) == ISO_KEY) { all.push(i) }
+        }
+        for slot in all {
+            for word in drill([slot], slot, 6, .Strict, layout) { assert uses_slot(word, slot, .Strict, layout) }
+        }
+    }
+}
+
+test "a drill started mid-session targets the misses just made" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    let .Some(first) = stroke_for(.US, .ANSI, a.lesson.text[0]) else { fail NotFound {} }
+    a.reduce(.Type(letter('#')), SECOND)
+    a.reduce(.SetMode(.Weak), 2 * SECOND)
+    assert a.misses == 0
+    assert a.note() == "Focus on ${char_name(slot_char(.US, first.slot()))}"
+}
+
+test "wrap keeps every character and never exceeds the column count" {
+    let l = make_lesson(.Code, 0, 600, [], .Base, .US)
+    let at: u64 = 0
+    for line in wrap(l.text, COLUMNS) {
+        assert line.start == at && line.end > line.start && line.end - line.start <= COLUMNS
+        at = line.end
+    }
+    assert at == l.text.len()
+}
+
+test "brightness comes from the surface, never from the JSON key" {
+    assert cachy_kit.decode_palette(roles("dark", "#5ed3e6"))? == cachy_kit.Palette {}
+    // The Noctalia template writes `dark` for light themes such as Washi Paper too.
+    let washi = cachy_kit.decode_palette(roles("dark", "#b83a22").replace("#0d1015", "#f4ecdc"))?
+    assert washi.is_light && noctalia_ui.window_theme(washi) is .Light
+    let odd = cachy_kit.decode_palette(roles("light", "#b83a22"))?
+    assert !odd.is_light && odd.primary == 0xb83a22 && noctalia_ui.window_theme(odd) is .Dark
+    assert cachy_kit.is_light_surface(0xffffff) && !cachy_kit.is_light_surface(0x000000)
+    let bad: Option<cachy_kit.Palette> = try cachy_kit.decode_palette(roles("dark", "orange"))
+    assert bad is .None
+    let empty: Option<cachy_kit.Palette> = try cachy_kit.decode_palette("{}")
+    assert empty is .None
+}
+
+test "the session follows the palette file and keeps its colors when the file disappears" {
+    provide { std.sys.MemFs } {
+        let watch = cachy_kit.ThemeWatch.new("/p.json")
+        let a = App.new(Stats.new(), watch.current, 0)
+        type_right(mut a, 3, SECOND, 1)
+        follow_theme(mut watch, mut a)
+        assert a.palette == cachy_kit.Palette {}
+        std.sys.write_text("/p.json", roles("light", "#b83a22"))?
+        follow_theme(mut watch, mut a)
+        assert a.palette.primary == 0xb83a22
+        std.sys.write_text("/p.json", "{\"light\": {\"mPrim")?
+        follow_theme(mut watch, mut a)
+        assert a.palette.primary == 0xb83a22
+        std.sys.write_text("/p.json", roles("dark", "#112233"))?
+        follow_theme(mut watch, mut a)
+        assert a.palette.primary == 0x112233 && !a.palette.is_light
+        std.sys.Fs.remove("/p.json")?
+        follow_theme(mut watch, mut a)
+        assert a.palette.primary == 0x112233 && a.position() == 3
+    }
+}
+
+test "hyprctl devices -j parser selects main keyboard, falls back to first, and maps US/USIntl/ES" {
+    let multi = """
+    {"keyboards": [
+        {"name": "power-button", "layout": "us", "variant": "", "active_layout_index": 0, "active_keymap": "English (US)", "main": false},
+        {"name": "kanata", "layout": "us,es", "variant": "", "active_layout_index": 1, "active_keymap": "Spanish", "main": true}
+    ]}
+    """
+    assert parse_hyprctl_devices(multi) == .Some(.ES)
+
+    // Spanish must not be misclassified when another configured layout slot has altgr-intl.
+    let mixed_variant_es = """
+    {"keyboards": [
+        {"name": "kanata", "layout": "us,es", "variant": "altgr-intl,", "active_layout_index": 1, "active_keymap": "Spanish", "main": true}
+    ]}
+    """
+    assert parse_hyprctl_devices(mixed_variant_es) == .Some(.ES)
+
+    // Active index 0 with altgr-intl variant -> USIntl.
+    let mixed_variant_intl = """
+    {"keyboards": [
+        {"name": "kanata", "layout": "us,es", "variant": "altgr-intl,", "active_layout_index": 0, "active_keymap": "English (US)", "main": true}
+    ]}
+    """
+    assert parse_hyprctl_devices(mixed_variant_intl) == .Some(.USIntl)
+
+    // Keymap name containing altgr-intl / intl -> USIntl.
+    let keymap_intl = """
+    {"keyboards": [
+        {"name": "kb", "layout": "us", "variant": "", "active_layout_index": 0, "active_keymap": "English (intl., with AltGr dead keys)", "main": true}
+    ]}
+    """
+    assert parse_hyprctl_devices(keymap_intl) == .Some(.USIntl)
+
+    // Plain English (US) -> US.
+    let us_only = """
+    {"keyboards": [
+        {"name": "kanata", "layout": "us,es", "variant": "", "active_layout_index": 0, "active_keymap": "English (US)", "main": true}
+    ]}
+    """
+    assert parse_hyprctl_devices(us_only) == .Some(.US)
+
+    // No main keyboard -> fallback to the first keyboard.
+    let no_main = """
+    {"keyboards": [
+        {"name": "first", "layout": "es", "variant": "", "active_layout_index": 0, "active_keymap": "Spanish", "main": false},
+        {"name": "second", "layout": "us", "variant": "", "active_layout_index": 0, "active_keymap": "English (US)", "main": false}
+    ]}
+    """
+    assert parse_hyprctl_devices(no_main) == .Some(.ES)
+
+    // Unknown layout, empty keyboards, or malformed output -> None (degrades to US).
+    assert parse_hyprctl_devices(r#"{"keyboards": [{"name": "kb", "layout": "fr", "active_keymap": "French", "main": true}]}"#).is_none()
+    assert parse_hyprctl_devices(r#"{"keyboards": []}"#).is_none()
+    assert parse_hyprctl_devices("HYPRLAND_INSTANCE_SIGNATURE not set!").is_none()
+}
+
+priv layer EsHyprctl: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "hyprctl"
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0 }
+            stdout: r#"{"keyboards":[{"name":"kanata","layout":"us,es","variant":"","active_layout_index":1,"active_keymap":"Spanish","main":true}]}"#
+            stderr: ""
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig; fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+priv layer BrokenHyprctl: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = cmd
+        fail std.sys.io(std.sys.IoKind.NotFound, "hyprctl missing")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig; fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+test "follow_layout tracks Hyprland in Auto mode, ignores manual override, and degrades cleanly" {
+    provide { EsHyprctl, std.sys.Env.Empty } {
+        let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+        assert a.stats.layout_pref is .Auto && a.active_layout() is .US
+        follow_layout(mut a)
+        assert a.active_layout() is .ES && a.layout_chip_label() == "Auto · ES"
+        a.reduce(.SetLayoutPref(.Manual(.USIntl)), 0)
+        assert a.active_layout() is .USIntl && a.layout_chip_label() == "US Intl"
+        follow_layout(mut a)
+        assert a.active_layout() is .USIntl
+    }
+    provide { BrokenHyprctl, std.sys.Env.Empty } {
+        let b = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+        follow_layout(mut b)
+        assert b.active_layout() is .US && b.layout_chip_label() == "Auto · US"
+    }
+}
+
+test "per-layout stats isolate US, US Intl, and ES and persist layout_pref and shape" {
+    provide { std.sys.MemFs } {
+        let path = "/home/u/.local/state/blood-type/stats.json"
+        assert load_stats(path)?.history.is_empty()
+        let s = Stats.new()
+        s.layout_pref = .Manual(.ES)
+        s.shape = .ISO
+        let us_sess: Vec<KeyStat> = Vec.filled(SLOT_COUNT, KeyStat {})
+        let bs = slot_named(.US, "\\") ?? 0
+        us_sess[bs] = KeyStat { hits: 4, misses: 2, ms: 900 }
+        s.record(.US, us_sess, Outcome { mode: "Code", goal: "30s", wpm: 61, accuracy: 96, at: 1_798_600_000 })
+
+        let es_sess: Vec<KeyStat> = Vec.filled(SLOT_COUNT, KeyStat {})
+        let enie = slot_named(.ES, "ñ") ?? 0
+        let acute_a = slot_named(.ES, "á") ?? 0
+        let umlaut_u = slot_named(.ES, "ü") ?? 0
+        let es_lt = slot_named(.ES, "<") ?? 0
+        es_sess[enie] = KeyStat { hits: 10, misses: 5, ms: 2_000 }
+        es_sess[acute_a] = KeyStat { hits: 8, misses: 4, ms: 1_600 }
+        es_sess[umlaut_u] = KeyStat { hits: 3, misses: 3, ms: 900 }
+        es_sess[es_lt] = KeyStat { hits: 6, misses: 2, ms: 1_100 }
+        s.record(.ES, es_sess, Outcome { mode: "Spanish", goal: "Phrase", wpm: 54, accuracy: 91, at: 1_798_600_100 })
+
+        // US and ES never pollute each other.
+        assert s.keys_for(.US)[bs].misses == 2 && s.keys_for(.ES)[bs].misses == 0
+        assert s.keys_for(.ES)[enie].misses == 5 && s.keys_for(.US)[enie].misses == 0
+
+        save_stats(path, s)?
+        let back = load_stats(path)?
+        assert back.layout_pref == .Manual(.ES) && back.shape == .ISO
+        assert back.us_keys == s.us_keys && back.es_keys == s.es_keys && back.us_intl_keys == s.us_intl_keys
+        assert back.history == s.history
+        assert !std.sys.Fs.exists("$path.tmp")?
+
+        std.sys.write_text(path, "{broken")?
+        assert load_stats(path)?.history.is_empty()
+        assert std.sys.Fs.read_text("$path.bak")? == "{broken"
+    }
+}
+
+test "legacy v2 stats migrate flat keys into US, keep Español mode, and default Auto/ANSI" {
+    let legacy = """
+    {
+      "version": 2,
+      "keys": [
+        {"key": "[", "hits": 40, "misses": 12, "ms": 6000},
+        {"key": "ñ", "hits": 15, "misses": 5, "ms": 3000}
+      ],
+      "history": [
+        {"mode": "Español", "goal": "Phrase", "wpm": 58, "accuracy": 94, "at": 1700000000}
+      ]
+    }
+    """
+    let s = parse_stats(legacy)?
+    assert s.layout_pref is .Auto && s.shape is .ANSI
+    let us_bracket = slot_named(.US, "[") ?? 0
+    assert s.keys_for(.US)[us_bracket] == KeyStat { hits: 40, misses: 12, ms: 6000 }
+    let intl_enie = slot_named(.USIntl, "ñ") ?? 0
+    assert s.keys_for(.USIntl)[intl_enie] == KeyStat { hits: 15, misses: 5, ms: 3000 }
+    assert s.keys_for(.ES)[us_bracket].attempts() == 0
+    assert s.history.len() == 1 && s.history[0].mode == "Español"
+}
+
+test "rewriting a position after Backspace earns nothing" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    type_right(mut a, 5, SECOND, 100_000_000)
+    let before = a.session.clone()
+    for _ in 0..10 {
+        a.reduce(.Erase, 2 * SECOND)
+        type_right(mut a, 1, 2 * SECOND, 1)
+    }
+    assert a.position() == 5 && a.hits == 5 && a.streak == 5 && a.best_streak == 5
+    assert a.session == before
+    // A slip while correcting is still a wrong keystroke.
+    a.reduce(.Erase, 3 * SECOND)
+    a.reduce(.Type(letter('#')), 3 * SECOND)
+    assert a.hits == 5 && a.misses == 1 && a.streak == 0
+    a.reduce(.Erase, 3 * SECOND)
+    type_right(mut a, 2, 3 * SECOND, 1)
+    assert a.hits == 6 && a.streak == 1 && accuracy(a.hits, a.misses) == 86
+}
+
+test "a wrong character stays readable until the next key" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    type_right(mut a, 2, SECOND, 100_000_000)
+    assert a.lesson.text[2] == ' ' && a.slip() is .None
+    a.reduce(.Type(letter('x')), 2 * SECOND)
+    assert a.slip() == .Some(letter('x')) && a.typed[2] == letter('x')
+    assert said(a, "main/work/typing/foot/slip").starts_with("You typed x instead of ???.")
+    a.reduce(.Erase, 2 * SECOND)
+    assert a.slip() is .None
+    a.reduce(.Type(' '), 2 * SECOND)
+    a.reduce(.Type(' '), 2 * SECOND)
+    assert a.slip() == .Some(letter(' '))
+    assert said(a, "main/work/typing/foot/slip").starts_with("You typed ??? instead of l.")
+}
+
+test "a clock that steps back neither traps nor ends the session" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    a.reduce(.SetGoal(.Seconds15), 0)
+    type_right(mut a, 3, 50 * SECOND, 100_000_000)
+    a.reduce(.Tick, 10 * SECOND)
+    type_right(mut a, 1, 10 * SECOND, 1)
+    assert a.is_running() && a.position() == 4 && a.elapsed_ns() == 0 && a.wpm() == 0
+}
+
+test "code notes come from their own entry" {
+    for mode in [Mode.Spanish, Mode.Code, Mode.Shell] {
+        for entry in entries(mode, .Strict) {
+            let parts = entry.split("§")
+            assert parts.len() >= 2 && !parts[1].is_empty()
+        }
+    }
+    let rust = entries(.Code, .Base)[7]
+    assert rust.starts_with("if let Some(name)") && rust.ends_with("§Rust · if let")
+    let l = make_lesson(.Code, 7, 0, [], .Base, .US)
+    assert l.notes[0].text == "Rust · if let"
+}
+
+test "plain US with Spanish Strict hints to switch to ES or US Intl, while US Intl coaches AltGr" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 1)
+    assert a.accents is .Base && a.lesson.text[2] == 0xf1
+    assert a.note() == "Commas"
+    type_right(mut a, 3, SECOND, 1)
+    assert a.misses == 0
+    a.reduce(.SetAccents(.Strict), SECOND)
+    assert a.position() == 0 && a.note() == "Commas and ñ"
+    assert said(a, "main/work/typing/foot/hint").contains("Switch layout to ES or US Intl for strict accents")
+    type_right(mut a, 2, SECOND, 1)
+    // On plain US, `ñ` has no direct key and Finger Coach points to ES or US Intl.
+    assert a.next_stroke() is .None
+    assert said(a, "side/coach/layout").contains("Switch layout to ES or US Intl for strict accents")
+
+    // Switching to US Intl unlocks AltGr coaching.
+    a.reduce(.SetLayoutPref(.Manual(.USIntl)), SECOND)
+    let .Some(s) = a.next_stroke() else { fail NotFound {} }
+    assert s.altgr && !s.shift && base_char(.USIntl, s.key) == "n"
+    assert said(a, "side/coach/hold").contains("AltGr with your right thumb") && said(a, "side/coach/layout").contains("altgr-intl")
+    a.reduce(.Type(letter('n')), SECOND)
+    assert a.misses == 1 && a.session[s.slot()].misses == 1
+    a.reduce(.Erase, SECOND)
+    a.reduce(.Type(0xf1), SECOND)
+    assert a.is_right(2)
+    let .Some(open) = stroke_for(.USIntl, .ANSI, 0xbf) else { fail NotFound {} }
+    assert open.altgr && !open.shift && base_char(.USIntl, open.key) == "/"
+    let .Some(bang) = stroke_for(.USIntl, .ANSI, 0xa1) else { fail NotFound {} }
+    assert bang.altgr && bang.shift && base_char(.USIntl, bang.key) == "1"
+}
+
+test "each layer of a key has its own counters and drill" {
+    let bracket = slot_named(.US, "[") ?? 0
+    let brace = slot_named(.US, "{") ?? 0
+    let nine = slot_named(.US, "9") ?? 0
+    let paren = slot_named(.US, "(") ?? 0
+    assert bracket != brace && slot_key(bracket) == slot_key(brace)
+    assert nine != paren && slot_key(nine) == slot_key(paren)
+    let keys: Vec<KeyStat> = Vec.filled(SLOT_COUNT, KeyStat { hits: 50, misses: 0, ms: 10_000 })
+    keys[brace] = KeyStat { hits: 10, misses: 10, ms: 2_000 }
+    keys[paren] = KeyStat { hits: 40, misses: 10, ms: 8_000 }
+    assert weak_keys(keys, .US, 3) == [brace, paren]
+    assert key_total(keys, slot_key(brace)).misses == 10
+    for word in drill([brace], 3, 20, .Base, .US) { assert word.contains("{") }
+    for layout in [Layout.USIntl, Layout.ES] {
+        for i in 0..SLOT_COUNT {
+            let ch = slot_char(layout, i)
+            if ch != 0 && i != SPACE_KEY + KEY_COUNT && !(layout is .USIntl && slot_key(i) == ISO_KEY) {
+                assert slot_named(layout, std.text.from_scalar(ch)) == .Some(i)
+            }
+        }
+    }
+}
+
+test "a drill never mixes prose words with code tokens" {
+    let k = slot_named(.US, "k") ?? 0
+    let brace = slot_named(.US, "{") ?? 0
+    assert is_prose_drill([k], .US) && !is_prose_drill([k, brace], .US) && !is_prose_drill([ESC_SLOT], .US)
+    for word in drill([k, slot_named(.US, "Q") ?? 0], 5, 60, .Base, .US) {
+        for c in word.chars() {
+            let scalar: u32 = c
+            let .Some(s) = stroke_for(.US, .ANSI, fold(scalar)) else { fail NotFound {} }
+            assert is_letter(.US, s.key)
+        }
+    }
+    let prose: Vec<str> = ["quick", "keep", "knife", "kayak", "market", "whisky", "pocket"]
+    for word in drill([k, brace], 5, 60, .Base, .US) { assert !prose.contains(word) }
+    // On ES, `}` (AltGr+ç) and `€` (AltGr+e) are symbols, not prose letters.
+    let es_rbrace = slot_named(.ES, "}") ?? 0
+    assert !is_prose_drill([es_rbrace], .ES)
+}
+
+test "Escape is a real key in Vim lessons and lights its cap" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    a.reduce(.Type(ESC), SECOND)
+    assert a.position() == 0 && a.misses == 0
+    a.index = 1
+    a.reduce(.SetMode(.Shell), 0)
+    let now = SECOND
+    let found = false
+    for _ in 0..a.lesson.text.len() {
+        if a.done { break }
+        let ch = a.lesson.text[a.position()]
+        if ch == ESC {
+            found = true
+            let .Some(s) = a.next_stroke() else { fail NotFound {} }
+            assert s.key == ESC_KEY && finger_name(s.key) == "Left pinky"
+            press_key(mut a, .Escape, ui.Mods {}, now)
+            assert a.misses == 0
+        } else {
+            a.reduce(.Type(ch), now)
+        }
+        now += 1
+    }
+    assert found && a.done
+    assert a.stats.keys_for(.US)[ESC_SLOT].hits > 0
+}
+
+test "Ctrl+Enter skips to the next phrase in the middle of one" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    let old = a.lesson.text.clone()
+    type_right(mut a, 12, SECOND, 1)
+    assert said(a, "main/work/typing/foot/skip").contains("Skip phrase (Ctrl+Enter)")
+    press_key(mut a, .Enter, ui.Mods {}, 2 * SECOND)
+    assert a.position() == 12
+    press_key(mut a, .Enter, ui.Mods { cmd: true }, 2 * SECOND)
+    assert a.position() == 0 && a.index == 1 && a.lesson.text != old
+    assert !a.unsaved && a.stats.history.is_empty()
+}
+
+test "an unreadable stats file starts in memory and is never overwritten" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // A directory in place of the file makes the read fail without touching permissions.
+        std.sys.Fs.make_dir_all("/s/stats.json")?
+        let got = open_stats("/s/stats.json")
+        assert !got.readable && got.stats.history.is_empty()
+        let a = App.new(move got.stats, cachy_kit.Palette {}, 0)
+        a.memory_only = true
+        a.store_notice = "Could not read your history."
+        assert said(a, "side/weak/store").contains("Could not read your history.")
+        type_right(mut a, a.lesson.text.len(), SECOND, 100_000_000)
+        assert a.unsaved
+        persist(mut a, "/s/other.json")
+        assert !a.unsaved && a.stats.history.len() == 1 && !std.sys.Fs.exists("/s/other.json")?
+        assert open_stats("/s/none.json").readable
+    }
+}
+
+test "wiping the history needs a confirmation, reaches the store, and keeps layout/shape prefs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let path = "/s/stats.json"
+        let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+        a.reduce(.SetLayoutPref(.Manual(.ES)), 0)
+        a.reduce(.SetShape(.ISO), 0)
+        type_right(mut a, a.lesson.text.len(), SECOND, 100_000_000)
+        persist(mut a, path)
+        assert load_stats(path)?.history.len() == 1
+        a.reduce(.Wipe, 0)
+        assert !a.wiped && a.stats.history.len() == 1
+        a.reduce(.AskWipe, 0)
+        assert a.confirming_wipe && said(a, "side/weak/wipe/confirm").contains("Clear all")
+        press_key(mut a, .Escape, ui.Mods {}, 0)
+        assert !a.confirming_wipe
+        a.reduce(.AskWipe, 0)
+        a.reduce(.Tick, 0)
+        a.reduce(.Wipe, 0)
+        assert a.wiped && !a.done && a.stats.history.is_empty()
+        persist(mut a, path)
+        assert !a.wiped
+        let back = load_stats(path)?
+        assert back.history.is_empty() && back.es_keys == Stats.new().es_keys
+        assert back.layout_pref == .Manual(.ES) && back.shape == .ISO
+        type_right(mut a, 3, SECOND, 1)
+        a.reduce(.AskWipe, SECOND)
+        assert !a.confirming_wipe
+    }
+}
+
+test "the ring finger color stays away from the error color" {
+    let p = cachy_kit.Palette {}
+    let ring = finger_color(p, .Ring)
+    let error = ui.Color.from_rgb(p.error, 1.0)
+    // Red leads in the error color and blue leads in the ring color.
+    assert ring.b > ring.r * 1.5 && error.r > error.b * 1.5
+}
+
+test "typed keys reach the session through the window bindings" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    a.reduce(.SetMode(.Code), 0)
+    let w = ui.Scene.open<Msg>(SCENE_NODES, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(a, mut sh, ui.OutlineText {}, draw)
+    let now = SECOND
+    for i in 0..45 {
+        let c = a.lesson.text[i]
+        let .Some(s) = stroke_for(.US, .ANSI, c) else { fail NotFound {} }
+        let key: ui.KeyIn = if c == ' ' { .Space } else { .Char { ch: c } }
+        now += 100_000_000
+        w.input_with(mut a, ui.Input.Key { key, mods: ui.Mods { shift: s.shift } }, draw) { mut a, move msg, move cmds =>
+            a.reduce(msg, now)
+            cmds
+        }
+        let _ = w.step_outline_with(a, mut sh, ui.OutlineText {}, draw)
+    }
+    assert a.position() == 45 && a.misses == 0
+    w.input_with(mut a, ui.Input.Key { key: .Char { ch: 'r' }, mods: ui.Mods { cmd: true } }, draw) { mut a, move msg, move cmds =>
+        a.reduce(msg, now)
+        cmds
+    }
+    assert a.position() == 0
+}
+
+test "the screenshot sample matches its advertised numbers" {
+    let a = sample(cachy_kit.Palette {})
+    assert a.wpm() == 68 && a.streak == 14 && a.misses == 2
+    assert accuracy(a.hits, a.misses) == 95
+    assert a.position() * 100 / a.lesson.text.len() == 41
+    let .Some(s) = a.next_stroke() else { fail NotFound {} }
+    assert s.shift
+    assert !a.done && !a.unsaved
+    assert weak_keys(a.live_keys(), .US, 3).len() == 3
+}
+
+test "figures, coaching and summary read as English" {
+    let a = sample(cachy_kit.Palette {})
+    assert said(a, "main/work/strip/wpm/unit").contains("WPM")
+    assert said(a, "main/work/strip/accuracy/unit").contains("(2 mistakes)")
+    assert said(a, "main/work/strip/streak/unit").contains("streak")
+    assert said(a, "main/work/strip/time/value").contains("7.2")
+    assert said(a, "main/work/typing/head/count").contains("43 of 104")
+    assert said(a, "side/coach/title/heading").contains("Finger coach")
+    assert said(a, "side/coach/target/who/finger").contains("Right ring finger")
+    assert said(a, "side/coach/hold").contains("Hold left Shift with your left pinky")
+    assert said(a, "side/coach/reach").contains("Reach down one row from L, then return.")
+    a.reduce(.Restart, 0)
+    assert said(a, "side/weak/practice").contains("Practice weak keys")
+    assert said(a, "side/weak/ask").contains("Clear history")
+    assert said(a, "side/weak/recent/title/label").contains("Last sessions")
+    let b = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    type_right(mut b, b.lesson.text.len(), SECOND, 100_000_000)
+    assert said(b, "main/work/typing/summary/title").contains("WPM at 100% accuracy")
+    let short = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    short.reduce(.SetGoal(.Seconds15), 0)
+    type_right(mut short, 1, SECOND, 1)
+    assert said(short, "main/work/typing/head/count").contains("1 character")
+    assert said(short, "main/work/strip/time/unit").contains("s left")
+    short.reduce(.Tick, 20 * SECOND)
+    assert said(short, "main/work/typing/summary/verdict").contains("Session too short to save.")
+}
+
+test "the accent toggle and its notice explain Base and Strict" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    a.reduce(.SetLayoutPref(.Manual(.USIntl)), 0)
+    assert said(a, "main/work/strip/accents/label").contains("Accents:")
+    assert Accents.Base.label() == "Base" && Accents.Strict.label() == "Strict"
+    assert said(a, "main/work/typing/foot/hint").contains("Base mode ignores accents")
+    a.reduce(.SetAccents(.Strict), 0)
+    assert said(a, "main/work/typing/foot/hint").contains("Strict mode: accents")
+    let modes: [(Mode, str); 4] = [(.Spanish, "Spanish"), (.Code, "Code"), (.Shell, "Vim & Shell"), (.Weak, "Weak keys")]
+    for (mode, label) in modes { assert mode.label() == label }
+    assert Goal.Seconds15.label() == "15s" && Goal.Seconds30.label() == "30s" && Goal.Phrase.label() == "Phrase"
+}
+
+test "Ctrl+1..4 switch modes under both cmd and ctrl modifiers" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+        press_key(mut a, .Char { ch: '2' }, mods, SECOND)
+        assert a.mode is .Code
+        press_key(mut a, .Char { ch: '3' }, mods, SECOND)
+        assert a.mode is .Shell
+        press_key(mut a, .Char { ch: '4' }, mods, SECOND)
+        assert a.mode is .Weak
+        press_key(mut a, .Char { ch: '1' }, mods, SECOND)
+        assert a.mode is .Spanish
+    }
+}
+
+test "Ctrl+5..7 switch duration under both cmd and ctrl modifiers" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+        press_key(mut a, .Char { ch: '5' }, mods, SECOND)
+        assert a.goal is .Seconds15 && a.lesson.text.len() >= 300
+        press_key(mut a, .Char { ch: '6' }, mods, SECOND)
+        assert a.goal is .Seconds30 && a.lesson.text.len() >= 600
+        press_key(mut a, .Char { ch: '7' }, mods, SECOND)
+        assert a.goal is .Phrase
+    }
+}
+
+test "Ctrl+L cycles layouts, Ctrl+K toggles shape, and both persist via prefs_dirty" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+        assert a.stats.layout_pref is .Auto && a.shape() is .ANSI
+        assert page_said(a, "header/input/layout").contains("Layout: Auto")
+        assert page_said(a, "header/input/shape").contains("Shape: ANSI")
+
+        press_key(mut a, .Char { ch: 'l' }, ui.Mods { cmd: true }, SECOND)
+        assert a.stats.layout_pref == .Manual(.US) && a.prefs_dirty
+        press_key(mut a, .Char { ch: 'l' }, ui.Mods { ctrl: true }, SECOND)
+        assert a.stats.layout_pref == .Manual(.USIntl)
+        press_key(mut a, .Char { ch: 'l' }, ui.Mods { cmd: true }, SECOND)
+        assert a.stats.layout_pref == .Manual(.ES)
+        assert page_said(a, "header/input/layout").contains("Layout: ES")
+        press_key(mut a, .Char { ch: 'l' }, ui.Mods { ctrl: true }, SECOND)
+        assert a.stats.layout_pref is .Auto
+
+        press_key(mut a, .Char { ch: 'k' }, ui.Mods { cmd: true }, SECOND)
+        assert a.shape() is .ISO && a.prefs_dirty
+        assert page_said(a, "header/input/shape").contains("Shape: ISO")
+        persist(mut a, "/s/stats.json")
+        assert !a.prefs_dirty
+        let back = load_stats("/s/stats.json")?
+        assert back.shape is .ISO && back.layout_pref is .Auto
+
+        press_key(mut a, .Char { ch: 'k' }, ui.Mods { ctrl: true }, SECOND)
+        assert a.shape() is .ANSI
+    }
+}
+
+test "Ctrl+T toggles accents and Ctrl+R and Ctrl+Enter work under both modifiers" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    assert a.accents is .Base
+    press_key(mut a, .Char { ch: 't' }, ui.Mods { cmd: true }, SECOND)
+    assert a.accents is .Strict
+    press_key(mut a, .Char { ch: 't' }, ui.Mods { ctrl: true }, SECOND)
+    assert a.accents is .Base
+    // In Code mode Ctrl+T still toggles the preference without dropping typed progress.
+    a.reduce(.SetMode(.Code), SECOND)
+    type_right(mut a, 6, SECOND, 100_000_000)
+    press_key(mut a, .Char { ch: 't' }, ui.Mods { ctrl: true }, 2 * SECOND)
+    assert a.accents is .Strict && a.position() == 6
+    // Ctrl+R restarts under both modifiers.
+    press_key(mut a, .Char { ch: 'r' }, ui.Mods { ctrl: true }, 2 * SECOND)
+    assert a.position() == 0 && !a.is_running()
+    type_right(mut a, 4, 3 * SECOND, 100_000_000)
+    press_key(mut a, .Char { ch: 'r' }, ui.Mods { cmd: true }, 4 * SECOND)
+    assert a.position() == 0
+    // Ctrl+Enter skips phrase under ctrl as well as cmd.
+    let before = a.index
+    press_key(mut a, .Enter, ui.Mods { ctrl: true }, 5 * SECOND)
+    assert a.index == before + 1
+}
+
+test "Ctrl+Q requests quit under both cmd and ctrl modifiers" {
+    for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+        let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+        type_right(mut a, 3, SECOND, 100_000_000)
+        let quit = press_key_quit(mut a, .Char { ch: 'q' }, mods, 2 * SECOND)
+        assert quit && a.quitting
+    }
+}
+
+test "Escape cancels wipe, scores Vim Escape, resets while typing and quits when idle or done" {
+    // Idle closes cleanly.
+    let idle = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    assert press_key_quit(mut idle, .Escape, ui.Mods {}, SECOND) && idle.quitting
+
+    // Confirming wipe cancels confirmation without quitting.
+    let wipe = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    wipe.reduce(.AskWipe, 0)
+    assert wipe.confirming_wipe
+    assert !press_key_quit(mut wipe, .Escape, ui.Mods {}, SECOND) && !wipe.confirming_wipe && !wipe.quitting
+
+    // Typing resets the exercise first; a second Escape while idle quits.
+    let active = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    type_right(mut active, 5, SECOND, 100_000_000)
+    assert active.is_running()
+    assert !press_key_quit(mut active, .Escape, ui.Mods {}, 2 * SECOND)
+    assert active.position() == 0 && !active.is_running() && !active.quitting
+    assert press_key_quit(mut active, .Escape, ui.Mods {}, 3 * SECOND) && active.quitting
+
+    // Finished session closes on Escape.
+    let finished = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    type_right(mut finished, finished.lesson.text.len(), SECOND, 100_000_000)
+    assert finished.done
+    assert press_key_quit(mut finished, .Escape, ui.Mods {}, 5 * SECOND) && finished.quitting
+
+    // Vim & Shell lesson expecting literal Escape scores it instead of resetting or quitting.
+    let vim = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    vim.index = 1
+    vim.reduce(.SetMode(.Shell), 0)
+    let now = SECOND
+    while !vim.done && !vim.expects_escape() {
+        vim.reduce(.Type(vim.lesson.text[vim.position()]), now)
+        now += 1
+    }
+    assert vim.expects_escape()
+    let pos_before = vim.position()
+    assert !press_key_quit(mut vim, .Escape, ui.Mods {}, now)
+    assert !vim.quitting && vim.misses == 0 && vim.position() == pos_before + 1
+    assert vim.live_keys()[ESC_SLOT].hits >= 1
+}
+
+test "plain letters j, k, l, q, r, t and digits 1..7 type normally without triggering shortcuts" {
+    let a = App.new(Stats.new(), cachy_kit.Palette {}, 0)
+    a.reduce(.SetMode(.Code), 0)
+    let keys: [u8; 13] = ['j', 'k', 'l', 'q', 'r', 't', '1', '2', '3', '4', '5', '6', '7']
+    let now = SECOND
+    for i in 0..keys.len() {
+        let c = letter(keys[i])
+        let quit = press_key_quit(mut a, .Char { ch: c }, ui.Mods {}, now)
+        assert !quit && !a.quitting
+        assert a.mode is .Code && a.goal is .Phrase && a.accents is .Base
+        assert a.stats.layout_pref is .Auto && a.shape() is .ANSI
+        assert a.position() == i + 1 && a.typed[i] == c
+        now += 100_000_000
+    }
+    // Alt+* and Ctrl+G stay unbound to avoid Hyprland and Zellij collisions.
+    let pos = a.position()
+    assert !press_key_quit(mut a, .Char { ch: '1' }, ui.Mods { opt: true }, now)
+    assert !press_key_quit(mut a, .Char { ch: 'q' }, ui.Mods { opt: true }, now)
+    assert !press_key_quit(mut a, .Char { ch: 'g' }, ui.Mods { cmd: true }, now)
+    assert !press_key_quit(mut a, .Char { ch: 'g' }, ui.Mods { ctrl: true }, now)
+    assert a.mode is .Code && !a.quitting && a.position() == pos
+}
+
+test "the command line reads --toggle, --window, --screenshot, --layout, --shape and --help" {
+    assert parse_cli([]) == .Some(Cli {})
+    assert parse_cli(["--toggle"]) == .Some(Cli { toggle: true })
+    assert parse_cli(["--window"]) == .Some(Cli {})
+    assert parse_cli(["--window", "--toggle"]) == .Some(Cli { toggle: true })
+    assert parse_cli(["--screenshot", "/tmp/a.png"]) == .Some(Cli { screenshot: .Some("/tmp/a.png") })
+    assert parse_cli(["--screenshot", "/tmp/es.png", "--layout", "es", "--shape", "iso"]) == .Some(Cli {
+        screenshot: .Some("/tmp/es.png")
+        layout: .Some(.Manual(.ES))
+        shape: .Some(.ISO)
+    })
+    assert parse_cli(["--layout", "us-intl", "--shape", "ansi"]) == .Some(Cli {
+        layout: .Some(.Manual(.USIntl))
+        shape: .Some(.ANSI)
+    })
+    assert parse_cli(["--layout", "auto"]) == .Some(Cli { layout: .Some(.Auto) })
+    assert parse_cli(["--help"]) == .Some(Cli { help: true }) && parse_cli(["-h"]) == parse_cli(["--help"])
+    assert parse_cli(["--screenshot"]).is_none() && parse_cli(["--screenshot", ""]).is_none()
+    assert parse_cli(["--screenshot", "--toggle"]).is_none()
+    assert parse_cli(["--layout"]).is_none() && parse_cli(["--layout", "fr"]).is_none()
+    assert parse_cli(["--shape"]).is_none() && parse_cli(["--shape", "jis"]).is_none()
+    assert parse_cli(["--togle"]).is_none() && parse_cli(["a.png"]).is_none()
+}
+
+test "a second launch finds the first instance and the lock is free after closing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-type")?
+        defer tmp.close_quiet()
+        let base = tmp.path().clone()
+        let .Owned(lock) = cachy_kit.acquire(base, APP, true)? else { fail NotFound {} }
+        assert std.sys.Fs.exists("$base/blood-suite-blood-type.pid")?
+        assert cachy_kit.acquire(base, APP, false)? is .AlreadyRunning
+        lock.release()
+        let .Owned(again) = cachy_kit.acquire(base, APP, false)? else { fail NotFound {} }
+        again.release()
+        assert !std.sys.Fs.exists("$base/blood-suite-blood-type.pid")?
+    }
+}
+
+test "the history lives in the XDG state folder" {
+    provide { std.sys.Env.Test } {
+        assert stats_path().is_none()
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        assert stats_path() == .Some("/home/ana/.local/state/blood-type/stats.json")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/data/state")
+        assert stats_path() == .Some("/data/state/blood-type/stats.json")
+    }
+}

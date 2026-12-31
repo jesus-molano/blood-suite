@@ -1,0 +1,241 @@
+/// Shared pieces of the panel, painted with the live Noctalia palette.
+///
+/// `mPrimary` marks what is selected and nothing else: the rail beside the selected row and the
+/// rule under the chosen option. Levels and switches use `mOnSurface`, because some themes, such as
+/// Sumi Ink, have a primary close to `mError`.
+namespace cachy_cockpit
+
+const ICON_COL: f32 = 20.0
+const RAIL_W: f32 = 2.0
+const ROW_GAP: f32 = 8.0
+const THUMB: f32 = 12.0
+const ICON_BUTTON: f32 = 26.0
+
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+fn wash(base: u32, tint: u32, amount: f32) -> ui.Color { ink(cachy_kit.blend_rgb(base, tint, amount)) }
+
+fn write(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(rgb)) })
+    v.text_box(key, text, .Hug, .Hug, st)
+}
+
+/// Digits lined up on their right edge.
+fn write_number(mut v: ui.View<Msg>, key: str, text: str, size: f32, rgb: u32, w: f32) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, noctalia_ui.FACE_DIGITS, .Right), color: .Some(ink(rgb)) })
+    v.text_box(key, text, .Fixed(w), .Hug, st)
+}
+
+/// An icon centered in a fixed column, so uneven glyphs still line up. The text beside it already
+/// says what it means.
+fn icon(mut v: ui.View<Msg>, key: str, glyph: str, size: f32, rgb: u32, w: f32 = ICON_COL) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, noctalia_ui.FACE_ICON, .Center), color: .Some(ink(rgb)) })
+    v.text_box(key, glyph, .Fixed(w), .Hug, st)
+    v.decorative()
+}
+
+fn hairline(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str) {
+    let st = v.style(ui.Style.plain().with_bg(wash(p.surface, p.outline, 0.38)).with_corners(.Sharp))
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+    v.decorative()
+}
+
+/// A button that is only an icon. `label` is its accessible name.
+fn icon_button(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, glyph: str, label: str, rgb: u32, msg: Msg) {
+    let st = v.style(ui.Style {
+        hover_bg: .Some(wash(p.hover, p.on_surface, 0.10))
+        pressed_bg: .Some(wash(p.hover, p.on_surface, 0.18))
+        radius: 6.0
+        focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { w: .Fixed(ICON_BUTTON), h: .Fixed(ICON_BUTTON), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe_label(label)
+        icon(mut v, "icon", glyph, 14.0, rgb)
+    }
+}
+
+/// What a text button shows, and the fuller name a screen reader gets.
+struct ButtonText { glyph: str, text: str, label: str }
+
+/// A button for the few actions an icon cannot name.
+fn text_button(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, b: ButtonText, msg: Msg) {
+    let st = v.style(ui.Style {
+        border: .Some(wash(p.surface, p.outline, 0.7))
+        border_w: 1.0
+        hover_bg: .Some(ink(p.hover))
+        pressed_bg: .Some(wash(p.hover, p.on_surface, 0.12))
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 0.0)
+        focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(22.0), gap: 5.0, align: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe_label(b.label)
+        icon(mut v, "icon", b.glyph, 12.0, p.on_surface_variant, 14.0)
+        write(mut v, "text", b.text, 11.5, noctalia_ui.FACE_STRONG, p.on_surface)
+    }
+}
+
+/// A row that can be selected: the rail, and whatever `body` puts beside it. Every row of the panel
+/// goes through here, so all of them share the same columns.
+fn list_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, h: f32, selected: bool, label: str, msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { wash(p.surface, p.hover, 0.65) } else { ink(p.surface) })
+        hover_bg: .Some(wash(p.surface, p.hover, if selected { 0.85 } else { 0.45 }))
+        radius: 6.0
+        pad: ui.Insets { right: 6.0 }
+        focus_for: v.scope_id().child(key)
+    })
+    let rail = v.style(ui.Style { bg: .Some(if selected { ink(p.primary) } else { ui.Color.clear() }), corners: .Capsule })
+    v.row(key, ui.Box { h: .Fixed(h), gap: ROW_GAP, align: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe_label(label)
+        if selected { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+        v.rect("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fixed(h - 10.0), style: rail })
+        v.decorative()
+        body(mut v)
+    }
+}
+
+/// Number and name of a section, and a short remark on the right.
+fn section_title(mut v: ui.View<Msg>, p: cachy_kit.Palette, x: Section, active: bool, remark: str) {
+    v.row("title", ui.Box { h: .Fixed(28.0), gap: ROW_GAP, align: .Center, pad: ui.Insets { left: RAIL_W + ROW_GAP, right: 6.0 } }) { mut v =>
+        let digit = v.style(ui.Style { font: ui.Font.aligned(11.5, noctalia_ui.FACE_DIGITS, .Center), color: .Some(ink(if active { p.on_surface } else { p.on_surface_variant })) })
+        v.text_box("digit", "${x.index()}", .Fixed(ICON_COL), .Hug, digit)
+        v.decorative()
+        write(mut v, "name", x.title(), 13.0, noctalia_ui.FACE_TITLE, if active { p.on_surface } else { p.on_surface_variant })
+        v.describe_heading()
+        v.space()
+        if !remark.is_empty() { write(mut v, "remark", remark, 11.0, noctalia_ui.FACE_BODY, p.on_surface_variant) }
+    }
+}
+
+/// A line of plain text under the text column of the rows.
+fn note(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, glyph: str, text: str, bad: bool) {
+    v.row(key, ui.Box { h: .Fixed(28.0), gap: ROW_GAP, align: .Center, pad: ui.Insets { left: RAIL_W + ROW_GAP } }) { mut v =>
+        icon(mut v, "icon", if bad { noctalia_ui.ICON_WARNING } else { glyph }, 13.0, if bad { p.error } else { p.on_surface_variant })
+        write(mut v, "text", text, 12.5, noctalia_ui.FACE_BODY, if bad { p.error } else { p.on_surface_variant })
+    }
+}
+
+/// What a section shows before it has anything to list. Answers whether it drew something.
+fn load_note(mut v: ui.View<Msg>, p: cachy_kit.Palette, load: Load) -> bool {
+    match load {
+        .Pending => note(mut v, p, "load", noctalia_ui.ICON_HISTORY, "Loading…", false)
+        .Failed(why) => note(mut v, p, "load", noctalia_ui.ICON_WARNING, why, true)
+        .Ready => return false
+    }
+    true
+}
+
+@derive(Copy, Eq)
+enum Tone {
+    /// The output in use, the one thing the panel wants seen first.
+    Main
+    Plain
+    Muted
+}
+
+/// Volume in Noctalia tokens. `ui.kit.slider` always fills with the kit's own red. The keyboard
+/// moves it from the row it belongs to, so it takes no keys of its own.
+fn volume_slider(mut v: ui.View<Msg>, p: cachy_kit.Palette, label: str, row: u64, percent: u64, tone: Tone, line_h: f32) {
+    let width: f32 = 148.0
+    let level = std.num.min(percent, VOLUME_MAX)
+    let ratio = level.to_f32() / VOLUME_MAX.to_f32()
+    let travel = width - THUMB
+    let fill_rgb = match tone {
+        .Main => p.on_surface
+        .Plain => p.on_surface_variant
+        .Muted => p.outline
+    }
+    let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(wash(p.surface, p.outline, 0.55)) })
+    let fill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(ink(fill_rgb)) })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.stack("slider", ui.Box { w: .Fixed(width), h: .Fixed(24.0) }) { mut v =>
+        let owner = v.scope_id().child("action")
+        v.button_box("action", "", .Fill, .Fill, clear_st, .Pick { section: .Audio, row })
+        v.describe_label("$label volume")
+        v.describe_range(percent.to_f32(), 0.0, VOLUME_MAX.to_f32(), true, true)
+        v.on_drag { ev =>
+            if ev.kind is .Cancel { return .None }
+            let next = (ev.ratio_x() * VOLUME_MAX.to_f32() + 0.5).to_u64()
+            if next == percent { .None } else { .Some(Msg.SetVolume { row, percent: next }) }
+        }
+        v.row("track", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.row("line", ui.Box { h: .Fixed(line_h), style: track_st }) { mut v =>
+                v.rect("fill", ui.Box { w: .Fixed(travel * ratio + THUMB * 0.5), h: .Fill, style: fill_st })
+            }
+        }
+        v.row("knob", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: travel * ratio, right: travel - travel * ratio } }) { mut v =>
+            v.decorative()
+            let thumb_st = v.style(ui.Style { corners: .Circle, bg: .Some(ink(fill_rgb)), border_w: 2.0, border: .Some(ink(p.surface)), focus_for: owner })
+            v.rect("thumb", ui.Box { w: .Fixed(THUMB), h: .Fixed(THUMB), style: thumb_st })
+        }
+    }
+}
+
+/// Options side by side. The one in use has a rule under it; the one the keyboard is on has an
+/// outline until Enter applies it.
+fn selector_strip(mut v: ui.View<Msg>, s: Snapshot, x: Section, row: u64, options: Vec<str>, what: str) {
+    let p = s.palette
+    let now: Option<u64> = if s.selector(x, row) is .Some((_, at)) { at } else { .None }
+    let locked = x == .Desktop && s.locked(row)
+    let aimed: Option<u64> = if s.is_at(x, row) { s.cursor } else { .None }
+    let tray = v.style(ui.Style { bg: .Some(ink(p.surface_variant)), radius: 8.0, pad: ui.Insets.all(2.0) })
+    v.row("options", ui.Box { h: .Fixed(30.0), gap: 2.0, style: tray }) { mut v =>
+        for i in 0..options.len() {
+            let on = now == .Some(i)
+            let aim = aimed == .Some(i) && !on
+            let st = v.style(ui.Style {
+                bg: .Some(if on { ink(p.hover) } else { ink(p.surface_variant) })
+                hover_bg: .Some(ink(p.hover))
+                pressed_bg: .Some(wash(p.hover, p.on_surface, 0.12))
+                border: .Some(if aim { ink(p.on_surface_variant) } else { ui.Color.clear() })
+                border_w: 1.0
+                radius: 6.0
+                focus_for: v.scope_id().child("option").index(i)
+            })
+            v.col_at("option", i, ui.Box { h: .Fill, align: .Center, style: st }) { mut v =>
+                v.on_click(.Choose { section: x, row, option: i })
+                v.describe_label("$what: ${options[i]}")
+                v.describe_radio(on)
+                if locked { v.describe(ui.DISABLED, "") }
+                v.row("body", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center }) { mut v =>
+                    write(mut v, "text", options[i], 12.0, noctalia_ui.FACE_STRONG, if on || aim { p.on_surface } else { p.on_surface_variant })
+                }
+                let rule = v.style(ui.Style { corners: .Capsule, bg: .Some(if !on { ui.Color.clear() } else if locked { ink(p.on_surface_variant) } else { ink(p.primary) }) })
+                v.rect("rule", ui.Box { w: .Fixed(18.0), h: .Fixed(2.0), style: rule })
+                v.decorative()
+            }
+        }
+    }
+}
+
+/// The switch alone; its row owns the click and the name. Its position tells the state, not only
+/// its color.
+fn switch_mark(mut v: ui.View<Msg>, p: cachy_kit.Palette, on: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { ink(p.on_surface) } else { wash(p.surface, p.outline, 0.35) })
+        border: .Some(if on { ink(p.on_surface) } else { ink(p.outline) })
+        border_w: 1.0
+        corners: .Capsule
+        pad: ui.Insets.all(2.0)
+    })
+    let knob = v.style(ui.Style { corners: .Circle, bg: .Some(if on { ink(p.surface) } else { ink(p.on_surface_variant) }) })
+    v.row("switch", ui.Box { w: .Fixed(28.0), h: .Fixed(16.0), align: .Center, justify: if on { .End } else { .Start }, style: st }) { mut v =>
+        v.decorative()
+        v.rect("knob", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: knob })
+    }
+}
+
+/// The question that takes the place of a row's content.
+fn confirm_body(mut v: ui.View<Msg>, p: cachy_kit.Palette, question: str) {
+    icon(mut v, "icon", noctalia_ui.ICON_WARNING, 14.0, p.error)
+    write(mut v, "question", question, 12.5, noctalia_ui.FACE_STRONG, p.on_surface)
+    v.space()
+    write(mut v, "keys", "Enter confirm · Esc cancel", 11.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+    icon_button(mut v, p, "yes", noctalia_ui.ICON_CHECK, "Confirm", p.error, .ConfirmNow)
+    icon_button(mut v, p, "no", noctalia_ui.ICON_CLOSE, "Cancel", p.on_surface_variant, .Back)
+}

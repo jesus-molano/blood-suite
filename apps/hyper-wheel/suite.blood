@@ -1,0 +1,112 @@
+/// The programs of blood-suite: the wheel's built-in actions, their icons and their paths.
+namespace hyper_wheel
+
+/// Copy of `wheel.toml`, so the binary also works installed on its own.
+pub const DEFAULT_CONFIG: str = """
+# Hyper Wheel actions, clockwise from twelve o'clock (1 to 8 of them).
+# Copy this file to ~/.config/hyper-wheel/wheel.toml to customize it.
+#
+# label        short name shown on the slice
+# description  text shown in the core
+# command      program and arguments, run without a shell: ["program", "arg1", ...]
+#
+# The filter searches labels first, then descriptions, then program names.
+#
+# blood-suite programs are looked up in ~/.local/bin, next to this program's
+# folder, and in PATH, in that order. All others are looked up in PATH only.
+# With --toggle, choosing a program that is already open closes it.
+
+[[action]]
+label = "Agent Hub"
+description = "Voice, T3 threads & worktrees"
+command = ["agent-hub", "--toggle"]
+
+[[action]]
+label = "Cockpit"
+description = "AI, quotas, focus, scanout, audio & ports"
+command = ["cachy-cockpit", "--toggle"]
+
+[[action]]
+label = "Keybinds"
+description = "Searchable & runnable keybind HUD"
+command = ["keybind-hud", "--toggle"]
+
+[[action]]
+label = "Context Deck"
+description = "Screenshots & snippets for AI"
+command = ["context-deck", "--toggle"]
+
+[[action]]
+label = "Dotf Studio"
+description = "Palettes, contrast & dotfiles"
+command = ["dotf-studio", "--toggle"]
+
+[[action]]
+label = "Blood Type"
+description = "ANSI US, code & Vim typing"
+command = ["blood-type", "--toggle"]
+
+[[action]]
+label = "Clip Vault"
+description = "Snippets & live clipboard transforms"
+command = ["clip-vault", "--toggle"]
+
+[[action]]
+label = "Desk Pad"
+description = "Floating scratchpad & exact calc"
+command = ["desk-pad", "--toggle"]
+"""
+
+const SUITE: [str; 8] = [
+    "agent-hub", "cachy-cockpit", "keybind-hud", "context-deck"
+    "dotf-studio", "blood-type", "clip-vault", "desk-pad"
+]
+
+/// Icons of the `SUITE` programs, in the same order.
+const SUITE_ICONS: [str; 8] = [
+    noctalia_ui.ICON_MIC, noctalia_ui.ICON_DASHBOARD, noctalia_ui.ICON_SEARCH, noctalia_ui.ICON_LAYERS
+    noctalia_ui.ICON_SYNC, noctalia_ui.ICON_KEYBOARD, noctalia_ui.ICON_CLIPPY, noctalia_ui.ICON_EDIT
+]
+
+/// Whether word `i` names a program: the command itself or what a terminal runs after `-e`.
+priv fn is_program(command: Vec<str>, i: u64) -> bool { i == 0 || command[i - 1] == "-e" }
+
+/// File names of the programs `command` runs, without their folders or arguments.
+pub fn program_names(command: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..command.len() {
+        if is_program(command, i) { names.push(std.path.file_name(command[i]) ?? "") }
+    }
+    names
+}
+
+/// Icon of the suite program that `command` runs, or empty. It follows the program, so reordering
+/// or renaming actions in `wheel.toml` keeps each icon with its action.
+pub fn action_icon(command: Vec<str>) -> str {
+    for name in program_names(command) {
+        for k in 0..SUITE.len() { if SUITE[k] == name { return SUITE_ICONS[k] } }
+    }
+    ""
+}
+
+priv fn is_suite(word: str) -> bool {
+    for app in SUITE { if app == word { return true } }
+    false
+}
+
+pub struct MissingApp { pub app: str }
+
+/// Replaces suite programs with their paths, both as the command itself and as what a terminal
+/// runs after `-e`: there a missing program would only flash a window. `exe` is this program's path.
+pub fn resolve_command(command: Vec<str>, home: str, exe: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { MissingApp } {
+    let resolved: Vec<str> = []
+    for i in 0..command.len() {
+        let word = command[i].clone()
+        if is_program(command, i) && is_suite(word) {
+            let .Some(path) = cachy_kit.find_app(word, home, exe) else { fail MissingApp { app: word } }
+            word = path
+        }
+        resolved.push(word)
+    }
+    resolved
+}

@@ -1,0 +1,483 @@
+/// PipeWire state as `pactl` reports it, and the rows the Audio section builds from it.
+///
+/// Nodes are always addressed by their exact `name`: the "default" aliases of other tools can
+/// resolve to a monitor, or change under a command that is already running.
+namespace cachy_cockpit
+
+pub const VOLUME_MAX: u64 = 100
+pub const VOLUME_STEP: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub enum Plugged { Yes, No, Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum Transport { Hdmi, Bluetooth, Other }
+
+/// A sink or a source.
+@derive(Eq)
+pub struct Node {
+    pub name: str
+    pub nick: str
+    pub description: str
+    /// Description of the active port, such as "Front Microphone".
+    pub port: str
+    pub plugged: Plugged = .Yes
+    pub running: bool = false
+    pub monitor: bool = false
+    pub volume: u64 = 0
+    pub muted: bool = false
+}
+
+@derive(Eq)
+pub struct CardProfile {
+    pub name: str
+    pub available: bool = false
+    pub priority: u64 = 0
+}
+
+@derive(Eq)
+pub struct CardPort {
+    /// Model of the screen on the other end, when the driver knows it.
+    pub product: str
+    pub profiles: Vec<str>
+}
+
+@derive(Eq)
+pub struct Card {
+    pub name: str
+    pub active_profile: str
+    pub profiles: Vec<CardProfile>
+    pub ports: Vec<CardPort>
+}
+
+pub struct Defaults {
+    pub sink: str = ""
+    pub source: str = ""
+}
+
+/// Host preferences written by the dotfiles, shared with `audio-route-manager`.
+@derive(Eq)
+pub struct AudioConf {
+    pub card: str = ""
+    pub base_profile: str = ""
+    pub base_sink: str = ""
+    pub second_profile: str = ""
+    pub second_sink: str = ""
+    /// Prefix of the Bluetooth sink that `audio-route-manager` routes to on its own.
+    pub preferred_prefix: str = ""
+}
+
+@derive(Eq)
+pub enum OutputState {
+    Live
+    /// The card has to switch to this profile before the sink exists.
+    NeedsProfile(str)
+    /// A paired headset that is off or connected elsewhere.
+    Offline
+}
+
+@derive(Eq)
+pub struct Output {
+    pub sink: str
+    pub label: str
+    pub transport: Transport = .Other
+    pub state: OutputState = .Live
+    pub active: bool = false
+    /// Kept behind the `Unused` row because nothing says that something is plugged in.
+    pub unused: bool = false
+    pub volume: u64 = 0
+    pub muted: bool = false
+}
+
+@derive(Eq)
+pub struct Input {
+    pub source: str
+    pub label: str
+    pub transport: Transport = .Other
+    pub active: bool = false
+    pub volume: u64 = 0
+    pub muted: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeadsetMode { Music, Calls }
+
+/// The preferred Bluetooth headset while it is connected.
+@derive(Eq)
+pub struct Headset {
+    pub card: str
+    pub mode: HeadsetMode = .Music
+    /// Best profile of each kind, empty when the headset does not offer it.
+    pub music_profile: str = ""
+    pub calls_profile: str = ""
+}
+
+// ---- Parsing ----
+
+priv fn plugged_from(text: str) -> Plugged {
+    match text {
+        "available" => .Yes
+        "not available" => .No
+        _ => .Unknown
+    }
+}
+
+/// `value_percent` is text such as `75%`; anything else counts as silence.
+priv fn percent(text: str) -> u64 {
+    let digits = text.trim().replace("%", "")
+    std.num.parse_u64(digits.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+/// The loudest channel, so a slider never understates an unbalanced output.
+priv fn read_volume(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let .Some(channels) = c.opt_field("volume")? else { return 0 }
+    let loudest: u64 = 0
+    let walk = channels
+    while walk.next_field()? is .Some(ch) {
+        let v = percent(ch.value.opt_str("value_percent")? ?? "")
+        if v > loudest { loudest = v }
+    }
+    loudest
+}
+
+priv fn read_node(c: std.json.Cursor) -> Node fails { std.json.Bad } {
+    let name = c.field("name")?.as_str()?
+    let nick = ""
+    let monitor = name.ends_with(".monitor")
+    if c.opt_field("properties")? is .Some(props) {
+        nick = props.opt_str("node.nick")? ?? ""
+        if (props.opt_str("device.class")? ?? "") == "monitor" { monitor = true }
+    }
+    let wanted = c.opt_str("active_port")? ?? ""
+    let port = ""
+    let any_port = false
+    let any_yes = false
+    let any_unknown = false
+    if c.opt_field("ports")? is .Some(ports) {
+        let walk = ports
+        while walk.next_elem()? is .Some(p) {
+            any_port = true
+            match plugged_from(p.opt_str("availability")? ?? "") {
+                .Yes => any_yes = true
+                .Unknown => any_unknown = true
+                .No => {}
+            }
+            if (p.opt_str("name")? ?? "") == wanted { port = p.opt_str("description")? ?? "" }
+        }
+    }
+    // USB and Bluetooth nodes have no ports: they only exist while they are plugged in.
+    let plugged = if !any_port || any_yes { Plugged.Yes } else if any_unknown { Plugged.Unknown } else { Plugged.No }
+    Node {
+        name
+        nick
+        description: c.opt_str("description")? ?? ""
+        port
+        plugged
+        running: (c.opt_str("state")? ?? "") == "RUNNING"
+        monitor
+        volume: read_volume(c)?
+        muted: c.opt_bool("mute")? ?? false
+    }
+}
+
+priv fn read_nodes(text: str) -> Vec<Node> fails { std.json.Bad } {
+    let out: Vec<Node> = []
+    let walk = std.json.Cursor.new(std.bytes.of_str(text))
+    while walk.next_elem()? is .Some(c) { out.push(read_node(c)?) }
+    out
+}
+
+/// Decodes `pactl -f json list sinks`.
+pub fn parse_sinks(text: str) -> Vec<Node> fails { std.json.Bad } { read_nodes(text)? }
+
+priv fn source_is_monitor(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if c.field("name")?.as_str()?.ends_with(".monitor") { return true }
+    let .Some(props) = c.opt_field("properties")? else { return false }
+    (props.opt_str("device.class")? ?? "") == "monitor" || (props.opt_str("media.class")? ?? "") == "Audio/Sink"
+}
+
+/// Decodes `pactl -f json list sources`, leaving out the monitors PipeWire adds for every sink.
+pub fn parse_sources(text: str) -> Vec<Node> fails { std.json.Bad } {
+    let out: Vec<Node> = []
+    let walk = std.json.Cursor.new(std.bytes.of_str(text))
+    while walk.next_elem()? is .Some(c) {
+        if !source_is_monitor(c)? { out.push(read_node(c)?) }
+    }
+    out
+}
+
+/// Decodes `pactl -f json list cards`.
+pub fn parse_cards(text: str) -> Vec<Card> fails { std.json.Bad } {
+    let out: Vec<Card> = []
+    let walk = std.json.Cursor.new(std.bytes.of_str(text))
+    while walk.next_elem()? is .Some(c) {
+        let profiles: Vec<CardProfile> = []
+        if c.opt_field("profiles")? is .Some(list) {
+            let each = list
+            while each.next_field()? is .Some(f) {
+                profiles.push(CardProfile {
+                    name: f.key_str()?
+                    available: f.value.opt_bool("available")? ?? false
+                    priority: f.value.opt_u64("priority")? ?? 0
+                })
+            }
+        }
+        let ports: Vec<CardPort> = []
+        if c.opt_field("ports")? is .Some(list) {
+            let each = list
+            while each.next_field()? is .Some(f) {
+                let product = ""
+                if f.value.opt_field("properties")? is .Some(props) {
+                    product = props.opt_str("device.product.name")? ?? ""
+                }
+                let names: Vec<str> = []
+                if f.value.opt_field("profiles")? is .Some(used) {
+                    let name = used
+                    while name.next_elem()? is .Some(n) { names.push(n.as_str()?) }
+                }
+                ports.push(CardPort { product, profiles: names })
+            }
+        }
+        out.push(Card {
+            name: c.field("name")?.as_str()?
+            active_profile: c.opt_str("active_profile")? ?? ""
+            profiles
+            ports
+        })
+    }
+    out
+}
+
+/// Reads the default nodes from `pactl info`.
+pub fn parse_defaults(text: str) -> Defaults {
+    let out = Defaults {}
+    for line in text.lines() {
+        let pair = std.text.split_once(line, ":") catch { NotFound => continue }
+        match pair.before.trim() {
+            "Default Sink" => out.sink = pair.after.trim()
+            "Default Source" => out.source = pair.after.trim()
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The same characters `audio-route-manager` accepts, so no value can become a `pactl` option.
+priv fn safe_conf_value(text: str) -> bool {
+    if text.is_empty() || text.starts_with("-") { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !(plain || c == '_' || c == '.' || c == ':' || c == '-') { return false }
+    }
+    true
+}
+
+/// Reads `audio.conf`. Unknown keys and unsafe values are ignored.
+pub fn parse_audio_conf(text: str) -> AudioConf {
+    let out = AudioConf {}
+    for line in text.lines() {
+        let pair = std.text.split_once(line, "=") catch { NotFound => continue }
+        let value = pair.after.trim()
+        if !safe_conf_value(value) { continue }
+        match pair.before.trim() {
+            "DOTFILES_AUDIO_CARD" => out.card = value
+            "DOTFILES_AUDIO_BASE_PROFILE" => out.base_profile = value
+            "DOTFILES_AUDIO_BASE_SINK" => out.base_sink = value
+            "DOTFILES_AUDIO_SECONDARY_PROFILE" => out.second_profile = value
+            "DOTFILES_AUDIO_SECONDARY_SINK" => out.second_sink = value
+            "DOTFILES_AUDIO_PREFERRED_SINK_PREFIX" => out.preferred_prefix = value
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether `pactl list short sinks` lists the node `name`, or one starting with it when `prefix`.
+pub fn sink_listed(short: str, name: str, prefix: bool) -> bool {
+    for line in short.lines() {
+        let cols = line.split("\t")
+        if cols.len() > 1 && (cols[1] == name || (prefix && cols[1].starts_with(name))) { return true }
+    }
+    false
+}
+
+/// Ids of every playing stream in `pactl list short sink-inputs`.
+pub fn stream_ids(short: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in short.lines() {
+        let id = line.split("\t")[0].trim()
+        let number: Option<u64> = try std.num.parse_u64(id)
+        if number.is_some() { out.push(id) }
+    }
+    out
+}
+
+// ---- Rows ----
+
+/// `AA:BB:CC:DD:EE:01` from `bluez_output.AA_BB_CC_DD_EE_01.`, or "" when there is no address.
+pub fn preferred_mac(prefix: str) -> str {
+    let head = "bluez_output."
+    if !prefix.starts_with(head) { return "" }
+    let rest = prefix.replace(head, "").replace(".", "")
+    if rest.len() == 17 { rest.replace("_", ":") } else { "" }
+}
+
+/// `HS70` from `HS70 BLUETOOTH Headset`: the model is the first word of the name.
+pub fn short_name(name: str) -> str {
+    let words = std.text.split_whitespace(name)
+    if words.is_empty() { "Headset" } else { words[0].clone() }
+}
+
+priv fn find_card(cards: Vec<Card>, name: str) -> Option<Card> {
+    for i in 0..cards.len() {
+        if cards[i].name == name { return .Some(cards[i].clone()) }
+    }
+    .None
+}
+
+priv fn Card.profile_ready(c: Card, name: str) -> bool {
+    for i in 0..c.profiles.len() {
+        if c.profiles[i].name == name { return c.profiles[i].available }
+    }
+    false
+}
+
+/// Model of the screen reached through `profile`, or "".
+priv fn Card.product_of(c: Card, profile: str) -> str {
+    for i in 0..c.ports.len() {
+        if c.ports[i].profiles.contains(profile) && !c.ports[i].product.is_empty() { return c.ports[i].product.clone() }
+    }
+    ""
+}
+
+/// Best available profile starting with one of `heads`.
+priv fn Card.best_profile(c: Card, heads: Vec<str>) -> str {
+    let best = ""
+    let top: u64 = 0
+    for i in 0..c.profiles.len() {
+        let p = c.profiles[i].clone()
+        if !p.available || p.priority < top { continue }
+        for head in heads {
+            if p.name.starts_with(head) {
+                best = p.name.clone()
+                top = p.priority
+                break
+            }
+        }
+    }
+    best
+}
+
+priv fn node_label(n: Node) -> str {
+    if n.port.contains("S/PDIF") { return "S/PDIF" }
+    if !n.nick.is_empty() { return n.nick.clone() }
+    if n.description.is_empty() { n.name.clone() } else { n.description.clone() }
+}
+
+priv fn live_output(n: Node, label: str, transport: Transport, default_sink: str) -> Output {
+    let active = n.name == default_sink
+    Output {
+        sink: n.name.clone()
+        label: label.clone()
+        transport
+        active
+        unused: n.plugged != .Yes && !active && !n.running
+        volume: n.volume
+        muted: n.muted
+    }
+}
+
+priv fn find_node(nodes: Vec<Node>, name: str) -> Option<Node> {
+    for i in 0..nodes.len() {
+        if nodes[i].name == name { return .Some(nodes[i].clone()) }
+    }
+    .None
+}
+
+/// Every output the user can pick: the two HDMI screens, which share one card and so exist one at
+/// a time, then the paired headset, then whatever else PipeWire has. `headset` is the paired
+/// device's name, or "" when it is not paired.
+pub fn build_outputs(sinks: Vec<Node>, cards: Vec<Card>, conf: AudioConf, default_sink: str, headset: str) -> Vec<Output> {
+    let out: Vec<Output> = []
+    let card = if conf.card.is_empty() { Option<Card>.None } else { find_card(cards, conf.card) }
+    let screens: [(str, str, str); 2] = [
+        (conf.base_sink.clone(), conf.base_profile.clone(), "HDMI 1"),
+        (conf.second_sink.clone(), conf.second_profile.clone(), "HDMI 2")
+    ]
+    for i in 0..screens.len() {
+        let (sink, profile, socket) = screens[i].clone()
+        if sink.is_empty() || profile.is_empty() { continue }
+        let product = if card is .Some(c) { c.product_of(profile) } else { "" }
+        // Both screens can be the same model, so the second one goes by its place on the desk.
+        let screen = if i == 1 { "Right monitor" } else if product.is_empty() { "Main monitor" } else { product }
+        let label = "$screen · $socket"
+        if find_node(sinks, sink) is .Some(n) {
+            out.push(live_output(n, label, .Hdmi, default_sink))
+        } else if card is .Some(c) && c.profile_ready(profile) {
+            out.push(Output { sink, label, transport: .Hdmi, state: .NeedsProfile(profile) })
+        }
+    }
+    let headset_live = false
+    for i in 0..sinks.len() {
+        let n = sinks[i].clone()
+        if n.name == conf.base_sink || n.name == conf.second_sink { continue }
+        if !conf.preferred_prefix.is_empty() && n.name.starts_with(conf.preferred_prefix) {
+            headset_live = true
+            out.push(live_output(n, if headset.is_empty() { short_name(n.description) } else { short_name(headset) }, .Bluetooth, default_sink))
+        } else {
+            let transport: Transport = if n.name.starts_with("bluez_") { .Bluetooth } else { .Other }
+            out.push(live_output(n, node_label(n), transport, default_sink))
+        }
+    }
+    if !headset_live && !headset.is_empty() {
+        out.push(Output { sink: conf.preferred_prefix.clone(), label: short_name(headset), transport: .Bluetooth, state: .Offline })
+    }
+    out
+}
+
+/// Inputs with something plugged in. Empty means that there is no microphone to choose.
+pub fn build_inputs(sources: Vec<Node>, default_source: str) -> Vec<Input> {
+    let out: Vec<Input> = []
+    for i in 0..sources.len() {
+        let n = sources[i].clone()
+        if n.monitor || n.plugged == .No { continue }
+        let bluetooth = n.name.starts_with("bluez_")
+        out.push(Input {
+            label: if !n.port.is_empty() && !bluetooth { n.port.clone() } else { node_label(n) }
+            transport: if bluetooth { .Bluetooth } else { .Other }
+            active: n.name == default_source
+            volume: n.volume
+            muted: n.muted
+            source: n.name
+        })
+    }
+    out
+}
+
+/// The connected preferred headset and its two uses: full-quality playback, or playback with its
+/// microphone.
+pub fn find_headset(cards: Vec<Card>, conf: AudioConf) -> Option<Headset> {
+    let mac = preferred_mac(conf.preferred_prefix)
+    if mac.is_empty() { return .None }
+    let name = "bluez_card.${mac.replace(":", "_")}"
+    let .Some(card) = find_card(cards, name) else { return .None }
+    let calls = card.active_profile.starts_with("headset-head-unit") || card.active_profile.starts_with("handsfree")
+    .Some(Headset {
+        card: name
+        mode: if calls { .Calls } else { .Music }
+        music_profile: card.best_profile(["a2dp-sink"])
+        calls_profile: card.best_profile(["headset-head-unit", "handsfree"])
+    })
+}
+
+/// The next level when stepping up or down. An output boosted past 100 % elsewhere stays where it
+/// is until it is turned down.
+pub fn step_volume(now: u64, delta: i64) -> u64 {
+    if delta > 0 {
+        if now >= VOLUME_MAX { return now }
+        return std.num.min(now + VOLUME_STEP, VOLUME_MAX)
+    }
+    if now > VOLUME_MAX { return VOLUME_MAX }
+    if now > VOLUME_STEP { now - VOLUME_STEP } else { 0 }
+}

@@ -1,0 +1,402 @@
+/// Runs the recorder, whisper, `t3` and `claude` beside the frame loop, one step at a time.
+/// None of them is waited for, so a slow model never freezes the window. Only `.Scan` runs in place:
+/// reading every repository takes about the time of four frames.
+namespace agent_hub
+
+const SECOND_NS: u64 = 1_000_000_000
+const VOICE_RATE: str = "16000"
+/// `pw-record` stops by itself after two minutes, even if this program dies while listening.
+const VOICE_SAMPLES: str = "1920000"
+const SIGINT: i32 = 2
+const DIR_PREFIX: str = "agent-hub-"
+
+/// The programs behind each step and the places they read. Tests replace them with stand-ins.
+pub struct Tools {
+    pub recorder: str = "/usr/bin/pw-record"
+    pub player: str = "/usr/bin/pw-play"
+    pub whisper: str = "/usr/bin/whisper-cli"
+    pub whisper_model: str
+    pub t3: str
+    pub claude: str = "/usr/bin/claude"
+    pub clipboard: str = "/usr/bin/wl-copy"
+    /// The script that opens a repository in a terminal or an editor, or empty when not installed.
+    pub opener: str = ""
+    /// Where the repositories are searched; empty finds none.
+    pub home: str = ""
+    pub xdg_config: Option<str> = .None
+    pub reviewed: str = ""
+    /// Plays short start/stop tones via `pw-play`; off by default to avoid Bluetooth profile flips.
+    pub chimes: bool = false
+}
+
+pub fn Tools.installed(home: str) -> Tools needs { std.sys.Env, std.sys.Fs } {
+    Tools {
+        whisper_model: "$home/.local/share/whisper.cpp/ggml-large-v3-turbo-q8_0.bin"
+        t3: cachy_kit.resolve_helper("t3", home) ?? "t3"
+        opener: cachy_kit.resolve_helper("project-session", home) ?? ""
+        home: home.clone()
+        xdg_config: cachy_kit.config_dir()
+        reviewed: reviewed_path(cachy_kit.state_dir())
+    }
+}
+
+/// Reads every repository and the marks saved for them.
+pub fn Session.scan(mut s: Session, tools: Tools) needs { std.sys.Fs, std.sys.Clock } {
+    s.scanned(scan_repos(tools.home, tools.xdg_config), load_reviewed(tools.reviewed))
+    s.trees.scanned_ns = std.sys.Clock.now()
+}
+
+@derive(Copy, Eq)
+enum Step { Chime, Copy, Record, Transcribe, FindServer, Ask }
+
+/// Whether the step runs beside the conversation, which neither waits for it nor cancels it.
+priv fn Step.is_side(step: Step) -> bool { step == .Chime || step == .Copy }
+
+struct Job {
+    step: Step
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    started: u64
+}
+
+/// The running children and the private folder for recordings and the MCP config.
+/// Kept apart from `Session` because a child must be closed exactly once.
+pub struct Engine {
+    tools: Tools
+    dir: str
+    jobs: Vec<Job>
+    /// Question waiting for the MCP server address.
+    question: str = ""
+    linked: Option<Context> = .None
+    /// Address of the MCP server, kept to hide it in error messages.
+    address: str = ""
+    copying: str = ""
+    /// The user ended the recording, so its interrupted exit is expected.
+    stopping: bool = false
+}
+
+priv fn limit_ns(step: Step) -> u64 {
+    match step {
+        .Chime | .Copy => 5 * SECOND_NS
+        .Record => 130 * SECOND_NS
+        .Transcribe => 90 * SECOND_NS
+        .FindServer => 20 * SECOND_NS
+        .Ask => 240 * SECOND_NS
+    }
+}
+
+/// Removes folders left by runs that were killed before they could clean up.
+priv fn sweep(base: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if !e.name.starts_with(DIR_PREFIX) { continue }
+        let tail: view str = e.name[DIR_PREFIX.len()..e.name.len()]
+        let pid = std.num.parse_u64(tail) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let alive = std.sys.Fs.exists("/proc/$pid") catch { std.sys.IoError { .. } => true }
+        if !alive { forget_dir("$base/${e.name}") }
+    }
+}
+
+/// Creates the engine and its folder, readable only by this user, under `base`.
+pub fn Engine.open(tools: Tools, base: str) -> Engine needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    sweep(base)
+    let dir = "$base/$DIR_PREFIX${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    if tools.chimes {
+        // Without chimes the program still works, so a failure here is not reported.
+        for rising in [true, false] {
+            let wav = chime(rising) catch { audio.Error { .. } => continue }
+            std.sys.Fs.write(if rising { "$dir/on.wav" } else { "$dir/off.wav" }, wav) catch { std.sys.IoError { .. } => warn("chimes are unavailable") }
+        }
+    }
+    Engine { tools: tools.clone(), dir, jobs: Vec.new_linear<Job>() }
+}
+
+priv fn voice_path(q: Engine) -> str { "${q.dir}/voice.wav" }
+priv fn config_path(q: Engine) -> str { "${q.dir}/mcp.json" }
+
+/// Reports a step that has no effect on the conversation. `what` never includes command output.
+priv fn warn(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("agent-hub: $what") }
+
+/// Deletes `path` if it exists. A leftover may be a recording or the MCP address, so it is reported.
+priv fn forget(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let left = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+    if left { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => warn("could not delete $path") } }
+}
+
+priv fn forget_dir(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => warn("could not delete $path") }
+}
+
+/// Starts `argv` with `input` on its stdin. What it writes may name the MCP address, so only
+/// `reason` may put it on screen.
+priv fn start(mut q: Engine, step: Step, argv: Vec<str>, input: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = q.dir.clone()
+    let options = std.sys.SpawnOptions {
+        stdin: if input.is_empty() { .Null } else { .Pipe }
+        // `wl-copy` leaves a process serving the clipboard, which would hold the pipes open.
+        stdout: if step == .Copy { .Null } else { .Capture }
+        stderr: if step.is_side() { .Null } else { .Capture }
+        detached: step == .Copy
+        ..std.sys.SpawnOptions.piped()
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return false }
+    if !input.is_empty() {
+        child.write_all(std.bytes.of_str(input)) catch { std.sys.IoError { .. } => {
+            child.abort()
+            return false
+        } }
+        child.close_stdin()
+    }
+    q.jobs.push_linear(Job { step, child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), started: std.sys.Clock.now() })
+    true
+}
+
+priv fn play(mut q: Engine, name: str) needs { std.sys.Process, std.sys.Clock } {
+    if !q.tools.chimes { return }
+    let argv: Vec<str> = [q.tools.player.clone(), "${q.dir}/$name.wav"]
+    let _ = start(mut q, .Chime, argv, "")
+}
+
+/// Runs one thing the user asked for.
+pub fn Engine.run(mut q: Engine, mut s: Session, wish: Wish) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match wish {
+        .Record => {
+            q.cancel()
+            let argv: Vec<str> = [
+                q.tools.recorder.clone(), "--rate", VOICE_RATE, "--channels", "1", "--format", "s16"
+                "--sample-count", VOICE_SAMPLES, voice_path(q)
+            ]
+            if start(mut q, .Record, argv, "") {
+                play(mut q, "on")
+            } else {
+                s.broke("Could not open the microphone with pw-record.")
+            }
+        }
+        .StopRecording => {
+            q.stopping = true
+            for i in 0..q.jobs.len() {
+                if q.jobs[i].step != .Record { continue }
+                // An interrupt lets pw-record write the WAV header; killing it would not.
+                std.sys.Process.kill(q.jobs[i].child.pid().to_u64(), SIGINT) catch { std.os.Errno { .. } => warn("the recording had already ended") }
+            }
+        }
+        .Ask { text, linked } => {
+            q.question = text.clone()
+            q.linked = linked.clone()
+            let argv: Vec<str> = [q.tools.t3.clone(), "mcp", "url", "--json"]
+            if !start(mut q, .FindServer, argv, "") { s.broke("The t3 command was not found.") }
+        }
+        .Cancel => q.cancel()
+        .Copy { text } => {
+            q.copying = text.clone()
+            let argv: Vec<str> = [q.tools.clipboard.clone(), "--sensitive"]
+            if !start(mut q, .Copy, argv, text) { s.uncopied = .Some(text.clone()) }
+        }
+        .Scan => s.scan(q.tools)
+        .SaveReviewed => {
+            s.notice = if save_reviewed(q.tools.reviewed, s.trees.reviewed) { "" } else { "Could not save reviewed.json" }
+        }
+        .Launch { mode, path } => {
+            if q.tools.opener.is_empty() {
+                s.notice = "project-session not found"
+            } else {
+                let opened = try launch([q.tools.opener.clone(), mode.clone(), path.clone()], path)
+                // The window's exclusive keyboard would leave the new terminal deaf.
+                if opened.is_ok() { s.closing = true } else { s.notice = "Could not run project-session" }
+            }
+        }
+    }
+}
+
+/// Starts `argv` in its own session, so it outlives the window.
+priv fn launch(argv: Vec<str>, cwd: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cwd.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true
+    })?
+    release(move child)
+}
+
+priv fn release(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move child.detach() {
+        .Ok(_) => {}
+        // Only Windows refuses to detach, and it hands the child back.
+        .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
+    }
+}
+
+/// Stops the current step and deletes its files. Side steps may finish.
+priv fn Engine.cancel(mut q: Engine) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < q.jobs.len() {
+        if q.jobs[i].step.is_side() {
+            i += 1
+            continue
+        }
+        let job = q.jobs.remove(i) catch { NotFound => break }
+        let Job { child, .. } = move job
+        child.abort()
+    }
+    q.question = ""
+    q.linked = .None
+    q.stopping = false
+    forget(voice_path(q))
+    forget(config_path(q))
+}
+
+/// Writes the MCP config for one `claude` run. The file is created unreadable to anyone else.
+priv fn write_config(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    forget(path)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text)) catch { std.sys.IoError { kind, path: at, .. } => {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(kind, at)
+    } }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Joins what failed with the program's own explanation, or with how it ended.
+priv fn explain(what: str, exit: std.sys.Exit, why: str) -> str {
+    if !why.is_empty() { return "$what: $why" }
+    match exit {
+        .Code(code) => "$what (exit code $code)."
+        .Signal(number) => "$what (signal $number)."
+        .Unknown => "$what."
+    }
+}
+
+/// An empty WAV file: only its header.
+const WAV_HEADER: u64 = 44
+
+/// Reads the finished recording. A muted microphone and a broken recorder both leave no voice;
+/// only the second one fails by itself or complains.
+priv fn transcribe(mut q: Engine, mut s: Session, exit: std.sys.Exit, why: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let stopped = std.mem.take(mut q.stopping)
+    let voice = voice_path(q)
+    if !stopped && !(exit is std.sys.Exit.Code(0)) {
+        forget(voice)
+        s.broke(explain("pw-record could not record", exit, why))
+        return
+    }
+    s.recorded()
+    play(mut q, "off")
+    let wav: Vec<u8> = std.sys.Fs.read(voice) catch { std.sys.IoError { .. } => [] }
+    if wav.len() <= WAV_HEADER || !has_sound(wav) {
+        forget(voice)
+        if why.is_empty() { s.transcribed(.None) } else { s.broke(explain("pw-record could not record", exit, why)) }
+        return
+    }
+    let argv: Vec<str> = [
+        q.tools.whisper.clone(), "-m", q.tools.whisper_model.clone()
+        "-l", if s.auto_language { "auto" } else { "es" }, "-np", "-nt", "-bs", "1", "-bo", "1", "-nf", "--prompt", WHISPER_HINT, "-f", voice.clone()
+    ]
+    if !start(mut q, .Transcribe, argv, "") {
+        forget(voice)
+        s.broke("Could not run whisper-cli.")
+    }
+}
+
+priv fn ask(mut q: Engine, mut s: Session, reply: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    q.address = mcp_url(reply) catch { NoAddress { .. } => {
+        s.broke("T3 Code did not provide its MCP server address.")
+        return
+    } }
+    let path = config_path(q)
+    write_config(path, mcp_config(q.address)) catch { std.sys.IoError { .. } => {
+        forget(path)
+        s.broke("Could not set up the connection to T3 Code.")
+        return
+    } }
+    let argv = claude_argv(q.tools.claude, path, s.model, confirms(q.question, s.history))
+    let prompt = prompt_with(s.history, q.question, q.linked)
+    if !start(mut q, .Ask, argv, prompt) {
+        forget(path)
+        s.broke("Could not run claude.")
+    }
+}
+
+priv fn finish(mut q: Engine, mut s: Session, step: Step, exit: std.sys.Exit, text: str, errors: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let ok = exit is std.sys.Exit.Code(0)
+    match step {
+        .Chime => {}
+        .Copy => {
+            let copied = std.mem.take(mut q.copying)
+            if ok { s.notice = COPIED.clone() } else { s.uncopied = .Some(copied) }
+        }
+        .Record => transcribe(mut q, mut s, exit, reason(errors, ""))
+        .Transcribe => {
+            forget(voice_path(q))
+            if ok { s.transcribed(clean_transcript(text)) } else { s.broke(explain("whisper-cli failed", exit, reason(errors, ""))) }
+        }
+        .FindServer => {
+            if ok { ask(mut q, mut s, text) } else { s.broke("T3 Code is not responding. Make sure it is running.") }
+        }
+        .Ask => {
+            forget(config_path(q))
+            if ok {
+                s.replied(text)
+            } else {
+                // `claude -p` prints some failures, such as an unknown model, on stdout.
+                let why = reason(if errors.trim().is_empty() { text } else { errors }, q.address)
+                s.broke(explain("Claude failed", exit, why))
+            }
+        }
+    }
+}
+
+/// Takes whatever the child has written so far, without waiting.
+priv fn drain(mut j: Job) {
+    loop {
+        let n = j.child.read_stdout_within(mut j.out, 0) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    loop {
+        let n = j.child.read_stderr_within(mut j.err, 0) catch { std.sys.IoError { .. } => return }
+        if n == 0 { return }
+    }
+}
+
+/// Collects finished children and starts the step after each one.
+pub fn Engine.poll(mut q: Engine, mut s: Session) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < q.jobs.len() {
+        // Asking for the exit first makes the drain below see all of a finished child's output.
+        let exit = q.jobs[i].child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        drain(mut q.jobs[i])
+        let step = q.jobs[i].step
+        let late = std.sys.Clock.now() - q.jobs[i].started > limit_ns(step)
+        if exit.is_none() && !late {
+            i += 1
+            continue
+        }
+        let job = q.jobs.remove(i) catch { NotFound => break }
+        let Job { child, out, err, .. } = move job
+        if exit is .Some(code) {
+            // The status is already known; closing only releases the pipes.
+            child.close_exit() catch { std.sys.IoError { .. } => code }
+            finish(mut q, mut s, step, code, out.to_str() ?? "", err.to_str() ?? "")
+        } else {
+            child.abort()
+            if step == .Copy { s.uncopied = .Some(std.mem.take(mut q.copying)) }
+            if !step.is_side() {
+                q.cancel()
+                s.broke("This step took too long and was canceled.")
+            }
+        }
+    }
+}
+
+/// Stops everything and deletes the private folder.
+pub fn Engine.close(move q: Engine) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let Engine { jobs, dir, .. } = move q
+    jobs.drain_with { move job =>
+        let Job { step, child, .. } = move job
+        // Closing right after copying must not lose the text.
+        if step == .Copy { release(move child) } else { child.abort() }
+    }
+    forget_dir(dir)
+}

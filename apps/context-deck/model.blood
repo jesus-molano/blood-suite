@@ -1,0 +1,848 @@
+/// Domain model, proportional thumbnail sizing, English date formatting, draft persistence and Markdown assembly.
+namespace context_deck
+
+pub const CLIENT_IDS: [str; 4] = ["t3code", "claude", "antigravity", "codex"]
+pub const CLIENT_LABELS: [str; 4] = ["T3 Code", "Claude", "Antigravity", "Codex"]
+
+/// Logical thumbnail box in points for the 2-column contact sheet; textures upload at 2x (`Retina2x`).
+pub const SHOT_GRID_COLS: u64 = 2
+pub const THUMB_BOX_W_PT: f32 = 232.0
+pub const THUMB_BOX_H_PT: f32 = 104.0
+pub const THUMB_MAX_W_PX: u32 = 464
+pub const THUMB_MAX_H_PX: u32 = 208
+
+/// Only screenshots modified within the last 2 minutes are eligible for automatic preselection.
+pub const RECENT_PRESELECT_NS: i64 = 120_000_000_000
+const SEC_NS: i64 = 1_000_000_000
+const DRAFT_MODE_0600: u32 = 384u32
+
+@derive(Copy, Eq, Show)
+pub struct ThumbSize {
+    pub w: u32
+    pub h: u32
+}
+
+/// Computes target thumbnail pixel dimensions preserving aspect ratio without upscaling.
+pub fn fit_thumb(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> ThumbSize {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return ThumbSize { w: 1, h: 1 }
+    }
+    if src_w <= max_w && src_h <= max_h {
+        return ThumbSize { w: src_w, h: src_h }
+    }
+    let sx = max_w.to_f64() / src_w.to_f64()
+    let sy = max_h.to_f64() / src_h.to_f64()
+    let scale = if sx < sy { sx } else { sy }
+    let w = (src_w.to_f64() * scale + 0.5).to_u32()
+    let h = (src_h.to_f64() * scale + 0.5).to_u32()
+    ThumbSize {
+        w: std.num.clamp(w, 1u32, max_w)
+        h: std.num.clamp(h, 1u32, max_h)
+    }
+}
+
+/// Computes logical point size for rendering a thumbnail inside `(box_w, box_h)` preserving aspect.
+pub fn fit_thumb_pt(src_w: u32, src_h: u32, box_w: f32, box_h: f32) -> ui.Size {
+    if src_w == 0 || src_h == 0 || box_w <= 0.0 || box_h <= 0.0 {
+        return ui.Size { w: 1.0, h: 1.0 }
+    }
+    let sx = box_w / src_w.to_f32()
+    let sy = box_h / src_h.to_f32()
+    let scale = if sx < sy { sx } else { sy }
+    ui.Size {
+        w: src_w.to_f32() * scale
+        h: src_h.to_f32() * scale
+    }
+}
+
+/// True only when a screenshot's `modified_ns` is within the last 2 minutes of `now_ns`.
+pub fn is_recent_shot(modified_ns: i64, now_ns: i64) -> bool {
+    if modified_ns <= 0 || now_ns <= 0 { return false }
+    let age = now_ns - modified_ns
+    age >= 0 && age <= RECENT_PRESELECT_NS
+}
+
+/// Maps an `ai-provider get` string (`t3code`, `claude`, `antigravity`, `codex`) to `CLIENT_IDS` index.
+pub fn parse_client_index(raw: str) -> Option<u64> {
+    let key = std.text.ascii_lower_str(raw.trim())
+    for i in 0..CLIENT_IDS.len() {
+        if CLIENT_IDS[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Truncates UTF-8 text cleanly on a character boundary, appending `…` when clipped.
+pub fn clip_text(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    if max_bytes <= 3 { return "…" }
+    let cut = text.floor_char_boundary(max_bytes - 3)
+    let out = text[0..cut].clone()
+    out.push("…")
+    out
+}
+
+pub fn month_short(month: u8) -> Option<str> {
+    match month {
+        1u8 => .Some("Jan")
+        2u8 => .Some("Feb")
+        3u8 => .Some("Mar")
+        4u8 => .Some("Apr")
+        5u8 => .Some("May")
+        6u8 => .Some("Jun")
+        7u8 => .Some("Jul")
+        8u8 => .Some("Aug")
+        9u8 => .Some("Sep")
+        10u8 => .Some("Oct")
+        11u8 => .Some("Nov")
+        12u8 => .Some("Dec")
+        _ => .None
+    }
+}
+
+priv fn parse_two_digits(s: str) -> Option<u8> {
+    if s.len() != 2 { return .None }
+    let a = s.byte(0)
+    let b = s.byte(1)
+    if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
+    .Some((a - '0') * 10u8 + (b - '0'))
+}
+
+/// Formats an unambiguous English date/time caption (e.g. `"Oct 8, 13:22"`).
+pub fn format_date_time(month: u8, day: u8, hh: str, mm: str) -> str {
+    let mon = month_short(month) ?? "?"
+    "$mon $day, $hh:$mm"
+}
+
+/// Formats screenshot filenames into unambiguous English date labels (`"Oct 8, 13:22"`) or clean names.
+pub fn clean_shot_name(filename: str) -> str {
+    let base = if std.text.ascii_lower_str(filename).ends_with(".png") && filename.len() > 4 {
+        filename[0..filename.len() - 4].clone()
+    } else {
+        filename.clone()
+    }
+    if base.starts_with("context-") && base.len() > 8 {
+        base = base[8..base.len()].clone()
+    }
+    // Parse standard `YYYY-MM-DD_HH-MM-SS...` screenshot timestamps into English `"Oct 8, 13:22"`.
+    if base.len() >= 16
+        && base.byte(4) == '-'
+        && base.byte(7) == '-'
+        && (base.byte(10) == '_' || base.byte(10) == ' ' || base.byte(10) == 'T')
+        && (base.byte(13) == '-' || base.byte(13) == ':')
+    {
+        if parse_two_digits(base[5..7].clone()) is .Some(month) {
+            if parse_two_digits(base[8..10].clone()) is .Some(day) {
+                if month >= 1u8 && month <= 12u8 && day >= 1u8 && day <= 31u8 {
+                    let hh = base[11..13].clone()
+                    let mm = base[14..16].clone()
+                    if parse_two_digits(hh) is .Some(_) && parse_two_digits(mm) is .Some(_) {
+                        return format_date_time(month, day, hh, mm)
+                    }
+                }
+            }
+        }
+    }
+    clip_text(base.replace("_", " "), 24)
+}
+
+/// Formats a screenshot's age relative to `now_ns` when under 7 days, falling back to `fallback_label`.
+pub fn format_relative_age(modified_ns: i64, now_ns: i64, fallback_label: str) -> str {
+    if modified_ns <= 0 || now_ns <= 0 || now_ns < modified_ns {
+        return fallback_label.clone()
+    }
+    let age_sec = (now_ns - modified_ns) / SEC_NS
+    if age_sec < 60 { return "just now" }
+    if age_sec < 3600 {
+        let mins = age_sec / 60
+        return "$mins min ago"
+    }
+    if age_sec < 86400 {
+        let hours = age_sec / 3600
+        return "${hours}h ago"
+    }
+    if age_sec < 86400 * 7 {
+        let days = age_sec / 86400
+        return if days == 1 { "yesterday" } else { "$days days ago" }
+    }
+    fallback_label.clone()
+}
+
+pub fn format_item_count(n: u64) -> str {
+    if n == 1 { "1 item" } else { "$n items" }
+}
+
+pub fn format_line_count(n: u64) -> str {
+    if n == 1 { "1 line" } else { "$n lines" }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1024 * 1024 {
+        let kb = (bytes + 512) / 1024
+        return "$kb KB"
+    }
+    let tenths = (bytes * 10 + 524_288) / 1_048_576
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac MB"
+}
+
+pub fn format_dims(w: u32, h: u32) -> str { "${w}×${h}" }
+
+pub struct ShotItem {
+    pub path: str
+    pub filename: str
+    pub label: str
+    pub src_w: u32
+    pub src_h: u32
+    pub thumb_w: u32
+    pub thumb_h: u32
+    pub file_bytes: u64
+    pub modified_ns: i64
+    pub selected: bool = false
+    pub image_id: ui.ImageId = ui.ImageId.none()
+}
+
+pub struct SnippetItem {
+    pub id: u64
+    pub title: str
+    pub content: str
+    pub selected: bool = true
+}
+
+pub struct RemovedSnippet {
+    pub index: u64
+    pub item: SnippetItem
+}
+
+@derive(std.Json, Eq)
+pub struct DraftSnippet {
+    pub title: str
+    pub content: str
+    pub selected: bool
+}
+
+@derive(std.Json, Eq)
+pub struct DeckDraft {
+    pub note: str = ""
+    pub snippets: Vec<DraftSnippet> = []
+    pub selected_shots: Vec<str> = []
+}
+
+pub fn DeckDraft.is_empty(d: DeckDraft) -> bool {
+    d.note.trim().is_empty() && d.snippets.is_empty() && d.selected_shots.is_empty()
+}
+
+/// Resolves the private runtime draft file path (`$XDG_RUNTIME_DIR/context-deck-draft.json`).
+pub fn draft_path(runtime_dir: str, home: str) -> str {
+    if !runtime_dir.is_empty() {
+        return std.path.join(runtime_dir, "context-deck-draft.json")
+    }
+    if !home.is_empty() {
+        return std.path.join(home, ".cache/context-deck-draft.json")
+    }
+    ""
+}
+
+priv fn refuse_symlink(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p }
+    }
+    if st.kind is .Symlink {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+}
+
+priv fn remove_if_present(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p }
+    }
+}
+
+/// Deletes the persisted draft file, ignoring missing files and refusing symlinks.
+pub fn delete_draft_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    refuse_symlink(path)?
+    let _ = remove_if_present(path)?
+}
+
+/// Atomically persists `draft` as JSON with strict `0600` permissions (or removes it when empty).
+pub fn save_draft_file(path: str, draft: DeckDraft) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    if draft.is_empty() {
+        delete_draft_file(path)?
+        return
+    }
+    refuse_symlink(path)?
+    let tmp = "$path.tmp"
+    refuse_symlink(tmp)?
+    let _ = remove_if_present(tmp)?
+    let payload = std.json.encode(draft)
+    let fd = std.sys.Fs.open(tmp, .CreateNew)?
+    try {
+        // Lock permissions to `0600` before writing any note/snippet bytes to disk.
+        std.sys.set_file_mode(fd, DRAFT_MODE_0600)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(payload))?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try {
+                std.sys.Fs.remove(tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            fail std.sys.IoError { kind, path: p }
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// Loads a previously persisted draft from a regular (non-symlink) file.
+pub fn load_draft_file(path: str) -> Option<DeckDraft> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) { return .None }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let draft = std.json.decode<DeckDraft>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if draft.is_empty() { return .None }
+    .Some(draft)
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavDir {
+    Left
+    Right
+    Up
+    Down
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavTarget {
+    Shot(u64)
+    Snippet(u64)
+}
+
+@derive(Copy, Eq)
+pub enum Wish {
+    Quit
+    ReloadShots
+    PasteClipboard
+    CaptureRegion
+    ClearDraft
+    SendTo(u64)
+}
+
+pub enum Msg {
+    Noop
+    Quit
+    ReloadShots
+    ToggleShot(u64)
+    PasteClipboard
+    CaptureRegion
+    ToggleSnippet(u64)
+    RemoveSnippet(u64)
+    RemoveFocusedSnippet
+    UndoRemoveSnippet
+    SetNote(str)
+    ToggleMarkdown
+    ClearAll
+    SendDefault
+    SendTo(u64)
+    FocusControl(ui.Id)
+    ExitNote
+    FocusNote
+    NoteFocusChanged(bool)
+    NavFocused(NavTarget)
+    NavMove(NavDir)
+}
+
+pub struct DeckState {
+    pub palette: cachy_kit.Palette = cachy_kit.Palette {}
+    pub shots: Vec<ShotItem> = []
+    pub shot_status: ShotDirStatus = .Ok
+    pub shot_warning: str = ""
+    pub total_pngs: u64 = 0
+    pub snippets: Vec<SnippetItem> = []
+    pub next_snippet_id: u64 = 1
+    pub last_removed_snippet: Option<RemovedSnippet> = .None
+    pub note: str = ""
+    pub notice: str = ""
+    pub notice_error: bool = false
+    pub default_client: u64 = 0
+    pub last_sent_client: Option<u64> = .None
+    pub show_markdown: bool = false
+    pub now_ns: i64 = 0
+    pub capture_context_bin: Option<str> = .None
+    pub capturing: bool = false
+    pub editing_note: bool = true
+    pub nav_target: Option<NavTarget> = .None
+    pub wishes: Vec<Wish> = []
+}
+
+pub fn DeckState.say(mut s: DeckState, text: str, is_error: bool) {
+    s.notice = text.clone()
+    s.notice_error = is_error
+}
+
+pub fn DeckState.toggle_shot(mut s: DeckState, ix: u64) -> bool {
+    if ix >= s.shots.len() { return false }
+    s.shots[ix].selected = !s.shots[ix].selected
+    true
+}
+
+priv fn snippet_title_from(raw: str, id: u64) -> str {
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            return clip_text(trimmed, 68)
+        }
+    }
+    "Snippet #$id"
+}
+
+pub fn DeckState.add_snippet(mut s: DeckState, raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    let id = s.next_snippet_id
+    s.next_snippet_id += 1
+    let title = snippet_title_from(trimmed, id)
+    s.snippets.push(SnippetItem {
+        id
+        title
+        content: trimmed
+        selected: true
+    })
+    true
+}
+
+pub fn DeckState.toggle_snippet(mut s: DeckState, id: u64) -> bool {
+    for i in 0..s.snippets.len() {
+        if s.snippets[i].id == id {
+            s.snippets[i].selected = !s.snippets[i].selected
+            return true
+        }
+    }
+    false
+}
+
+pub fn DeckState.remove_snippet(mut s: DeckState, id: u64) -> bool {
+    for i in 0..s.snippets.len() {
+        if s.snippets[i].id == id {
+            let removed = s.snippets.remove(i) catch { NotFound => return false }
+            s.last_removed_snippet = .Some(RemovedSnippet { index: i, item: removed })
+            return true
+        }
+    }
+    false
+}
+
+/// Restores the most recently removed snippet at its original position.
+pub fn DeckState.undo_remove_snippet(mut s: DeckState) -> bool {
+    let pending = std.mem.take(mut s.last_removed_snippet)
+    let .Some(removed) = pending else { return false }
+    let at = if removed.index <= s.snippets.len() { removed.index } else { s.snippets.len() }
+    let next: Vec<SnippetItem> = []
+    let inserted = false
+    for i in 0..s.snippets.len() {
+        if i == at {
+            next.push(removed.item.clone())
+            inserted = true
+        }
+        next.push(s.snippets[i].clone())
+    }
+    if !inserted {
+        next.push(removed.item)
+    }
+    s.snippets = next
+    true
+}
+
+/// Clears note, snippets, shot selections and undo buffer.
+pub fn DeckState.clear_all(mut s: DeckState) {
+    s.note = ""
+    s.snippets.clear()
+    s.last_removed_snippet = .None
+    s.nav_target = .None
+    for i in 0..s.shots.len() {
+        s.shots[i].selected = false
+    }
+}
+
+/// Keeps `nav_target` within the live screenshot and snippet bounds after reloads or removals.
+pub fn DeckState.clamp_nav_target(mut s: DeckState) {
+    match s.nav_target {
+        .None => ()
+        .Some(.Shot(ix)) => {
+            if s.shots.is_empty() {
+                s.nav_target = if !s.snippets.is_empty() { .Some(.Snippet(0)) } else { .None }
+            } else if ix >= s.shots.len() {
+                s.nav_target = .Some(.Shot(s.shots.len() - 1))
+            }
+        }
+        .Some(.Snippet(ix)) => {
+            if s.snippets.is_empty() {
+                s.nav_target = if !s.shots.is_empty() { .Some(.Shot(s.shots.len() - 1)) } else { .None }
+            } else if ix >= s.snippets.len() {
+                s.nav_target = .Some(.Snippet(s.snippets.len() - 1))
+            }
+        }
+    }
+}
+
+/// Returns the current valid navigation target, or selects the first available shot/snippet.
+pub fn DeckState.default_nav_target(s: DeckState) -> Option<NavTarget> {
+    match s.nav_target {
+        .Some(.Shot(ix)) if ix < s.shots.len() => return .Some(.Shot(ix))
+        .Some(.Snippet(ix)) if ix < s.snippets.len() => return .Some(.Snippet(ix))
+        _ => ()
+    }
+    if !s.shots.is_empty() { return .Some(.Shot(0)) }
+    if !s.snippets.is_empty() { return .Some(.Snippet(0)) }
+    .None
+}
+
+/// Advances keyboard navigation across the 2-column screenshot grid and the snippets list below it.
+pub fn DeckState.step_nav(mut s: DeckState, dir: NavDir) -> Option<NavTarget> {
+    s.clamp_nav_target()
+    let .Some(cur) = s.nav_target else {
+        s.nav_target = s.default_nav_target()
+        return s.nav_target
+    }
+    let next: NavTarget = match cur {
+        .Shot(ix) => match dir {
+            .Left => if ix > 0 { .Shot(ix - 1) } else { .Shot(ix) }
+            .Right => if ix + 1 < s.shots.len() { .Shot(ix + 1) } else { .Shot(ix) }
+            .Up => if ix >= SHOT_GRID_COLS { .Shot(ix - SHOT_GRID_COLS) } else { .Shot(ix) }
+            .Down => {
+                if ix + SHOT_GRID_COLS < s.shots.len() {
+                    .Shot(ix + SHOT_GRID_COLS)
+                } else if (ix % SHOT_GRID_COLS) == 1 && ix + 1 < s.shots.len() {
+                    // Right column above an incomplete last row lands on that trailing shot before crossing.
+                    .Shot(s.shots.len() - 1)
+                } else if !s.snippets.is_empty() {
+                    .Snippet(0)
+                } else {
+                    .Shot(ix)
+                }
+            }
+        }
+        .Snippet(ix) => match dir {
+            .Up => {
+                if ix > 0 {
+                    .Snippet(ix - 1)
+                } else if !s.shots.is_empty() {
+                    let bottom_left = ((s.shots.len() - 1) / SHOT_GRID_COLS) * SHOT_GRID_COLS
+                    .Shot(bottom_left)
+                } else {
+                    .Snippet(ix)
+                }
+            }
+            .Down => if ix + 1 < s.snippets.len() { .Snippet(ix + 1) } else { .Snippet(ix) }
+            .Left | .Right => .Snippet(ix)
+        }
+    }
+    s.nav_target = .Some(next)
+    s.nav_target
+}
+
+/// Resolves the `ui.Id` corresponding to `s.nav_target`, or `ui.Id.none()` when the deck has no items.
+pub fn nav_focus_id(s: DeckState) -> ui.Id {
+    match s.nav_target {
+        .Some(.Shot(ix)) if ix < s.shots.len() => shot_card_id(ix)
+        .Some(.Snippet(ix)) if ix < s.snippets.len() => snippet_pick_id(s.snippets[ix].id)
+        _ => ui.Id.none()
+    }
+}
+
+pub fn DeckState.to_draft(s: DeckState) -> DeckDraft {
+    let snippets: Vec<DraftSnippet> = []
+    for i in 0..s.snippets.len() {
+        snippets.push(DraftSnippet {
+            title: s.snippets[i].title.clone()
+            content: s.snippets[i].content.clone()
+            selected: s.snippets[i].selected
+        })
+    }
+    let selected_shots: Vec<str> = []
+    for i in 0..s.shots.len() {
+        if s.shots[i].selected {
+            selected_shots.push(s.shots[i].path.clone())
+        }
+    }
+    DeckDraft {
+        note: s.note.clone()
+        snippets
+        selected_shots
+    }
+}
+
+/// Restores a persisted draft onto `s`, matching saved screenshot paths against loaded shots.
+pub fn DeckState.apply_draft(mut s: DeckState, draft: DeckDraft) -> bool {
+    if draft.is_empty() { return false }
+    s.note = draft.note.clone()
+    for i in 0..draft.snippets.len() {
+        let ds = draft.snippets[i]
+        let id = s.next_snippet_id
+        s.next_snippet_id += 1
+        s.snippets.push(SnippetItem {
+            id
+            title: if ds.title.is_empty() { snippet_title_from(ds.content, id) } else { ds.title.clone() }
+            content: ds.content.clone()
+            selected: ds.selected
+        })
+    }
+    for i in 0..s.shots.len() {
+        for j in 0..draft.selected_shots.len() {
+            if s.shots[i].path == draft.selected_shots[j] {
+                s.shots[i].selected = true
+                break
+            }
+        }
+    }
+    true
+}
+
+pub fn DeckState.selected_shot_count(s: DeckState) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.shots.len() {
+        if s.shots[i].selected { count += 1 }
+    }
+    count
+}
+
+pub fn DeckState.selected_snippet_count(s: DeckState) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.snippets.len() {
+        if s.snippets[i].selected { count += 1 }
+    }
+    count
+}
+
+pub fn DeckState.has_note(s: DeckState) -> bool {
+    !s.note.trim().is_empty()
+}
+
+pub fn DeckState.has_content(s: DeckState) -> bool {
+    s.selected_shot_count() > 0 || !s.snippets.is_empty() || s.has_note()
+}
+
+pub fn DeckState.piece_count(s: DeckState) -> u64 {
+    let total = s.selected_shot_count() + s.selected_snippet_count()
+    if s.has_note() { total + 1 } else { total }
+}
+
+/// Counts Unicode scalar values so the UI reports human character count accurately.
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+priv fn fence_for(body: str) -> str {
+    if body.contains("```") { "````" } else { "```" }
+}
+
+/// Builds the full Markdown context bundle ready to copy and open in an AI client.
+/// Returns an empty string when no screenshots, snippets or note are active.
+pub fn build_markdown(s: DeckState) -> str {
+    if s.piece_count() == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("## Context\n")
+
+    if s.selected_shot_count() > 0 {
+        out.push_str("\n### Screenshots\n")
+        for i in 0..s.shots.len() {
+            if !s.shots[i].selected { continue }
+            out.push_str("- `")
+            out.push_str(s.shots[i].path)
+            out.push_str("` (")
+            out.push_str(format_dims(s.shots[i].src_w, s.shots[i].src_h))
+            out.push_str(", ")
+            out.push_str(format_bytes(s.shots[i].file_bytes))
+            out.push_str(")\n")
+        }
+    }
+
+    if s.selected_snippet_count() > 0 {
+        out.push_str("\n### Snippets\n")
+        let idx: u64 = 0
+        for i in 0..s.snippets.len() {
+            if !s.snippets[i].selected { continue }
+            idx += 1
+            let fence = fence_for(s.snippets[i].content)
+            out.push_str("\n#### ")
+            out.push_u64(idx)
+            out.push_str(". ")
+            out.push_str(s.snippets[i].title)
+            out.push_str("\n")
+            out.push_str(fence)
+            out.push_str("text\n")
+            out.push_str(s.snippets[i].content)
+            out.push_str("\n")
+            out.push_str(fence)
+            out.push_str("\n")
+        }
+    }
+
+    let note_trimmed = s.note.trim()
+    if !note_trimmed.is_empty() {
+        out.push_str("\n### Note\n")
+        out.push_str(note_trimmed)
+        out.push_str("\n")
+    }
+
+    out.to_str() ?? ""
+}
+
+pub struct PreviewSlice {
+    pub lines: Vec<str>
+    pub hidden_lines: u64
+}
+
+/// Extracts up to `max_lines` non-empty preview lines, clipping each line cleanly.
+pub fn preview_lines(md: str, max_lines: u64, max_bytes_per_line: u64) -> PreviewSlice {
+    let lines: Vec<str> = []
+    let total_non_empty: u64 = 0
+    for raw_line in md.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() { continue }
+        total_non_empty += 1
+        if lines.len() < max_lines {
+            lines.push(clip_text(raw_line, max_bytes_per_line))
+        }
+    }
+    let hidden = if total_non_empty > lines.len() { total_non_empty - lines.len() } else { 0 }
+    PreviewSlice { lines, hidden_lines: hidden }
+}
+
+/// Applies a UI message to state and queues any host-side action in `s.wishes`.
+pub fn on(mut s: DeckState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Noop => ()
+        .Quit => {
+            s.wishes.push(.Quit)
+            cmds.quit()
+        }
+        .ReloadShots => {
+            s.wishes.push(.ReloadShots)
+        }
+        .ToggleShot(ix) => {
+            if s.toggle_shot(ix) {
+                s.nav_target = .Some(.Shot(ix))
+            }
+        }
+        .PasteClipboard => {
+            s.wishes.push(.PasteClipboard)
+        }
+        .CaptureRegion => {
+            if !s.capturing && s.capture_context_bin.is_some() {
+                s.wishes.push(.CaptureRegion)
+            }
+        }
+        .ToggleSnippet(id) => {
+            if s.toggle_snippet(id) {
+                for i in 0..s.snippets.len() {
+                    if s.snippets[i].id == id {
+                        s.nav_target = .Some(.Snippet(i))
+                        break
+                    }
+                }
+            }
+        }
+        .RemoveSnippet(id) => {
+            if s.remove_snippet(id) {
+                s.clamp_nav_target()
+                s.say("Snippet removed", false)
+                if !s.editing_note {
+                    cmds.focus(nav_focus_id(s))
+                }
+            }
+        }
+        .RemoveFocusedSnippet => {
+            if s.nav_target is .Some(.Snippet(ix)) && ix < s.snippets.len() {
+                let id = s.snippets[ix].id
+                if s.remove_snippet(id) {
+                    s.clamp_nav_target()
+                    s.say("Snippet removed", false)
+                    cmds.focus(nav_focus_id(s))
+                }
+            }
+        }
+        .UndoRemoveSnippet => {
+            let target_ix: Option<u64> = match s.last_removed_snippet {
+                .Some(r) => .Some(r.index)
+                .None => .None
+            }
+            if s.undo_remove_snippet() {
+                s.say("Snippet restored", false)
+                if !s.editing_note {
+                    if target_ix is .Some(ix) {
+                        let clamped = if ix < s.snippets.len() { ix } else { s.snippets.len() - 1 }
+                        s.nav_target = .Some(.Snippet(clamped))
+                        cmds.focus(nav_focus_id(s))
+                    }
+                }
+            }
+        }
+        .SetNote(text) => {
+            s.note = text
+        }
+        .ToggleMarkdown => {
+            s.show_markdown = !s.show_markdown
+        }
+        .ClearAll => {
+            s.clear_all()
+            s.editing_note = true
+            s.wishes.push(.ClearDraft)
+            s.say("Deck cleared", false)
+            cmds.focus(note_field_id())
+        }
+        .SendDefault => {
+            let ix = if s.default_client < CLIENT_IDS.len() { s.default_client } else { 0 }
+            s.wishes.push(.SendTo(ix))
+        }
+        .SendTo(client_ix) => {
+            if client_ix < CLIENT_IDS.len() {
+                s.wishes.push(.SendTo(client_ix))
+            }
+        }
+        .FocusControl(id) => {
+            s.editing_note = id == note_field_id()
+            cmds.focus(id)
+        }
+        .ExitNote => {
+            s.editing_note = false
+            s.nav_target = s.default_nav_target()
+            cmds.focus(nav_focus_id(s))
+        }
+        .FocusNote => {
+            s.editing_note = true
+            cmds.focus(note_field_id())
+        }
+        .NoteFocusChanged(focused) => {
+            s.editing_note = focused
+        }
+        .NavFocused(target) => {
+            s.editing_note = false
+            s.nav_target = .Some(target)
+            s.clamp_nav_target()
+        }
+        .NavMove(dir) => {
+            s.editing_note = false
+            let _ = s.step_nav(dir)
+            cmds.focus(nav_focus_id(s))
+        }
+    }
+    move cmds
+}

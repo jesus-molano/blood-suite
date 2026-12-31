@@ -1,0 +1,363 @@
+/// The HUD's frame, painted with the live Noctalia palette. `ui.kit` buttons, tabs and key chips
+/// only take its own fixed themes, so those pieces are built here on `ui.View`.
+namespace keybind_hud
+
+pub const PANEL_W: f32 = 860.0
+pub const PANEL_H: f32 = 600.0
+
+pub const ROW_H: f32 = 36.0
+const ROW_GAP: f32 = 2.0
+pub const ROW_PITCH: f32 = 38.0
+/// Height of the visible list: eleven compact rows without scrolling.
+pub const LIST_H: f32 = 416.0
+
+const KEYS_W: f32 = 192.0
+const CHIP_GAP: f32 = 4.0
+const ELLIPSIS: str = "…"
+const DESC_MAX_ALL: u64 = 52
+const DESC_MAX_TAB: u64 = 70
+const CHIP_MAX_CHARS: u64 = 16
+
+const TAB_ICONS: [str; 6] = [
+    "",
+    noctalia_ui.ICON_WINDOW,
+    noctalia_ui.ICON_LAYERS,
+    noctalia_ui.ICON_TERMINAL,
+    noctalia_ui.ICON_UNMUTE,
+    noctalia_ui.ICON_KEYBOARD,
+]
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn write(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, c: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(c)) })
+    v.text(key, text, st)
+}
+
+priv fn scalar_len(text: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        n += 1
+    }
+    n
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalars, appending `…` when cut.
+pub fn truncate_text(text: str, max_chars: u64) -> str {
+    if max_chars == 0 { return "" }
+    let n: u64 = 0
+    let cut: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        n += 1
+        if n == max_chars - 1 { cut = at }
+        if n > max_chars {
+            if max_chars == 1 { return ELLIPSIS }
+            let end = cut
+            while end > 0 && text.byte(end - 1) == ' ' { end -= 1 }
+            return "${text[0..end]}$ELLIPSIS"
+        }
+    }
+    text.clone()
+}
+
+priv fn chip_width(label: str) -> f32 {
+    if label == THEN || label == ELLIPSIS { return 12.0 }
+    std.num.max(22.0, scalar_len(label).to_f32() * 7.2 + 14.0)
+}
+
+/// Fits a sequence of key chips inside `max_w` points, clamping overlong labels and replacing
+/// overflow chips with a trailing `…`.
+pub fn fit_chips(chips: Vec<str>, max_w: f32) -> Vec<str> {
+    let clamped: Vec<str> = []
+    let total: f32 = 0.0
+    for i in 0..chips.len() {
+        let label = if chips[i] == THEN { THEN } else { truncate_text(chips[i], CHIP_MAX_CHARS) }
+        if i > 0 { total += CHIP_GAP }
+        total += chip_width(label)
+        clamped.push(label)
+    }
+    if total <= max_w { return clamped }
+    let out: Vec<str> = []
+    let used: f32 = 0.0
+    let reserve = CHIP_GAP + chip_width(ELLIPSIS)
+    for c in clamped {
+        let step = (if out.is_empty() { 0.0 } else { CHIP_GAP }) + chip_width(c)
+        if !out.is_empty() && used + step + reserve > max_w { break }
+        used += step
+        out.push(c.clone())
+    }
+    out.push(ELLIPSIS.clone())
+    out
+}
+
+priv fn chip(mut v: ui.View<Msg>, ix: u64, label: str, p: cachy_kit.Palette) {
+    if label == THEN || label == ELLIPSIS {
+        let st = v.style(ui.Style { font: ui.Font.sized(12.0, noctalia_ui.FACE_STRONG), color: .Some(rgb(p.on_surface_variant)) })
+        v.row_ix(ix, ui.Box { w: .Hug, align: .Center }) { mut v => v.text("sep", label, st) }
+        return
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(p.surface_variant))
+        border: .Some(rgb(p.outline).with_alpha(0.45))
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Fixed(22.0), min_w: 22.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        write(mut v, "key", label, 11.0, noctalia_ui.FACE_DIGITS, p.on_surface)
+    }
+}
+
+priv fn selected_accent(p: cachy_kit.Palette) -> u32 {
+    if ui.tokens.contrast_ratio(p.primary, p.hover) >= 3.0 { p.primary } else { p.on_hover }
+}
+
+priv fn run_indicator(mut v: ui.View<Msg>, ix: u64, p: cachy_kit.Palette) {
+    let fg = rgb(selected_accent(p))
+    let bg = fg.with_alpha(0.14)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, noctalia_ui.FACE_ICON, .Center)
+        bg: .Some(bg)
+        hover_bg: .Some(fg.with_alpha(0.24))
+        pressed_bg: .Some(fg.with_alpha(0.32))
+        color: .Some(fg)
+        radius: 4.0
+        pad: ui.Insets.xy(0.0, 0.0)
+    })
+    v.button_box("run", noctalia_ui.ICON_LINK_EXTERNAL, .Fixed(26.0), .Fixed(22.0), st, .RunAt(ix))
+}
+
+priv fn entry_row(
+    mut v: ui.View<Msg>,
+    ix: u64,
+    e: Entry,
+    selected: bool,
+    show_category: bool,
+    show_hairline: bool,
+    p: cachy_kit.Palette,
+) {
+    let row_st = v.style(ui.Style {
+        bg: if selected { .Some(rgb(p.hover)) } else { .None }
+        hover_bg: .Some(if selected { rgb(p.hover) } else { rgb(p.hover).with_alpha(0.55) })
+        radius: 6.0
+        pad: ui.Insets { left: 0.0, right: 10.0, top: 0.0, bottom: 0.0 }
+    })
+    let bar_st = v.style(ui.Style {
+        bg: if selected { .Some(rgb(p.primary)) } else { .None }
+        radius: 1.0
+    })
+    let clip_st = v.style(ui.Style { clip_children: true })
+    let line_st = v.style(ui.Style { bg: .Some(rgb(p.outline).with_alpha(0.14)) })
+    let chips = fit_chips(e.chips, KEYS_W)
+    let desc = truncate_text(e.description, if show_category { DESC_MAX_ALL } else { DESC_MAX_TAB })
+    v.col_ix(ix, ui.Box { h: .Fixed(ROW_H) }) { mut v =>
+        v.row("item", ui.Box { h: .Fill, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+            v.on_click(Msg.Select(ix))
+            v.describe_label(e.description)
+            v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(20.0), style: bar_st })
+            v.row("keys", ui.Box { w: .Fixed(KEYS_W), gap: CHIP_GAP, align: .Center, style: clip_st }) { mut v =>
+                for i in 0..chips.len() { chip(mut v, i, chips[i], p) }
+            }
+            v.row("what", ui.Box { align: .Center, style: clip_st }) { mut v =>
+                write(mut v, "text", desc, 13.0, noctalia_ui.FACE_BODY, if selected { p.on_hover } else { p.on_surface })
+            }
+            if show_category {
+                v.row("cat", ui.Box { w: .Fixed(124.0), align: .Center, justify: .End, style: clip_st }) { mut v =>
+                    write(mut v, "label", e.category.label(), 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+                }
+            }
+            v.row("act", ui.Box { w: .Fixed(30.0), align: .Center, justify: .End }) { mut v =>
+                if selected {
+                    if e.action.is_empty() {
+                        v.row("ref", ui.Box { w: .Fixed(26.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                            write(mut v, "ico", noctalia_ui.ICON_EYE, 13.0, noctalia_ui.FACE_ICON, p.on_surface_variant)
+                        }
+                    } else {
+                        run_indicator(mut v, ix, p)
+                    }
+                }
+            }
+        }
+        if show_hairline {
+            v.rect("hairline", ui.Box { h: .Fixed(1.0), style: line_st })
+        }
+    }
+}
+
+priv fn header(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let div_st = v.style(ui.Style { bg: .Some(rgb(p.outline).with_alpha(0.28)) })
+    v.row("header", ui.Box { h: .Fixed(24.0), gap: 10.0, align: .Center }) { mut v =>
+        write(mut v, "title", TITLE, 17.0, noctalia_ui.FACE_TITLE, p.on_surface)
+        v.space()
+        write(mut v, "source", if s.source == .Live { "Live Hyprland" } else { "Lua fallback" }, 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        v.rect("div", ui.Box { w: .Fixed(1.0), h: .Fixed(12.0), style: div_st })
+        write(mut v, "count", "${s.shown.len()} of ${s.entries.len()}", 11.5, noctalia_ui.FACE_DIGITS, p.on_surface)
+    }
+}
+
+priv fn search(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let bar_st = v.style(ui.Style {
+        bg: .Some(rgb(p.surface_variant))
+        border: .Some(if s.searching { rgb(p.primary).with_alpha(0.60) } else { rgb(p.outline).with_alpha(0.45) })
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let field_st = v.style(ui.Style {
+        font: ui.Font.sized(14.5, noctalia_ui.FACE_BODY)
+        color: .Some(rgb(p.on_surface))
+        caret_ink: .Some(rgb(p.primary))
+        bg: .Some(rgb(p.surface_variant))
+        hover_bg: .Some(rgb(p.surface_variant))
+        pressed_bg: .Some(rgb(p.surface_variant))
+        pad: ui.Insets.xy(0.0, 7.0)
+    })
+    let mode_label = if s.searching { "Search" } else { "Navigate · /" }
+    let mode_color = if s.searching { p.on_surface_variant } else { p.primary }
+    v.row("search_bar", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+        write(mut v, "icon", noctalia_ui.ICON_SEARCH, 14.0, noctalia_ui.FACE_ICON, if s.searching { p.primary } else { p.on_surface_variant })
+        v.field("search", "Search keybinds, actions, or categories", s.query, ui.FieldSpec { h: .Fixed(34.0), style: field_st }) { move text => Msg.Search(text) }
+        write(mut v, "mode", mode_label, 11.0, noctalia_ui.FACE_DIGITS, mode_color)
+    }
+}
+
+priv fn tabs(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    let line_st = v.style(ui.Style { bg: .Some(rgb(p.outline).with_alpha(0.14)) })
+    v.col("tabs_wrap", ui.Box { h: .Fixed(30.0) }) { mut v =>
+        v.row("tabs", ui.Box { h: .Fixed(29.0), gap: 4.0, align: .Center }) { mut v =>
+            for i in 0..TABS.len() {
+                let on = i == s.tab
+                let tab_st = v.style(ui.Style {
+                    bg: if on { .Some(rgb(p.hover)) } else { .None }
+                    hover_bg: .Some(if on { rgb(p.hover) } else { rgb(p.hover).with_alpha(0.55) })
+                    radii: .Some(ui.CornerRadii { tl: 6.0, tr: 6.0, br: 0.0, bl: 0.0 })
+                })
+                let under_st = v.style(ui.Style {
+                    bg: if on { .Some(rgb(p.primary)) } else { .None }
+                })
+                v.col("tab$i", ui.Box { w: .Hug, h: .Fixed(29.0), style: tab_st }) { mut v =>
+                    v.on_click(Msg.Pick(i))
+                    if on { v.describe(ui.SELECTABLE | ui.SELECTED, TABS[i]) } else { v.describe(ui.SELECTABLE, TABS[i]) }
+                    v.row("lbl", ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        let icon = TAB_ICONS[i]
+                        if !icon.is_empty() {
+                            write(mut v, "ico", icon, 12.5, noctalia_ui.FACE_ICON, if on { p.primary } else { p.on_surface_variant })
+                        }
+                        write(mut v, "name", TABS[i], 12.0, if on { noctalia_ui.FACE_STRONG } else { noctalia_ui.FACE_BODY }, if on { p.on_surface } else { p.on_surface_variant })
+                        write(mut v, "cnt", "${s.in_tab(i)}", 11.0, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+                    }
+                    v.rect("bar", ui.Box { h: .Fixed(2.0), style: under_st })
+                }
+            }
+        }
+        v.rect("tabs_rule", ui.Box { h: .Fixed(1.0), style: line_st })
+    }
+}
+
+priv fn hint(mut v: ui.View<Msg>, ix: u64, keys: str, does: str, p: cachy_kit.Palette) {
+    v.row_ix(ix, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        write(mut v, "keys", keys, 11.0, noctalia_ui.FACE_DIGITS, p.on_surface)
+        write(mut v, "does", does, 11.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+    }
+}
+
+priv fn footer(mut v: ui.View<Msg>, s: State) {
+    let p = s.palette
+    v.row("footer", ui.Box { h: .Fixed(18.0), gap: 14.0, align: .Center }) { mut v =>
+        if !s.notice.is_empty() {
+            write(mut v, "notice", s.notice, 11.5, noctalia_ui.FACE_STRONG, p.on_surface)
+        } else if s.searching {
+            hint(mut v, 0, "^J ^K", "move", p)
+            hint(mut v, 1, "^D ^U", "page", p)
+            hint(mut v, 2, "^H ^L / Tab", "tab", p)
+            hint(mut v, 3, "Enter", "run", p)
+            hint(mut v, 4, "Esc", if s.query.is_empty() { "navigate" } else { "clear" }, p)
+        } else {
+            hint(mut v, 0, "j k / d u / g G", "move", p)
+            hint(mut v, 1, "h l / 1-6", "tab", p)
+            hint(mut v, 2, "/", "search", p)
+            hint(mut v, 3, "Enter", "run", p)
+            hint(mut v, 4, "q / Esc", "close", p)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let show_category = s.tab == 0
+    let root = v.style(ui.Style {
+        bg: .Some(rgb(p.surface))
+        border: .Some(rgb(p.outline).with_alpha(0.35))
+        border_w: 1.0
+        radius: 12.0
+        clip_children: true
+        pad: ui.Insets.xy(20.0, 16.0)
+    })
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        header(mut v, s)
+        search(mut v, s)
+        tabs(mut v, s)
+        v.scroll("list", ui.Box { h: .Fixed(LIST_H), gap: ROW_GAP }) { mut v =>
+            let total = s.shown.len()
+            for i in 0..total {
+                let selected = i == s.selected
+                let show_hairline = !selected && i + 1 < total && i + 1 != s.selected
+                entry_row(mut v, i, s.entries[s.shown[i]], selected, show_category, show_hairline, p)
+            }
+            if s.shown.is_empty() {
+                let empty_msg = if s.query.is_empty() { "No matches" } else { "No matches for \"${s.query}\"" }
+                write(mut v, "none", empty_msg, 13.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            }
+        }
+        footer(mut v, s)
+    }
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(.Escape, plain, .Escape)
+    v.key(.Enter, plain, .Run)
+    v.key(.Up, plain, .Up)
+    v.key(.Down, plain, .Down)
+    v.key(.PageUp, plain, .PageUp)
+    v.key(.PageDown, plain, .PageDown)
+    v.key(.Tab, plain, .NextTab)
+    v.key(.Tab, shift, .PrevTab)
+    noctalia_ui.bind_ctrl(mut v, 'n', .Down)
+    noctalia_ui.bind_ctrl(mut v, 'j', .Down)
+    noctalia_ui.bind_ctrl(mut v, 'p', .Up)
+    noctalia_ui.bind_ctrl(mut v, 'k', .Up)
+    noctalia_ui.bind_ctrl(mut v, 'd', .HalfPageDown)
+    noctalia_ui.bind_ctrl(mut v, 'u', .HalfPageUp)
+    noctalia_ui.bind_ctrl(mut v, 'h', .PrevTab)
+    noctalia_ui.bind_ctrl(mut v, 'l', .NextTab)
+    // Single-key navigation: focused `v.field` claims plain/shifted chars and Left/Right ahead of
+    // `View.key`, so these activate automatically once focus leaves the search field.
+    v.key(.Char { ch: 'j' }, plain, .Down)
+    v.key(.Char { ch: 'k' }, plain, .Up)
+    v.key(.Char { ch: 'd' }, plain, .HalfPageDown)
+    v.key(.Char { ch: 'u' }, plain, .HalfPageUp)
+    v.key(.Char { ch: 'g' }, plain, .First)
+    v.key(.Char { ch: 'G' }, shift, .Last)
+    v.key(.Char { ch: 'G' }, plain, .Last)
+    v.key(.Char { ch: 'g' }, shift, .Last)
+    v.key(.Char { ch: 'h' }, plain, .PrevTab)
+    v.key(.Char { ch: 'l' }, plain, .NextTab)
+    v.key(.Left, plain, .PrevTab)
+    v.key(.Right, plain, .NextTab)
+    v.key(.Char { ch: '1' }, plain, .Pick(0))
+    v.key(.Char { ch: '2' }, plain, .Pick(1))
+    v.key(.Char { ch: '3' }, plain, .Pick(2))
+    v.key(.Char { ch: '4' }, plain, .Pick(3))
+    v.key(.Char { ch: '5' }, plain, .Pick(4))
+    v.key(.Char { ch: '6' }, plain, .Pick(5))
+    noctalia_ui.bind_slash(mut v, .FocusSearch)
+    v.key(.Char { ch: 'q' }, plain, .Close)
+}

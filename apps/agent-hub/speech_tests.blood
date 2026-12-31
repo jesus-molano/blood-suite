@@ -1,0 +1,30 @@
+namespace agent_hub
+
+test "clean_transcript joins lines and drops stamps and sound tags" {
+    let raw = "\n[00:00:00.000 --> 00:00:02.000]   ¿Cómo van los\n threads de hoy?\n [MÚSICA]\n"
+    assert clean_transcript(raw) == Option<str>.Some("¿Cómo van los threads de hoy?")
+}
+
+test "clean_transcript rejects what whisper invents from silence" {
+    for raw in ["", " \n", " Gracias por ver el video.", "¡Suscríbete al canal!", "[BLANK_AUDIO]", "(música)", "Subtítulos realizados por la comunidad de Amara.org", " 2 Code, Hyprland, Noctalia, Blood", "commit, branch, pull request."] {
+        assert clean_transcript(raw).is_none()
+    }
+}
+
+test "clean_transcript keeps real orders that resemble noise" {
+    for raw in ["Gracias por ver el estado, ahora archiva el thread de Neon", "Hyprland", "Thanks, now archive the Neon thread", "Abre un thread sobre dotfiles", "Gracias por ver el video de Blood, resúmelo"] {
+        assert clean_transcript(raw).is_some()
+    }
+}
+
+test "chimes decode as short sound and a muted recording is silence" {
+    let on = chime(true)?
+    let off = chime(false)?
+    assert has_sound(on)
+    assert has_sound(off)
+    assert on != off
+    let clip = audio.decode_wav_mono(on)?
+    assert clip.samples.len() == 6720
+    let quiet: Vec<f32> = Vec.filled(16000, 0.0002)
+    assert !has_sound(audio.encode_wav_mono_i16(quiet, 16000)?)
+}

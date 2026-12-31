@@ -1,0 +1,207 @@
+/// Agent Hub: a floating Wayland window to run T3 Code threads by voice or text and to review what
+/// the agents left in every repository.
+namespace agent_hub
+
+const APP: str = "agent-hub"
+const TITLE: str = "Agent Hub"
+const FRAME_MS: u64 = 16
+const IDLE_MS: u64 = 100
+const THEME_NS: u64 = 1_500_000_000
+/// How often the repositories are read again while they matter.
+const RESCAN_NS: u64 = 15_000_000_000
+const USAGE: str = """
+Usage: agent-hub [--worktrees] [--window] [--chimes] [--toggle]
+       agent-hub --screenshot PATH.png [voice|worktrees]
+
+  --worktrees   open the Worktrees & Diffs tab
+  --window      use a regular window instead of the floating panel
+  --chimes      play a tone when dictation starts and stops
+  --toggle      close the running instance, or open one if there is none
+  --screenshot  save a screenshot without using a window, microphone or network
+  --help        show this help
+"""
+
+@derive(Copy, Eq, Show)
+pub struct Launch {
+    pub tab: Tab = .Voice
+    pub standard: bool = false
+    pub chimes: bool = false
+    pub toggle: bool = false
+}
+
+/// Reads the options that open the window, or `.None` when one is unknown.
+pub fn parse_args(args: [str]) -> Option<Launch> {
+    let out = Launch {}
+    for arg in args {
+        match arg {
+            "--worktrees" => out.tab = .Trees
+            "--window" => out.standard = true
+            "--chimes" => out.chimes = true
+            "--toggle" => out.toggle = true
+            _ => return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn fail_with(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$APP: $message")
+    1
+}
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+/// Whether the repositories on screen, or behind the linked one, are old enough to read again. Not
+/// while a voice step runs: the pause would show in the scale.
+pub fn Session.wants_scan(s: Session, now: u64) -> bool {
+    s.trees.loaded && !s.phase.is_busy() && (s.tab == .Trees || s.linked.is_some())
+        && now.saturating_sub(s.trees.scanned_ns) >= RESCAN_NS
+}
+
+/// Whether someone asked this process to end, as `--toggle` does.
+priv fn told_to_stop(watch: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    let .Some(w) = watch else { return false }
+    let got = std.sys.Signals.try_recv(w) catch { std.sys.IoError { .. } => return false }
+    got.is_some()
+}
+
+priv fn run_window(opts: Launch) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals } {
+    // Ending by the loop, and not by the signal, stops the recorder and deletes the MCP config.
+    let watch: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int, .Hup])
+    defer { if move watch is .Some(w) { std.sys.SignalWatcher.close(move w) catch { std.sys.IoError { .. } => warn("could not restore signal handling") } } }
+    let theme = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    let s = Session { palette: theme.poll() ?? cachy_kit.Palette {} }
+    s.show_tab(opts.tab)
+    let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, s.palette, ui.WaylandOptions {}, opts.standard)
+    if !sh.is_open() { return fail_with("could not open the window (Wayland or Vulkan is unavailable)") }
+    defer sh.close()
+    let _ = noctalia_ui.load_fonts(mut sh)
+    s.icons = noctalia_ui.load_icons(mut sh)
+    let tools = Tools.installed(home())
+    tools.chimes = opts.chimes
+    let q = Engine.open(tools, cachy_kit.runtime_dir() ?? "/tmp") catch { std.sys.IoError { .. } => {
+        return fail_with("could not create the private temporary folder")
+    } }
+    let w = ui.Scene.new<Msg>(PANEL_W, PANEL_H)
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let themed = std.sys.Clock.now()
+    let noticed = ""
+    let seen = s.talk_mark()
+    loop {
+        if told_to_stop(watch) { break }
+        let before = s.phase
+        if s.wants_scan(std.sys.Clock.now()) { s.wishes.push(.Scan) }
+        let wishes = std.mem.take(mut s.wishes)
+        for wish in wishes { q.run(mut s, wish) }
+        if !wishes.is_empty() { w.invalidate() }
+        if s.closing { break }
+        q.poll(mut s)
+        if std.mem.take(mut s.uncopied) is .Some(text) {
+            s.notice = if sh.clipboard_write(text) { COPIED.clone() } else { "Could not copy the reply" }
+        }
+        // Actions outside the conversation finish without changing the phase.
+        if s.notice != noticed {
+            noticed = s.notice.clone()
+            w.invalidate()
+        }
+        let now = std.sys.Clock.now()
+        s.now_ns = now
+        if now - themed >= THEME_NS {
+            themed = now
+            let light = s.palette.is_light
+            if theme.poll() is .Some(p) {
+                if p.is_light != light { let _ = sh.set_theme(noctalia_ui.window_theme(p)) }
+                s.palette = p
+                w.invalidate()
+            }
+        }
+        // The elapsed time is on screen, so a busy phase repaints every frame.
+        let lively = s.phase.is_busy()
+        if lively || s.phase != before { w.invalidate() }
+        let kind = w.step_host_with(s, mut sh, draw)
+        let mark = s.talk_mark()
+        let grew = mark != seen
+        if grew {
+            seen = mark
+            show_latest(mut w, mut s)
+        }
+        let moved = apply_moves(mut w, mut s)
+        let active = w.wants_frame() || lively || grew || moved
+        if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            let _ = sh.present(mut w, kind, active)
+        }
+        let wait_ms: u64 = if active { FRAME_MS } else { IDLE_MS }
+        for i in 0..events.len { events[i].kind = 0 }
+        if !sh.poll_inputs_with(wait_ms, mut events, mut w, mut s, ui.OutlineText {}, draw, on) { break }
+        if s.spaces > 0 {
+            s.press_space(space_presses(events))
+            w.invalidate()
+        }
+    }
+    q.close()
+    0
+}
+
+/// Opens the window unless there is one already. Without a private runtime folder there is nowhere
+/// safe to keep the lock, so every launch opens its own.
+priv fn run_single(opts: Launch) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals } {
+    let .Some(base) = cachy_kit.runtime_dir() else { return run_window(opts) }
+    let got = cachy_kit.acquire(base, APP, opts.toggle) catch {
+        std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => return fail_with("could not check whether it is already running")
+    }
+    match got {
+        .Owned(lock) => {
+            defer lock.release()
+            run_window(opts)
+        }
+        .ToggledOff => 0
+        .AlreadyRunning => fail_with("already running; use --toggle to close it")
+    }
+}
+
+/// Renders one frame offscreen. It never opens the engine, so it starts no process; it only reads
+/// the repositories, for the worktrees tab and for the context linked to the sample conversation.
+priv fn run_screenshot(path: str, tab: Tab) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let theme = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    let s = Session.demo()
+    s.palette = theme.poll() ?? cachy_kit.Palette {}
+    s.scan(Tools.installed(home()))
+    if s.trees.current() is .Some(i) {
+        if tab == .Voice && s.trees.repos[i].open_error.is_empty() { s.linked = .Some(s.trees.repos[i].context()) }
+    }
+    s.show_tab(tab)
+    s.wishes = []
+    let sh = noctalia_ui.open_headless(PANEL_W, PANEL_H, TITLE, s.palette)
+    if !sh.is_open() { return fail_with("could not open the offscreen GPU surface") }
+    defer sh.close()
+    if !noctalia_ui.load_fonts(mut sh) { return fail_with("system fonts not found") }
+    if !noctalia_ui.load_icons(mut sh) { return fail_with("JetBrainsMono Nerd Font not found") }
+    let w = ui.Scene.new<Msg>(PANEL_W, PANEL_H)
+    w.input_with(mut s, .Tick { now_ns: std.sys.Clock.now() }, draw, on)
+    let _ = w.step_host_with(s, mut sh, draw)
+    show_latest(mut w, mut s)
+    let _ = apply_moves(mut w, mut s)
+    let kind = w.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    if !sh.screenshot(path) { return fail_with("could not save $path") }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+        let args = std.os.args()
+        if args.contains("--help") {
+            std.sys.Stdio.write_out(USAGE) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if args.len() >= 2 && args.len() <= 3 && args[0] == "--screenshot" {
+            let view = if args.len() == 3 { args[2].clone() } else { "voice" }
+            if view == "voice" { return run_screenshot(args[1], .Voice) }
+            if view == "worktrees" { return run_screenshot(args[1], .Trees) }
+        } else if parse_args(args) is .Some(opts) {
+            return run_single(opts)
+        }
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    }
+}

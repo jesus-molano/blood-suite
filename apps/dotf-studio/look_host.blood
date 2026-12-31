@@ -1,0 +1,238 @@
+/// Files, processes and clipboard behind the appearance tab. `adopt_accent` is the only writer here,
+/// and it writes only below the checkout of the `Places` it is given.
+namespace dotf_studio
+
+/// Generous next to the script's own wait, so only a hung run reaches it.
+const APPLY_TIMEOUT_NS: u64 = 60_000_000_000
+/// `wl-copy` forks as soon as it owns the selection, so only a stuck compositor reaches it.
+const COPY_TIMEOUT_NS: u64 = 1_000_000_000
+
+priv fn theme_in(path: str, mode: str) -> Option<Theme> needs { std.sys.Fs } {
+    let found: Option<Theme> = try parse_theme(read_or_empty(path), mode)
+    found
+}
+
+priv fn accent_in(path: str, mode: str) -> Option<u32> needs { std.sys.Fs } {
+    if theme_in(path, mode) is .Some(t) { .Some(t.roles.primary) } else { .None }
+}
+
+/// Every appearance of the deployed catalog, with the accents waiting in the checkout and in the
+/// pending folder.
+pub fn load_items(at: Places) -> Vec<Item> needs { std.sys.Fs } {
+    let base = std.path.join(at.config, "noctalia")
+    let bars = read_or_empty(std.path.join(base, "bar-styles/catalog.tsv"))
+    let out: Vec<Item> = []
+    for info in parse_catalog(read_or_empty(std.path.join(base, "appearances/catalog.tsv"))) {
+        let file = "${info.palette_name}.json"
+        let source = read_or_empty(std.path.join(std.path.join(base, "palettes"), file))
+        let theme: Option<Theme> = try parse_theme(source, info.mode)
+        let adopted = accent_in(std.path.join(std.path.join(at.root, PALETTES), file), info.mode)
+        if theme is .Some(t) {
+            if adopted == .Some(t.roles.primary) { adopted = .None }
+        }
+        out.push(Item {
+            info: info.clone()
+            theme
+            source
+            bar: parse_bar(read_or_empty(std.path.join(base, "bar-styles/${info.bar_style}.toml")), bars, info.bar_style)
+            adopted
+            pending: accent_in(std.path.join(at.pending, "${info.id}-custom.json"), info.mode)
+        })
+    }
+    out
+}
+
+/// Changes whenever a file `load_items` reads does.
+pub fn look_stamp(at: Places) -> str needs { std.sys.Fs } {
+    let base = std.path.join(at.config, "noctalia")
+    let dirs = [
+        std.path.join(base, "appearances"), std.path.join(base, "palettes"), std.path.join(base, "bar-styles")
+        std.path.join(at.root, PALETTES), at.pending.clone()
+    ]
+    let out = ""
+    for dir in dirs { out.push("${dir_stamp(dir)}|") }
+    out
+}
+
+pub fn read_active(at: Places) -> str needs { std.sys.Fs } {
+    read_or_empty(std.path.join(at.state, "dotfiles/appearance-switch/current")).trim()
+}
+
+pub fn clock_text() -> str needs { std.sys.Clock } {
+    let now = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => return "--:--" }
+    std.time.format_civil(now, "%H:%M")
+}
+
+// ---- Adopting ----
+
+/// Writes the accent into the checkout's palette and reads it back. Returns why it did not, or "".
+priv fn write_accent(path: str, item: Item, rgb: u32) -> str needs { std.sys.Fs } {
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return "Could not check $path" }
+    let old = read_bounded(path)
+    // Taking an unreadable file for a missing one would overwrite it.
+    if there && old.is_none() { return "Could not read $path" }
+    let text = std.text.from_utf8_slice(old ?? []) catch { std.Malformed { .. } => return "$path is not a text file" }
+    let doc = adopted_document(item.source, text, item.info.mode, rgb) catch {
+        std.json.Bad { .. } | cachy_kit.BadColor { .. } => return "${item.info.palette_name}.json is not a valid palette"
+    }
+    let bytes = std.bytes.of_str(doc)
+    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => return "Could not write $path" }
+    if read_bounded(path) == .Some(bytes) { "" } else { "$path does not match what was written" }
+}
+
+/// Brings the edited accent into the dotfiles and shows it at once in the other tabs. It creates no
+/// commit and does not touch the deployed palette.
+pub fn adopt_accent(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(item) = s.look.current() else { return }
+    if item.theme.is_none() { return }
+    if s.run.active {
+        s.look.say("Wait for “${s.run.title}” to finish.", true)
+        return
+    }
+    if !s.look.is_hex_valid() {
+        s.look.say("Enter a full color: #rrggbb.", true)
+        return
+    }
+    let rgb = s.look.accent
+    if !s.look.can_adopt() {
+        s.look.say("~/.dotfiles already has ${hex(rgb)}.", false)
+        return
+    }
+    let dir = std.path.join(s.places.root, PALETTES)
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        s.look.say("$dir does not exist", true)
+        return
+    }
+    let file = "${item.info.palette_name}.json"
+    let problem = write_accent(std.path.join(dir, file), item, rgb)
+    // Even a failed write may have changed the file, so both views are read again.
+    s.show_write(read_repo(s.places.root), std.path.join(PALETTES, file))
+    s.look.refresh(load_items(s.places))
+    if problem.is_empty() { s.look.say("${hex(rgb)} saved to $file. Press 2 to review the diff.", false) } else { s.look.say(problem, true) }
+}
+
+// ---- Applying ----
+
+pub fn apply_command(program: str, id: str, keep_bar: bool) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    // The script only reads options placed before the action.
+    if keep_bar { cmd.args.push("--keep-bar-style") }
+    cmd.args.push("apply")
+    cmd.args.push(id.clone())
+    cmd.timeout_ns = APPLY_TIMEOUT_NS
+    cmd
+}
+
+/// Starts `cmd` without waiting for it; only its stderr is kept.
+pub fn start_job(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    })?
+}
+
+priv fn hold(mut job: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut job, .Some(move child))
+    if move old is .Some(stale) { stale.abort() }
+}
+
+/// Checks the job without blocking. Returns `.None` while it runs, `.Some("")` on success and the
+/// reason otherwise; any `.Some` also consumes the job.
+pub fn poll_job(mut job: Option<std.sys.IoChild>) -> Option<str> needs { std.sys.Process } {
+    let .Some(child) = job.take() else { return .Some("no process is running") }
+    let ended: Option<std.sys.Exit> = child.wait_within(0) catch {
+        std.sys.IoError { kind, .. } => {
+            child.abort()
+            return .Some(if kind is .TimedOut { "timed out" } else { "lost track of the process" })
+        }
+    }
+    let .Some(exit) = ended else {
+        hold(mut job, move child)
+        return .None
+    }
+    let err = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stderr_within(mut err, 0) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    // The child is reaped. `close` would wait for any grandchild that inherited stderr; this only
+    // drops the pipe.
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
+    }
+    if exit is .Code(0) { return .Some("") }
+    let fallback = if exit is .Code(code) { "exited with code $code" } else { "killed by a signal" }
+    .Some(failure_reason(std.sys.decode_utf8_lossy(err.into_vec()), fallback))
+}
+
+/// Waits for a run still in progress when the window closes: killing it could leave an appearance
+/// half applied. The command's own time limit bounds the wait.
+fn finish_job(move job: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Stdio } {
+    let .Some(child) = move job else { return }
+    let _ = child.wait() catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("$TITLE: appearance-switch did not finish when the window closed")
+            return
+        }
+    }
+}
+
+fn start_apply(mut s: State, mut job: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !s.look.can_apply() { return }
+    // An update may be rewriting the very files the script reads.
+    if s.run.active {
+        s.look.say("Wait for “${s.run.title}” to finish.", true)
+        return
+    }
+    let program = cachy_kit.resolve_helper("appearance-switch", s.places.home) ?? "appearance-switch"
+    let cmd = apply_command(program, s.look.items[s.look.selected].info.id, s.look.keep_bar)
+    s.look.begin_apply()
+    let child = start_job(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            s.look.finish_apply(if kind is .NotFound { "appearance-switch is not installed" } else { "appearance-switch could not be started" })
+            return
+        }
+    }
+    hold(mut job, move child)
+}
+
+/// Collects a finished `appearance-switch`. Returns whether the window has something new to show.
+fn poll_apply(mut s: State, mut job: Option<std.sys.IoChild>) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !s.look.busy { return false }
+    let .Some(error) = poll_job(mut job) else { return false }
+    s.look.active = read_active(s.places)
+    s.look.finish_apply(error)
+    true
+}
+
+// ---- Clipboard ----
+
+pub fn copy_command(text: str) -> std.sys.Command {
+    let cmd = std.sys.command("wl-copy")
+    cmd.args = ["--sensitive", "--", text.clone()]
+    cmd.timeout_ns = COPY_TIMEOUT_NS
+    cmd
+}
+
+/// Runs a clipboard command and tells whether it succeeded.
+pub fn run_copy(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    try {
+        // `wl-copy` leaves a process serving the clipboard: a captured pipe would never close, and
+        // it has to outlive this window.
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Null
+            stderr: .Null
+            own_group: true
+            reset_sigpipe: true
+            detached: true
+        })?
+        child.wait()? is .Code(0)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

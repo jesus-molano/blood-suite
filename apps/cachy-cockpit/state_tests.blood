@@ -1,0 +1,111 @@
+/// What probes do to the state. Key handling is in `view_tests`.
+namespace cachy_cockpit
+
+test "parse_cli handles --window, --toggle, --screenshot, --help and rejects bad args" {
+    assert parse_cli([]) == Cli.Panel { standard: false, toggle: false }
+    assert parse_cli(["--window"]) == Cli.Panel { standard: true, toggle: false }
+    assert parse_cli(["--toggle"]) == Cli.Panel { standard: false, toggle: true }
+    assert parse_cli(["--window", "--toggle"]) == Cli.Panel { standard: true, toggle: true }
+    assert parse_cli(["--toggle", "--window"]) == Cli.Panel { standard: true, toggle: true }
+    assert parse_cli(["--screenshot", "/tmp/out.png"]) == Cli.Screenshot("/tmp/out.png")
+    assert parse_cli(["--help"]) == Cli.Help
+    assert parse_cli(["-h"]) == Cli.Help
+    assert parse_cli(["--toggle", "--toggle"]) == Cli.Bad
+    assert parse_cli(["--window", "--window"]) == Cli.Bad
+    assert parse_cli(["--screenshot"]) == Cli.Bad
+    assert parse_cli(["--screenshot", ""]) == Cli.Bad
+    assert parse_cli(["--screenshot", "--toggle"]) == Cli.Bad
+    assert parse_cli(["--screenshot", "a.png", "--toggle"]) == Cli.Bad
+    assert parse_cli(["--toggle", "--screenshot", "a.png"]) == Cli.Bad
+    assert parse_cli(["--unknown"]) == Cli.Bad
+}
+
+test "bad hub output is reported and keeps the last quotas" {
+    let s = Snapshot { quotas: [Quota { id: "codex", label: "Codex", enabled: true, windows: [], error: "" }] }
+    let _ = s.accept(.Quotas, "Traceback")
+    assert s.quotas_load is .Failed(why) && why == "Could not read AI quotas"
+    assert s.quotas.len() == 1
+}
+
+test "the provider command wins over the hub's older copy" {
+    let s = Snapshot {}
+    let _ = s.accept(.Provider, "codex\n")
+    let _ = s.accept(.Quotas, "{\"active\": \"claude\", \"providers\": []}")
+    assert s.provider == "codex"
+}
+
+test "a control that cannot be read stops showing its old value" {
+    let s = Snapshot {}
+    let _ = s.accept(.Dnd, "on\n")
+    assert s.dnd == Option<bool>.Some(true)
+    let _ = s.accept(.Dnd, "error: noctalia is not running")
+    assert s.dnd.is_none()
+    assert s.dnd_load is .Failed(_)
+}
+
+test "listing the devices asks for the details of each and keeps what is known" {
+    let s = Snapshot {}
+    let text = "Device AA:BB:CC:DD:EE:02 M720 Triathlon\nDevice AA:BB:CC:DD:EE:01 HS70 BLUETOOTH Headset\n"
+    assert s.accept(.Devices, text) == [Probe.Device(0), Probe.Device(1)]
+    let _ = s.accept(.Device(0), "Device AA:BB:CC:DD:EE:02 (random)\n\tIcon: input-mouse\n\tConnected: yes\n")
+    assert s.devices[0].connected
+    let _ = s.accept(.Devices, text)
+    assert s.devices[0].connected
+    // An answer about another device is ignored.
+    let _ = s.accept(.Device(1), "Device AA:BB:CC:DD:EE:02 (random)\n\tConnected: yes\n")
+    assert !s.devices[1].known
+}
+
+test "the audio selection follows the output in use until the user moves" {
+    let s = sample_state(cachy_kit.Palette {})
+    assert s.audio_row() == Option<AudioRow>.Some(.Output(2))
+    s.defaults.sink = "hdmi1"
+    s.rebuild_audio()
+    assert s.audio_row() == Option<AudioRow>.Some(.Output(0))
+    s.rows[1] = 2
+    s.audio_moved = true
+    // The headset goes away and its row stays selected, now offering to connect.
+    s.sinks = s.sinks.slice(0, 1)
+    s.cards = []
+    s.rebuild_audio()
+    assert s.audio_row() is .Some(.Output(i)) && s.outputs[i].label == "HS70" && s.outputs[i].state is .Offline
+}
+
+test "critical programs in a worktree are not development servers" {
+    let s = Snapshot {}
+    let claude = Port { number: 9000, pid: 5, process: "claude", address: "127.0.0.1", guard: .Critical }
+    let node = Port { number: 3000, pid: 6, process: "node", address: "127.0.0.1", guard: .Allowed }
+    s.set_ports([node.clone(), claude.clone()], false)
+    assert s.dev_ports == [node.clone()]
+    s.set_ports([node.clone(), claude.clone()], true)
+    assert s.system_ports == [claude]
+    assert s.ports().len() == 1
+    s.show_system = true
+    assert s.ports().len() == 2
+}
+
+test "a port that goes away takes its question and leaves the selection where it was" {
+    let s = Snapshot { section: .Ports }
+    let a = Port { number: 3000, pid: 6, process: "node", address: "::1", guard: .Allowed }
+    let b = Port { number: 5173, pid: 7, process: "node", address: "::1", guard: .Allowed }
+    s.set_ports([a, b.clone()], false)
+    s.rows[2] = 1
+    s.confirm = .Some(.StopPort { port: 3000, pid: 6 })
+    s.set_ports([b], false)
+    assert s.confirm.is_none()
+    assert s.row(.Ports) == 0
+    assert s.ports()[0].number == 5173
+}
+
+test "the strip gives way to a count when alerts do not fit, and closes when they end" {
+    let s = Snapshot { section: .Attention }
+    let _ = s.accept(.Units, "a.service loaded failed\nb.service loaded failed\nc.service loaded failed\nd.service loaded failed\n")
+    assert s.alerts_shown() == 4
+    let _ = s.accept(.Backup, "LoadState=loaded\nActiveState=failed\nResult=exit-code\n")
+    assert s.alerts().len() == 5
+    assert s.alerts_shown() == 3
+    assert s.alerts()[0] is .BackupFailed
+    let _ = s.accept(.Backup, "LoadState=loaded\nActiveState=inactive\nResult=success\n")
+    let _ = s.accept(.Units, "")
+    assert s.section == .Audio
+}

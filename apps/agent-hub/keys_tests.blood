@@ -1,0 +1,328 @@
+/// The keyboard contract, driven with the events the Linux host sends: letters arrive as text, and
+/// named keys and Ctrl chords as keys.
+namespace agent_hub
+
+const CTRL_BIT: u32 = 1
+const SHIFT_BIT: u32 = 2
+const ALT_BIT: u32 = 4
+const SUPER_BIT: u32 = 8
+const TAB_KEY: i32 = 9
+const ENTER: i32 = 13
+const ESCAPE: i32 = 27
+const ARROW_UP: i32 = 0xf700
+const ARROW_DOWN: i32 = 0xf701
+/// Every shortcut of either tab that needs no Shift.
+const LETTERS: [u32; 19] = ['y', 'w', 'j', 'k', 'i', 'q', 'l', 'd', 'u', 'g', 'x', 'c', 'r', 'n', '1', '2', '[', ']', '/']
+
+fn panel(s: Session) -> ui.Scene<Msg> {
+    let w = ui.Scene.new<Msg>(PANEL_W, PANEL_H)
+    redraw(mut w, s)
+    w
+}
+
+fn redraw(mut w: ui.Scene<Msg>, s: Session) {
+    w.invalidate()
+    let shell = ui.FakeShell {}
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+}
+
+priv fn letter(mut w: ui.Scene<Msg>, mut s: Session, ch: u32, mods: u32 = 0) {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods, a: 0, b: ch.to_i32(), t_ns: 0 }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut s, draw, on)
+    redraw(mut w, s)
+}
+
+priv fn stroke(mut w: ui.Scene<Msg>, mut s: Session, code: i32, mods: u32 = 0) {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0, t_ns: 0 }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut s, draw, on)
+    redraw(mut w, s)
+}
+
+fn long_talk() -> Session {
+    let s = Session {}
+    for i in 0..12 {
+        s.ask("order $i")
+        s.replied("a very long reply ".repeat(20))
+    }
+    s.wishes = []
+    s
+}
+
+fn with_repos() -> Session {
+    Session { tab: .Trees, trees: Trees { loaded: true, repos: [sample_repo("a", 6), sample_repo("b", 2), sample_repo("clean", 0)] } }
+}
+
+test "letters and arrows scroll the transcript" {
+    let s = long_talk()
+    let w = panel(s)
+    letter(mut w, mut s, 'j')
+    assert s.moves == [Move.Down]
+    assert apply_moves(mut w, mut s)
+    assert w.scroll_of(talk_id()) == TALK_STEP
+    letter(mut w, mut s, 'k')
+    let _ = apply_moves(mut w, mut s)
+    assert w.scroll_of(talk_id()) == 0.0
+    stroke(mut w, mut s, ARROW_DOWN)
+    stroke(mut w, mut s, ARROW_DOWN)
+    stroke(mut w, mut s, ARROW_UP)
+    let _ = apply_moves(mut w, mut s)
+    assert w.scroll_of(talk_id()) == TALK_STEP
+    letter(mut w, mut s, 'g')
+    letter(mut w, mut s, 'd')
+    let _ = apply_moves(mut w, mut s)
+    let half = w.scroll_of(talk_id())
+    assert half > TALK_STEP
+    letter(mut w, mut s, 'u')
+    let _ = apply_moves(mut w, mut s)
+    assert w.scroll_of(talk_id()) == 0.0
+    letter(mut w, mut s, 'G', SHIFT_BIT)
+    let _ = apply_moves(mut w, mut s)
+    let end = w.scroll_of(talk_id())
+    assert end > half
+    letter(mut w, mut s, 'j')
+    let _ = apply_moves(mut w, mut s)
+    assert w.scroll_of(talk_id()) == end
+    letter(mut w, mut s, 'g')
+    let _ = apply_moves(mut w, mut s)
+    assert w.scroll_of(talk_id()) == 0.0
+    assert !apply_moves(mut w, mut s)
+}
+
+test "1, 2, w and Tab change tabs, and the transcript comes back at its end" {
+    let s = long_talk()
+    s.trees = with_repos().trees
+    let w = panel(s)
+    letter(mut w, mut s, '1')
+    assert s.tab == .Voice
+    letter(mut w, mut s, '2')
+    assert s.tab == .Trees
+    assert w.rect_of(diff_id()).is_some() && w.rect_of(talk_id()).is_none()
+    letter(mut w, mut s, '2')
+    assert s.tab == .Trees
+    letter(mut w, mut s, '1')
+    assert s.tab == .Voice
+    let _ = apply_moves(mut w, mut s)
+    assert w.scroll_of(talk_id()) > 400.0
+    letter(mut w, mut s, 'w')
+    assert s.tab == .Trees
+    letter(mut w, mut s, 'w')
+    assert s.tab == .Voice
+    stroke(mut w, mut s, TAB_KEY)
+    assert s.tab == .Trees
+    stroke(mut w, mut s, TAB_KEY)
+    assert s.tab == .Voice
+    assert s.model == 0
+    assert !w.quit
+}
+
+test "in the conversation letters copy and switch the language, and Ctrl picks the model" {
+    let s = Session.demo()
+    let w = panel(s)
+    letter(mut w, mut s, 'y')
+    assert s.wishes == [Wish.Copy { text: s.history[1].answer.clone() }]
+    for bit in [CTRL_BIT, SUPER_BIT] {
+        stroke(mut w, mut s, '2', bit)
+        assert s.model == 1
+        stroke(mut w, mut s, '3', bit)
+        assert s.model == 2
+        stroke(mut w, mut s, '1', bit)
+        assert s.model == 0
+    }
+    assert s.tab == .Voice
+    letter(mut w, mut s, 'l')
+    assert s.auto_language
+    letter(mut w, mut s, 'l')
+    assert !s.auto_language
+    assert s.draft.is_empty()
+}
+
+test "in the worktrees tab letters choose the repository, the file and the scroll" {
+    let s = with_repos()
+    let w = panel(s)
+    letter(mut w, mut s, 'J', SHIFT_BIT)
+    let _ = apply_moves(mut w, mut s)
+    assert w.scroll_of(diff_id()) == DIFF_STEP
+    letter(mut w, mut s, 'K', SHIFT_BIT)
+    let _ = apply_moves(mut w, mut s)
+    assert w.scroll_of(diff_id()) == 0.0
+    for bit in [CTRL_BIT, SUPER_BIT] {
+        stroke(mut w, mut s, 'd', bit)
+        let _ = apply_moves(mut w, mut s)
+        assert w.scroll_of(diff_id()) > DIFF_STEP
+        stroke(mut w, mut s, 'u', bit)
+        let _ = apply_moves(mut w, mut s)
+        assert w.scroll_of(diff_id()) == 0.0
+    }
+    letter(mut w, mut s, ']')
+    let _ = apply_moves(mut w, mut s)
+    assert s.trees.file == 1
+    assert w.scroll_of(diff_id()) == 32.0 * DIFF_LINE_H
+    letter(mut w, mut s, '[')
+    letter(mut w, mut s, '[')
+    assert s.trees.file == 5
+    letter(mut w, mut s, 'j')
+    let _ = apply_moves(mut w, mut s)
+    assert s.trees.repo == 1 && s.trees.file == 0
+    assert w.scroll_of(diff_id()) == 0.0
+    stroke(mut w, mut s, ARROW_DOWN)
+    assert s.trees.repo == 1
+    letter(mut w, mut s, 'c')
+    stroke(mut w, mut s, ARROW_DOWN)
+    assert s.trees.repo == 2
+    letter(mut w, mut s, 'c')
+    assert s.trees.repo == 0
+    assert s.wishes.is_empty()
+}
+
+test "the list scrolls to keep the selected repository in view" {
+    let s = Session { tab: .Trees, trees: Trees { loaded: true } }
+    for i in 0..20 { s.trees.repos.push(sample_repo("r$i", 1)) }
+    let w = panel(s)
+    let row = repos_id().child(group_title(false)).child("repo")
+    for _ in 0..19 {
+        letter(mut w, mut s, 'j')
+        let _ = apply_moves(mut w, mut s)
+        redraw(mut w, s)
+        let .Some(area) = w.rect_of(repos_id()) else { fail NotFound {} }
+        let .Some(at) = w.rect_of(row.index(s.trees.repo)) else { fail NotFound {} }
+        assert at.y >= area.y - 0.5 && at.y + at.h <= area.y + area.h + 0.5
+    }
+    assert s.trees.repo == 19
+    assert w.scroll_of(repos_id()) > 0.0
+    for _ in 0..19 { letter(mut w, mut s, 'k') }
+    let _ = apply_moves(mut w, mut s)
+    assert w.scroll_of(repos_id()) < 40.0
+}
+
+test "in the worktrees tab letters review, reload and open the repository" {
+    let s = with_repos()
+    let w = panel(s)
+    letter(mut w, mut s, 'r')
+    assert s.trees.repos[0].reviewed
+    letter(mut w, mut s, 'R', SHIFT_BIT)
+    letter(mut w, mut s, 'R', SHIFT_BIT | ui.engine.MOD_REPEAT)
+    assert s.wishes == [Wish.SaveReviewed, .Scan]
+    s.wishes = []
+    stroke(mut w, mut s, ENTER)
+    stroke(mut w, mut s, ENTER, ui.engine.MOD_REPEAT)
+    assert s.wishes == [Wish.Launch { mode: "terminal", path: "/src/a" }]
+    s.wishes = []
+    letter(mut w, mut s, 'n')
+    assert s.wishes == [Wish.Launch { mode: "nvim", path: "/src/a" }]
+}
+
+test "a links the repository, and the strip's button or x drops it" {
+    for by_key in [true, false] {
+        let s = with_repos()
+        let w = panel(s)
+        letter(mut w, mut s, 'j')
+        letter(mut w, mut s, 'a')
+        assert s.tab == .Voice
+        assert s.linked is .Some(c) && c.project == "b"
+        let strip = ui.Id.root().child("root").child("linked").child("strip")
+        assert w.a11y.speak(strip.child("title")).contains("Context: b (main)")
+        if by_key { letter(mut w, mut s, 'x') } else { w.input_with(mut s, .Activate { id: strip.child("unlink") }, draw, on) }
+        assert s.linked.is_none()
+        redraw(mut w, s)
+        assert w.rect_of(strip).is_none()
+    }
+}
+
+test "q and Esc close the window from either tab" {
+    for tab in [Tab.Voice, .Trees] {
+        let s = with_repos()
+        s.tab = tab
+        let w = panel(s)
+        letter(mut w, mut s, 'q')
+        assert w.quit
+        let other = panel(s)
+        stroke(mut other, mut s, ESCAPE)
+        assert other.quit
+    }
+}
+
+test "the slash and i enter the field without typing themselves" {
+    let cases: [(u32, u32); 3] = [('i', 0), ('/', 0), ('/', SHIFT_BIT)]
+    for (ch, mods) in cases {
+        let s = Session {}
+        let w = panel(s)
+        letter(mut w, mut s, 'b')
+        assert s.draft.is_empty()
+        letter(mut w, mut s, ch, mods)
+        assert s.draft.is_empty()
+        letter(mut w, mut s, 'b')
+        assert s.draft == "b"
+    }
+}
+
+test "inside the field every shortcut letter is just text" {
+    let s = Session.demo()
+    let w = panel(s)
+    letter(mut w, mut s, 'i')
+    for ch in LETTERS { letter(mut w, mut s, ch) }
+    letter(mut w, mut s, 'G', SHIFT_BIT)
+    stroke(mut w, mut s, 32)
+    letter(mut w, mut s, 'y')
+    assert s.draft == "ywjkiqldugxcrn12[]/G y"
+    assert s.wishes.is_empty() && s.moves.is_empty()
+    assert s.spaces == 0 && s.model == 0 && !s.auto_language
+    assert s.tab == .Voice
+    assert !w.quit
+}
+
+test "Tab leaves the field before it changes tabs" {
+    let s = Session {}
+    let w = panel(s)
+    letter(mut w, mut s, 'i')
+    letter(mut w, mut s, 'h')
+    stroke(mut w, mut s, TAB_KEY)
+    assert s.tab == .Voice
+    stroke(mut w, mut s, TAB_KEY)
+    assert s.tab == .Trees
+    assert s.draft == "h"
+}
+
+test "Enter and Ctrl+Enter send from the field" {
+    for bit in [0u32, CTRL_BIT, SUPER_BIT] {
+        let s = Session {}
+        let w = panel(s)
+        letter(mut w, mut s, '/')
+        letter(mut w, mut s, 'n')
+        letter(mut w, mut s, 'o')
+        letter(mut w, mut s, 'w')
+        stroke(mut w, mut s, ENTER, bit)
+        assert s.phase == .Thinking
+        assert s.wishes == [Wish.Ask { text: "now", linked: .None }]
+        assert s.draft.is_empty()
+    }
+}
+
+test "the first Esc leaves the field and the second one closes" {
+    let s = Session {}
+    let w = panel(s)
+    letter(mut w, mut s, 'i')
+    letter(mut w, mut s, 'b')
+    stroke(mut w, mut s, ESCAPE)
+    assert !w.quit
+    letter(mut w, mut s, 'l')
+    assert s.auto_language
+    assert s.draft == "b"
+    stroke(mut w, mut s, ESCAPE)
+    assert w.quit
+}
+
+test "the desktop's chords do nothing in either tab" {
+    for tab in [Tab.Voice, .Trees] {
+        let s = with_repos()
+        s.tab = tab
+        let w = panel(s)
+        for ch in LETTERS { letter(mut w, mut s, ch, ALT_BIT) }
+        stroke(mut w, mut s, 32, ALT_BIT)
+        stroke(mut w, mut s, 'g', CTRL_BIT)
+        stroke(mut w, mut s, 'v', SUPER_BIT)
+        assert s.wishes.is_empty() && s.moves.is_empty()
+        assert s.spaces == 0 && s.model == 0 && !s.auto_language
+        assert s.tab == tab && s.trees.repo == 0
+        assert !w.quit
+    }
+}

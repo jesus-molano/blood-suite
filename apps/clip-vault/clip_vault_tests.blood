@@ -1,0 +1,381 @@
+/// Unit and keyboard-first scene tests for `clip-vault` (never invokes `wl-copy`, `wl-paste`, or `local-share`).
+namespace clip_vault
+
+priv fn step_scene(mut w: ui.Scene<Msg>, s: AppState) {
+    let shell = ui.FakeShell {}
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+}
+
+priv fn send_key(mut w: ui.Scene<Msg>, mut s: AppState, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut s, .Key { key, mods }, draw, on)
+    step_scene(mut w, s)
+}
+
+priv fn send_char(mut w: ui.Scene<Msg>, mut s: AppState, ch: u32) {
+    send_key(mut w, mut s, .Char { ch }, ui.Mods {})
+}
+
+priv fn test_state(clip: str, tab: Tab) -> AppState {
+    let loaded = SnippetLoad { items: default_snippets(), source: .Embedded }
+    AppState.new(cachy_kit.Palette {}, true, loaded, clip, "", tab)
+}
+
+// --- Pure transformations ---
+
+test "json pretty formats with 2 spaces and minify compacts without breaking strings" {
+    let raw = "{\"name\":\"Clip Vault\",\"items\":[1, 2, \"a : b\"],\"ok\":true}"
+    let pretty = json_pretty(raw) catch { TransformError { .. } => { assert false; "" } }
+    assert pretty.contains("\n  \"name\": \"Clip Vault\",")
+    assert pretty.contains("\n    \"a : b\"")
+
+    let mini = json_minify(pretty) catch { TransformError { .. } => { assert false; "" } }
+    assert mini == "{\"name\":\"Clip Vault\",\"items\":[1,2,\"a : b\"],\"ok\":true}"
+
+    let bad = try json_pretty("{broken")
+    assert bad.is_err()
+}
+
+test "base64 encode and decode handle UTF-8, standard, and URL-safe inputs" {
+    let original = "Hello CachyOS: naïve café"
+    let encoded = base64_encode(original)
+    let decoded = base64_decode(encoded) catch { TransformError { .. } => { assert false; "" } }
+    assert decoded == original
+
+    // URL-safe without padding
+    let url_b64 = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9"
+    let dec_url = base64_decode(url_b64) catch { TransformError { .. } => { assert false; "" } }
+    assert dec_url == "{\"typ\":\"JWT\",\"alg\":\"HS256\"}"
+
+    let invalid = try base64_decode("%%%not-base64%%%")
+    assert invalid.is_err()
+}
+
+test "url encode and decode handle %XX, + spaces, and encoded %2B" {
+    let encoded = url_encode("hello world + café?")
+    assert encoded == "hello%20world%20%2B%20caf%C3%A9%3F"
+
+    let decoded = url_decode("hello+world+%2B+caf%C3%A9%3F") catch { TransformError { .. } => { assert false; "" } }
+    assert decoded == "hello world + café?"
+
+    let bad = try url_decode("bad%ZZescape")
+    assert bad.is_err()
+}
+
+test "jwt decode formats header and payload read-only with unverified signature warning" {
+    // {"alg":"HS256","typ":"JWT"}.{"sub":"1234","role":"dev"}.fakesig
+    let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0Iiwicm9sZSI6ImRldiJ9.fakesig123"
+    let jwt = jwt_decode(token) catch { TransformError { .. } => { assert false; JwtDecoded { header: "", payload: "", combined: "", notice: "" } } }
+    assert jwt.header.contains("\"alg\": \"HS256\"")
+    assert jwt.payload.contains("\"role\": \"dev\"")
+    assert jwt.notice == "Read-only: signature not verified (10 chars)"
+    assert jwt.combined.starts_with("// Header\n")
+    assert jwt.combined.contains("\n\n// Payload\n")
+
+    assert (try jwt_decode("only.two")).is_err()
+    assert (try jwt_decode("not-json.not-json.sig")).is_err()
+}
+
+test "color parses #hex and rgb(), converts both ways, and computes WCAG contrast" {
+    let .Some(c_hex) = parse_color_info("#5ed3e6") else { assert false; return }
+    assert c_hex.hex == "#5ed3e6"
+    assert c_hex.rgb_css == "rgb(94, 211, 230)"
+    assert c_hex.input_was_hex
+    // Cyan accent has high contrast against black (> 10:1) and low against white (< 2.5:1).
+    assert c_hex.contrast_black > 10.0
+    assert c_hex.wcag_black == "AAA"
+    assert c_hex.contrast_white < 3.0
+
+    let .Some(c_rgb) = parse_color_info("rgb(94, 211, 230)") else { assert false; return }
+    assert !c_rgb.input_was_hex
+    assert c_rgb.hex == "#5ed3e6"
+    assert c_rgb.rgb_css == "rgb(94, 211, 230)"
+
+    let .Some(c_alpha) = parse_color_info("#5ed3e680") else { assert false; return }
+    assert c_alpha.has_alpha
+    assert c_alpha.hex == "#5ed3e680"
+    assert c_alpha.rgb_css.starts_with("rgba(94, 211, 230, ")
+
+    assert parse_color_info("not-a-color").is_none()
+}
+
+test "text transforms strip ANSI, trim lines, collapse spaces, and convert cases" {
+    let ansi = "\u{1b}[31mERROR\u{1b}[0m: \u{1b}]0;title\u{07}failure in \u{1b}[1;36mwaybar\u{1b}[0m"
+    assert strip_ansi(ansi) == "ERROR: failure in waybar"
+
+    let messy = "  first line  \n\n   \n\tsecond line\r\n  "
+    assert trim_clean(messy) == "first line\nsecond line"
+    assert to_single_line(messy) == "first line second line"
+
+    assert to_snake_case("HTTPServerName") == "http_server_name"
+    assert to_snake_case("clip-vault app") == "clip_vault_app"
+    assert to_camel_case("clip_vault-app name") == "clipVaultAppName"
+    assert to_kebab_case("ClipVaultApp") == "clip-vault-app"
+    // Accented samples exercise the Latin-1 case mapping.
+    assert to_upper("cañón ágil") == "CAÑÓN ÁGIL"
+    assert to_lower("CAÑÓN ÁGIL") == "cañón ágil"
+}
+
+test "analyze_clipboard auto-detects JSON, JWT, Color, URL, Base64, Empty, and Text" {
+    let a_empty = analyze_clipboard("   ")
+    assert a_empty.kind == .Empty
+    assert a_empty.items.is_empty()
+
+    let a_color = analyze_clipboard("#5ed3e6")
+    assert a_color.kind == .Color
+    assert a_color.color.is_some()
+    assert a_color.items[0].output == "rgb(94, 211, 230)"
+
+    let a_json = analyze_clipboard("{\"a\":1,\"b\":2}")
+    assert a_json.kind == .Json
+    assert a_json.items[0].id == "json-pretty"
+    assert a_json.items[0].output.contains("\n  \"a\": 1,")
+
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSJ9.signature"
+    let a_jwt = analyze_clipboard(jwt)
+    assert a_jwt.kind == .Jwt
+    assert !a_jwt.items[0].warning.is_empty()
+
+    let a_url = analyze_clipboard("https://example.com/search?q=hello+world%202026")
+    assert a_url.kind == .Url
+    assert a_url.items[0].id == "url-decode"
+    assert a_url.items[0].output == "https://example.com/search?q=hello world 2026"
+
+    let a_b64 = analyze_clipboard("SGVsbG8gZnJvbSBDYWNoeU9T")
+    assert a_b64.kind == .Base64
+    assert a_b64.items[0].output == "Hello from CachyOS"
+
+    // Plain short word must not be misclassified as Base64.
+    let a_txt = analyze_clipboard("hello")
+    assert a_txt.kind == .Text
+}
+
+priv fn transform_label(a: TransformAnalysis, id: str) -> str {
+    for item in a.items {
+        if item.id == id { return item.label.clone() }
+    }
+    ""
+}
+
+test "detected kinds, summaries, and transform labels use the English copy" {
+    let empty = analyze_clipboard("")
+    assert empty.kind_label == "Empty"
+    assert empty.summary == "Clipboard is empty"
+
+    let text = analyze_clipboard("hello")
+    assert text.kind_label == "Text"
+    assert text.summary == "5 B · 1 line"
+    assert transform_label(text, "strip-ansi") == "Strip ANSI"
+    assert transform_label(text, "trim-clean") == "Trim"
+    assert transform_label(text, "single-line") == "Single line"
+    assert transform_label(text, "upper") == "UPPER"
+    assert transform_label(text, "lower") == "lower"
+    assert transform_label(text, "b64-encode") == "Base64 Encode"
+    assert transform_label(text, "url-encode") == "URL Encode"
+    assert analyze_clipboard("a\nb").summary == "3 B · 2 lines"
+
+    let json = analyze_clipboard("{\"a\":1}")
+    assert json.summary == "Valid JSON · 7 B → 3 lines"
+    assert transform_label(json, "json-pretty") == "Pretty JSON"
+    assert transform_label(json, "json-minify") == "Minify JSON"
+
+    let hex = analyze_clipboard("#5ed3e6")
+    assert transform_label(hex, "color-rgb") == "Hex → RGB"
+    assert transform_label(analyze_clipboard("rgb(94, 211, 230)"), "color-hex") == "RGB → Hex"
+    assert transform_label(analyze_clipboard("a%20b"), "url-decode") == "URL Decode"
+    assert transform_label(analyze_clipboard("SGVsbG8gZnJvbSBDYWNoeU9T"), "b64-decode") == "Base64 Decode"
+    assert transform_label(analyze_clipboard("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig"), "jwt-full") == "Decode JWT"
+}
+
+// --- Snippets TOML and fuzzy search ---
+
+test "load_snippets reads valid snippets.toml, falls back when missing, and reports broken TOML" {
+    provide { std.sys.MemFs } {
+        // Missing file -> embedded defaults
+        let missing = load_snippets(.Some("/cfg"))
+        assert missing.source is .Embedded
+        assert missing.items.len() >= 10
+
+        // Valid snippets.toml
+        let path = snippets_path("/cfg")
+        std.sys.Fs.make_dir_all("/cfg/clip-vault") catch { std.sys.IoError { .. } => assert false }
+        let valid_toml = "[[snippet]]\ntitle = \"Restart Noctalia\"\ngroup = \"Noctalia\"\ntags = [\"shell\", \"reload\"]\nbody = \"systemctl --user restart noctalia\"\nnote = \"Restarts the desktop shell.\"\n"
+        std.sys.write_text(path, valid_toml) catch { std.sys.IoError { .. } => assert false }
+        let ok = load_snippets(.Some("/cfg"))
+        assert ok.source is .File { .. }
+        assert ok.items.len() == 1
+        assert ok.items[0].title == "Restart Noctalia"
+        assert ok.items[0].group == "Noctalia"
+        assert ok.items[0].tags == ["shell", "reload"]
+
+        // Broken TOML -> honest FallbackBroken + embedded defaults still usable
+        std.sys.write_text(path, "[[snippet\nbroken = [") catch { std.sys.IoError { .. } => assert false }
+        let broken = load_snippets(.Some("/cfg"))
+        let .FallbackBroken { reason, .. } = broken.source else { assert false; return }
+        assert reason == "invalid TOML"
+        assert broken.items.len() >= 10
+    }
+}
+
+test "parse_snippets_toml still accepts Spanish keys from existing user files" {
+    let raw = "[[snippet]]\ntitulo = \"Disk usage\"\ngrupo = \"System\"\ncontenido = \"df -h\"\nnota = \"Free space.\"\n"
+    let items: Vec<Snippet> = parse_snippets_toml(raw) catch { SnippetError { .. } => { assert false; return } }
+    assert items.len() == 1
+    assert items[0].title == "Disk usage"
+    assert items[0].group == "System"
+    assert items[0].body == "df -h"
+    assert items[0].note == "Free space."
+}
+
+test "fuzzy filter matches multi-token queries across title, group, tags, and body" {
+    let items = default_snippets()
+    assert filter_snippets(items.view_of(), "").len() == items.len()
+
+    let git_hits = filter_snippets(items.view_of(), "git graph")
+    assert !git_hits.is_empty()
+    assert items[git_hits[0]].title.contains("graph")
+
+    let hypr_hits = filter_snippets(items.view_of(), "hyprctl activewindow")
+    assert hypr_hits.len() == 1
+    assert items[hypr_hits[0]].group == "Hyprland"
+
+    let none_hits = filter_snippets(items.view_of(), "zzzz-missing")
+    assert none_hits.is_empty()
+}
+
+// --- CLI parsing ---
+
+test "parse_cli handles run flags, screenshot tabs, help, and rejects bad args" {
+    assert (parse_cli([]) catch { CliError { .. } => .Help }) == .Run { standard: false, toggle: false }
+    assert (parse_cli(["--window", "--toggle"]) catch { CliError { .. } => .Help }) == .Run { standard: true, toggle: true }
+    assert (parse_cli(["--help"]) catch { CliError { .. } => .Run { standard: false, toggle: false } }) == .Help
+    assert (parse_cli(["--screenshot", "/tmp/a.png"]) catch { CliError { .. } => .Help })
+        == .Screenshot { path: "/tmp/a.png", tab: .Transform }
+    assert (parse_cli(["--screenshot", "/tmp/b.png", "snippets"]) catch { CliError { .. } => .Help })
+        == .Screenshot { path: "/tmp/b.png", tab: .Snippets }
+    assert (parse_cli(["--screenshot", "/tmp/c.png", "transform"]) catch { CliError { .. } => .Help })
+        == .Screenshot { path: "/tmp/c.png", tab: .Transform }
+    assert (parse_cli(["--screenshot", "/tmp/c.png", "transformar"]) catch { CliError { .. } => .Help })
+        == .Screenshot { path: "/tmp/c.png", tab: .Transform }
+    assert cli_error(["--screenshot"]) == "Missing PNG path after --screenshot"
+    assert cli_error(["--screenshot", "--window"]) == "Invalid PNG path after --screenshot"
+    assert cli_error(["--screenshot", "/tmp/c.png", "other"])
+        == "Unknown tab for --screenshot: other (use snippets or transform)"
+    assert cli_error(["--screenshot", "/tmp/c.png", "snippets", "extra"]) == "Unexpected argument: extra"
+    assert cli_error(["--unknown"]) == "Unknown option: --unknown"
+}
+
+priv fn cli_error(args: [str]) -> str {
+    let _ = parse_cli(args) catch { CliError { message } => return message }
+    ""
+}
+
+// --- Keyboard-first UI Scene flows ---
+
+test "keyboard-first flow: 1/2 tabs, / search, Ctrl+J/K move while focused, tiered Esc, and q" {
+    let s = test_state(sample_transform_clipboard(), .Snippets)
+    let w = ui.Scene.new<Msg>(WIN_W, WIN_H)
+    step_scene(mut w, s)
+
+    // Switch tabs with 2 and 1.
+    send_char(mut w, mut s, '2')
+    assert s.tab == .Transform
+    send_char(mut w, mut s, '1')
+    assert s.tab == .Snippets
+
+    // `/` focuses search field (also test Shift+/ as on Spanish layout).
+    send_key(mut w, mut s, .Char { ch: '/' }, ui.Mods { shift: true })
+    assert s.search_focused
+    assert w.focused() == search_field_id()
+
+    // Typing `git` filters list without triggering single-letter `g` jump.
+    send_char(mut w, mut s, 'g')
+    send_char(mut w, mut s, 'i')
+    send_char(mut w, mut s, 't')
+    assert s.query == "git"
+    assert s.filtered.len() >= 3
+    assert s.snippet_sel == 0
+
+    // Ctrl+J / Ctrl+K and Ctrl+N / Ctrl+P move selection while staying in search.
+    send_key(mut w, mut s, .Char { ch: 'j' }, ui.Mods { cmd: true })
+    assert s.snippet_sel == 1
+    assert s.search_focused
+    send_key(mut w, mut s, .Char { ch: 'n' }, ui.Mods { ctrl: true })
+    assert s.snippet_sel == 2
+    send_key(mut w, mut s, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert s.snippet_sel == 1
+    send_key(mut w, mut s, .Char { ch: 'p' }, ui.Mods { ctrl: true })
+    assert s.snippet_sel == 0
+
+    // `q` while search is focused types 'q' instead of quitting.
+    send_char(mut w, mut s, 'q')
+    assert !s.wants_quit
+    assert s.query == "gitq"
+
+    // Tiered Esc: 1st clears query (stays in search), 2nd exits search focus, 3rd quits.
+    send_key(mut w, mut s, .Escape, ui.Mods {})
+    assert s.query.is_empty()
+    assert s.search_focused
+    assert !s.wants_quit
+
+    send_key(mut w, mut s, .Escape, ui.Mods {})
+    assert !s.search_focused
+    assert w.focused() == ui.Id.none()
+    assert !s.wants_quit
+
+    // Outside search, `j`/`k`/`d`/`u`/`g`/`G` navigate, and `q` quits.
+    send_char(mut w, mut s, 'j')
+    assert s.snippet_sel == 1
+    send_char(mut w, mut s, 'd')
+    assert s.snippet_sel == 6
+    send_char(mut w, mut s, 'u')
+    assert s.snippet_sel == 1
+    send_char(mut w, mut s, 'G')
+    assert s.snippet_sel == s.filtered.len() - 1
+    send_char(mut w, mut s, 'g')
+    assert s.snippet_sel == 0
+
+    send_char(mut w, mut s, 'q')
+    assert s.wants_quit
+}
+
+test "actions flow: y copies without closing, x shares, r reloads on Transform, Enter copies and closes" {
+    let s = test_state("{\"ok\":true}", .Transform)
+    let w = ui.Scene.new<Msg>(WIN_W, WIN_H)
+    step_scene(mut w, s)
+
+    // Move to second transform (`json-minify`), yank without closing.
+    send_char(mut w, mut s, 'j')
+    assert s.transform_sel == 1
+    send_char(mut w, mut s, 'y')
+    assert !s.wants_quit
+    assert s.pending.len() == 1
+    assert s.pending[0] is .CopyStay { .. }
+    assert s.toast == "Copied: Minify JSON"
+
+    // `x` queues detached local-share action; `r` queues clipboard reload.
+    send_char(mut w, mut s, 'x')
+    assert s.pending.len() == 2
+    assert s.pending[1] is .ShareClipboard { .. }
+
+    send_char(mut w, mut s, 'r')
+    assert s.pending.len() == 3
+    assert s.pending[2] == .ReloadClipboard
+
+    // `Enter` queues CopyAndQuit and closes.
+    send_key(mut w, mut s, .Enter, ui.Mods {})
+    assert s.wants_quit
+    assert s.pending.len() == 4
+    assert s.pending[3] is .CopyAndQuit { .. }
+}
+
+test "color swatch, JWT warning, and light theme draw cleanly in ui.Scene" {
+    let s_color = test_state("#5ed3e6", .Transform)
+    s_color.palette.is_light = true
+    let w = ui.Scene.new<Msg>(WIN_W, WIN_H)
+    step_scene(mut w, s_color)
+    assert s_color.analysis.kind == .Color
+
+    let s_jwt = test_state("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig", .Transform)
+    step_scene(mut w, s_jwt)
+    assert s_jwt.analysis.kind == .Jwt
+}
