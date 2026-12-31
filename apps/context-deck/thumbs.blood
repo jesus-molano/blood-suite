@@ -1,0 +1,232 @@
+/// Real PNG screenshot loader, proportional thumbnail resizer and GPU texture uploader.
+namespace context_deck
+
+pub const MAX_RECENT_SHOTS: u64 = 6
+
+@derive(Copy, Eq, Show)
+pub enum ShotDirStatus {
+    Ok
+    NotFound
+    PermissionDenied
+    ReadError
+}
+
+pub struct DecodedShot {
+    pub path: str
+    pub filename: str
+    pub label: str
+    pub src_w: u32
+    pub src_h: u32
+    pub thumb_w: u32
+    pub thumb_h: u32
+    pub file_bytes: u64
+    pub modified_ns: i64
+    pub rgba: Vec<u8>
+}
+
+pub struct ShotLoadReport {
+    pub shots: Vec<DecodedShot> = []
+    pub status: ShotDirStatus = .Ok
+    pub total_pngs: u64 = 0
+    pub failed_read: u64 = 0
+    pub failed_decode: u64 = 0
+}
+
+pub fn screenshots_dir(home: str) -> str {
+    if home.is_empty() { return "" }
+    std.path.join(home, "Pictures/Screenshots")
+}
+
+priv struct CandidateShot {
+    path: str
+    filename: str
+    file_bytes: u64
+    modified_ns: i64
+}
+
+priv fn is_png_name(name: str) -> bool {
+    std.text.ascii_lower_str(name).ends_with(".png")
+}
+
+/// Formats a truthful warning/error message for directory read or PNG decode failures.
+/// Returns `""` when the directory loaded cleanly without skipped PNGs.
+pub fn format_shot_report_warning(status: ShotDirStatus, total_pngs: u64, loaded: u64, failed_read: u64, failed_decode: u64) -> str {
+    match status {
+        .NotFound => return "La carpeta ~/Pictures/Screenshots no existe."
+        .PermissionDenied => return "Sin permisos para leer ~/Pictures/Screenshots."
+        .ReadError => return "Error al leer ~/Pictures/Screenshots."
+        .Ok => ()
+    }
+    if failed_read == 0 && failed_decode == 0 { return "" }
+    if loaded == 0 && total_pngs > 0 {
+        if failed_decode > 0 && failed_read == 0 {
+            return if failed_decode == 1 {
+                "No se pudo decodificar la captura PNG."
+            } else {
+                "No se pudo decodificar ninguna de las $failed_decode capturas PNG."
+            }
+        }
+        return "No se pudo leer ninguna captura PNG."
+    }
+    let parts: Vec<str> = []
+    if failed_decode > 0 {
+        parts.push(if failed_decode == 1 {
+            "1 PNG no se pudo decodificar"
+        } else {
+            "$failed_decode PNGs no se pudieron decodificar"
+        })
+    }
+    if failed_read > 0 {
+        parts.push(if failed_read == 1 {
+            "1 captura no se pudo leer"
+        } else {
+            "$failed_read capturas no se pudieron leer"
+        })
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Lists, sorts newest-first, decodes and resizes up to `max_count` PNGs from `dir`,
+/// distinguishing read errors from an empty directory and reporting unreadable/corrupt PNGs.
+pub fn load_recent_shots(dir: str, max_count: u64, max_thumb_w: u32, max_thumb_h: u32) -> ShotLoadReport needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return ShotLoadReport { status: .NotFound }
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            let status = match kind {
+                .NotFound => ShotDirStatus.NotFound
+                .Denied | .NotPermitted => ShotDirStatus.PermissionDenied
+                _ => ShotDirStatus.ReadError
+            }
+            return ShotLoadReport { status }
+        }
+    }
+    if max_count == 0 {
+        return ShotLoadReport { status: .Ok }
+    }
+
+    let candidates: Vec<CandidateShot> = []
+    let total_pngs: u64 = 0
+    let failed_read: u64 = 0
+    for entry in entries {
+        if !(entry.kind is .File) || !is_png_name(entry.name) { continue }
+        total_pngs += 1
+        let full = std.path.join(dir, entry.name)
+        let st = std.sys.Fs.stat(full) catch {
+            std.sys.IoError { .. } => {
+                failed_read += 1
+                continue
+            }
+        }
+        candidates.push(CandidateShot {
+            path: full
+            filename: entry.name.clone()
+            file_bytes: st.len
+            modified_ns: st.modified.ns
+        })
+    }
+    candidates.sort_by { a, b =>
+        if a.modified_ns > b.modified_ns {
+            Ordering.Less
+        } else if a.modified_ns < b.modified_ns {
+            Ordering.Greater
+        } else if a.filename > b.filename {
+            Ordering.Less
+        } else if a.filename < b.filename {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let out: Vec<DecodedShot> = []
+    let failed_decode: u64 = 0
+    let caps = image.Caps.default()
+    for i in 0..candidates.len() {
+        if out.len() >= max_count { break }
+        let c = candidates[i]
+        let raw = std.sys.Fs.read(c.path) catch {
+            std.sys.IoError { .. } => {
+                failed_read += 1
+                continue
+            }
+        }
+        let decoded = image.decode(raw, caps) catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                failed_decode += 1
+                continue
+            }
+        }
+        let src_w = decoded.w
+        let src_h = decoded.h
+        let fit = fit_thumb(src_w, src_h, max_thumb_w, max_thumb_h)
+        let resized = if fit.w == src_w && fit.h == src_h {
+            move decoded
+        } else {
+            image.resize(decoded, fit.w, fit.h) catch {
+                image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                    failed_decode += 1
+                    continue
+                }
+            }
+        }
+        out.push(DecodedShot {
+            path: c.path.clone()
+            filename: c.filename.clone()
+            label: clean_shot_name(c.filename)
+            src_w
+            src_h
+            thumb_w: resized.w
+            thumb_h: resized.h
+            file_bytes: c.file_bytes
+            modified_ns: c.modified_ns
+            rgba: resized.pixels
+        })
+    }
+
+    ShotLoadReport {
+        shots: out
+        status: .Ok
+        total_pngs
+        failed_read
+        failed_decode
+    }
+}
+
+/// Uploads decoded RGBA8 thumbnails to the GPU window.
+/// In normal mode (`demo_preselect = .None`), only shots modified within the last 2 minutes are preselected.
+pub fn upload_shots(mut sh: ui.Window, decoded: Vec<DecodedShot>, now_ns: i64, demo_preselect: Option<u64>) -> Vec<ShotItem> needs { ui.WindowHost } {
+    let out: Vec<ShotItem> = []
+    for i in 0..decoded.len() {
+        let d = decoded[i]
+        let image_id = sh.upload_image(d.rgba, d.thumb_w.to_u64(), d.thumb_h.to_u64())
+        let selected = match demo_preselect {
+            .Some(n) => i < n
+            .None => is_recent_shot(d.modified_ns, now_ns)
+        }
+        out.push(ShotItem {
+            path: d.path.clone()
+            filename: d.filename.clone()
+            label: d.label.clone()
+            src_w: d.src_w
+            src_h: d.src_h
+            thumb_w: d.thumb_w
+            thumb_h: d.thumb_h
+            file_bytes: d.file_bytes
+            modified_ns: d.modified_ns
+            selected
+            image_id
+        })
+    }
+    out
+}
+
+/// Releases GPU textures owned by `shots` before replacing them or closing the window.
+pub fn release_shots(mut sh: ui.Window, shots: Vec<ShotItem>) needs { ui.WindowHost } {
+    for i in 0..shots.len() {
+        if !shots[i].image_id.is_none() {
+            sh.release_image(shots[i].image_id)
+        }
+    }
+}

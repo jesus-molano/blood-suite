@@ -1,0 +1,200 @@
+/// Pure parsing of the desktop helper commands' output. No processes run from this file.
+namespace cachy_cockpit
+
+pub struct QuotaWindow {
+    pub name: str
+    pub remaining: Option<u64>
+    pub reset: str
+}
+
+pub struct Quota {
+    pub id: str
+    pub label: str
+    pub enabled: bool
+    pub windows: Vec<QuotaWindow>
+    pub error: str
+}
+
+pub struct Hub {
+    pub active: str
+    pub providers: Vec<Quota>
+}
+
+pub struct Audio {
+    pub name: str
+    pub detail: str
+}
+
+pub struct Port {
+    pub number: u64
+    pub process: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusMode { On, Demo, Off }
+
+@derive(Copy, Eq, Show)
+pub enum ScanoutMode { Auto, On, Off }
+
+/// Ports from here up are the kernel's default ephemeral range, where desktop apps open
+/// private IPC sockets that are not development servers.
+const EPHEMERAL_START: u64 = 32768
+const PRIVILEGED_END: u64 = 1024
+
+priv fn read_window(c: std.json.Cursor) -> QuotaWindow fails { std.json.Bad } {
+    QuotaWindow {
+        name: c.opt_str("window")? ?? ""
+        remaining: c.opt_u64("remaining")?
+        reset: spanish_reset(c.opt_str("reset")? ?? "")
+    }
+}
+
+priv fn read_quota(c: std.json.Cursor) -> Quota fails { std.json.Bad } {
+    let windows: Vec<QuotaWindow> = []
+    if c.opt_field("windows")? is .Some(list) {
+        let walk = list
+        while walk.next_elem()? is .Some(w) {
+            windows.push(read_window(w)?)
+        }
+    }
+    // The hub leaves `windows` out or empty when only the primary limit is known.
+    if windows.is_empty() && c.opt_u64("remaining")? is .Some(_) {
+        windows.push(read_window(c)?)
+    }
+    let id = c.field("id")?.as_str()?
+    Quota {
+        label: c.opt_str("label")? ?? id.clone()
+        id
+        enabled: c.opt_bool("enabled")? ?? false
+        windows
+        error: c.opt_str("error")? ?? ""
+    }
+}
+
+/// Decodes the JSON object printed by `ai-hub-status`.
+pub fn parse_hub(text: str) -> Hub fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let providers: Vec<Quota> = []
+    let walk = root.field("providers")?
+    while walk.next_elem()? is .Some(p) {
+        providers.push(read_quota(p)?)
+    }
+    Hub { active: root.opt_str("active")? ?? "", providers }
+}
+
+fn spanish_reset(reset: str) -> str {
+    if reset.starts_with("in ") {
+        let tail: view str = reset[3..reset.len()]
+        return "en $tail"
+    }
+    reset.clone()
+}
+
+pub fn parse_focus(text: str) -> Option<FocusMode> {
+    match text.trim() {
+        "on" => .Some(.On)
+        "demo" => .Some(.Demo)
+        "off" => .Some(.Off)
+        _ => .None
+    }
+}
+
+pub fn parse_scanout(text: str) -> Option<ScanoutMode> {
+    match text.trim() {
+        "auto" => .Some(.Auto)
+        "on" => .Some(.On)
+        "off" => .Some(.Off)
+        _ => .None
+    }
+}
+
+/// Value of `key = "value"` in `wpctl inspect` output, or "" when the key is missing.
+priv fn wpctl_value(text: str, key: str) -> str {
+    let want = "$key = \""
+    for line in text.lines() {
+        let trimmed: view str = std.text.trim_view(line)
+        // wpctl marks the main properties with a leading "* ".
+        let skip: u64 = if trimmed.starts_with("* ") { 2 } else { 0 }
+        let row: view str = trimmed[skip..trimmed.len()]
+        if row.starts_with(want) && row.ends_with("\"") && row.len() > want.len() {
+            let value: view str = row[want.len()..row.len() - 1]
+            return value.to_owned()
+        }
+    }
+    ""
+}
+
+/// Reads the default sink from `wpctl inspect @DEFAULT_AUDIO_SINK@`.
+pub fn parse_audio(text: str) -> Option<Audio> {
+    let nick = wpctl_value(text, "node.nick")
+    let description = wpctl_value(text, "node.description")
+    let profile = wpctl_value(text, "device.profile.description")
+    let name = if nick.is_empty() { description.clone() } else { nick }
+    if name.is_empty() { name = wpctl_value(text, "node.name") }
+    if name.is_empty() { return .None }
+    let detail = if profile.is_empty() { description } else { profile }
+    if detail == name { detail = "" }
+    .Some(Audio { name, detail })
+}
+
+priv fn push_port(mut out: Vec<Port>, number: u64, process: str) {
+    for p in out {
+        if p.number == number { return }
+    }
+    out.push(Port { number, process: process.clone() })
+}
+
+priv fn sort_ports(mut ports: Vec<Port>) {
+    ports.sort_by { a, b => a.number.cmp(b.number) }
+}
+
+/// Parses `dev-ports list` rows: `TOKEN<TAB>Port N (ADDRESS) - PROCESS[ - WORKTREE]`.
+pub fn parse_dev_ports(text: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for line in text.lines() {
+        let row = std.text.split_once(line, "\t") catch { NotFound => continue }
+        let words = row.after.split(" - ")
+        if words.len() < 2 { continue }
+        let head = std.text.split_whitespace(words[0])
+        if head.len() < 2 || head[0] != "Port" { continue }
+        let number = std.num.parse_u64(head[1]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let process = words[1].clone()
+        if words.len() > 2 { process = "$process · ${words[2]}" }
+        push_port(mut out, number, process)
+    }
+    sort_ports(mut out)
+    out
+}
+
+/// Parses `ss -tlnpH`, keeping this user's listeners that a browser can reach on loopback.
+/// `ss` only names a process for sockets the current user owns.
+pub fn parse_sockets(text: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() < 6 || cols[0] != "LISTEN" { continue }
+        let parts = cols[3].split(":")
+        let number = std.num.parse_u64(parts[parts.len() - 1]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if number < PRIVILEGED_END || number >= EPHEMERAL_START { continue }
+        let host: view str = cols[3][0..cols[3].len() - parts[parts.len() - 1].len() - 1]
+        if !(host == "127.0.0.1" || host == "0.0.0.0" || host == "*" || host == "[::]" || host == "[::1]") { continue }
+        let quoted = line.split("\"")
+        if quoted.len() < 3 { continue }
+        push_port(mut out, number, quoted[1])
+    }
+    sort_ports(mut out)
+    out
+}
+
+/// Shortens `s` to at most `max` characters, ending in an ellipsis when cut.
+fn clip(s: str, max: u64) -> str {
+    let seen: u64 = 0
+    let cut: u64 = 0
+    for i in 0..s.len() {
+        if !s.is_char_boundary(i) { continue }
+        if seen + 1 == max { cut = i }
+        seen += 1
+    }
+    if seen <= max { return s.clone() }
+    "${s[0..cut]}…"
+}

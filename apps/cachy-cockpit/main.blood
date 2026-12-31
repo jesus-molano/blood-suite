@@ -1,3 +1,170 @@
+/// Cachy Cockpit: a floating Wayland panel for the desktop's own helper commands.
 namespace cachy_cockpit
 
-pub fn main() -> u8 { 0 }
+const APP_NAME: str = "cachy-cockpit"
+const TITLE: str = "Cachy Cockpit"
+const FRAME_MS: u64 = 16
+/// Longest wait for input; also how often running commands are checked.
+const IDLE_MS: u64 = 100
+/// How often `active-palette.json` is polled for atomic theme updates.
+const PALETTE_POLL_NS: u64 = 1_500_000_000
+const USAGE: str = "Uso: cachy-cockpit [--window] [--toggle] | --screenshot RUTA.png | --help"
+
+@derive(Eq, Show)
+pub enum Cli {
+    Panel { standard: bool, toggle: bool }
+    Screenshot(str)
+    Help
+    Bad
+}
+
+pub fn parse_cli(args: [str]) -> Cli {
+    if args.is_empty() { return .Panel { standard: false, toggle: false } }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { return .Help }
+    if args[0] == "--screenshot" {
+        if args.len() == 2 && !args[1].is_empty() && !args[1].starts_with("-") {
+            return .Screenshot(args[1].clone())
+        }
+        return .Bad
+    }
+    let standard = false
+    let toggle = false
+    for arg in args {
+        match arg {
+            "--window" => {
+                if standard { return .Bad }
+                standard = true
+            }
+            "--toggle" => {
+                if toggle { return .Bad }
+                toggle = true
+            }
+            _ => return .Bad
+        }
+    }
+    .Panel { standard, toggle }
+}
+
+/// Starts the command behind a message the user sent.
+fn run_wish(mut s: Snapshot, mut q: Jobs, wish: Msg) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match wish {
+        .Quit => {}
+        .Refresh => q.refresh(mut s)
+        .SetProvider(i) => q.act(mut s, ["ai-provider", "set", PROVIDER_IDS[i].clone()], "Cambiar a ${PROVIDER_LABELS[i]}", .Some(.Provider))
+        .SetFocus(i) => q.act(mut s, ["desktop-focus-mode", FOCUS_IDS[i].clone()], "Modo ${FOCUS_LABELS[i]}", .Some(.Focus))
+        .ToggleScanout => q.act(mut s, ["direct-scanout-toggle"], "Alternar direct scanout", .Some(.Scanout))
+        .CycleAudio => q.act(mut s, [resolve_audio_cycle_helper()], "Rotar salida", .Some(.Audio))
+        .OpenPort(n) => q.launch_detached(mut s, ["xdg-open", "http://127.0.0.1:$n"], "Abrir puerto $n")
+        .SelectPortNext | .SelectPortPrev | .OpenSelectedPort => {}
+    }
+}
+
+priv fn fail_with(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$APP_NAME: $message")
+    1
+}
+
+priv fn start_theme_watch() -> cachy_kit.ThemeWatch needs { std.sys.Env, std.sys.Fs } {
+    let watch = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    if !watch.path.is_empty() { let _ = watch.poll() }
+    watch
+}
+
+priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let lock: Option<cachy_kit.InstanceLock> = if cachy_kit.runtime_dir() is .Some(rt_dir) {
+        let acquired = cachy_kit.acquire(rt_dir, APP_NAME, toggle) catch {
+            std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
+                return fail_with("no se pudo adquirir el bloqueo de instancia única")
+            }
+        }
+        match acquired {
+            .Owned(l) => .Some(l)
+            .ToggledOff | .AlreadyRunning => return 0
+        }
+    } else {
+        .None
+    }
+    defer {
+        if lock is .Some(l) { l.release() }
+    }
+
+    let watch = start_theme_watch()
+    let initial_palette = watch.current
+    let opts = ui.WaylandOptions { layer: .Some(.Top), top: .Some(56), right: .Some(18) }
+    let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, initial_palette, opts, standard)
+    if !sh.is_open() { return fail_with("no se pudo abrir la ventana (Wayland o Vulkan no disponible)") }
+    defer sh.close()
+    let _ = noctalia_ui.load_fonts(mut sh)
+    let _ = noctalia_ui.load_icons(mut sh)
+
+    let s = Snapshot { palette: initial_palette, wishes: [Msg.Refresh] }
+    let q = Jobs.new()
+    let w = ui.Scene.new<Msg>(PANEL_W, PANEL_H)
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let last_palette_check = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if !watch.path.is_empty() && now.saturating_sub(last_palette_check) >= PALETTE_POLL_NS {
+            last_palette_check = now
+            if watch.poll() is .Some(next) {
+                let mode_changed = next.is_light != s.palette.is_light
+                s.palette = next
+                if mode_changed { let _ = sh.set_theme(noctalia_ui.window_theme(s.palette)) }
+                w.invalidate()
+            }
+        }
+        let wishes = std.mem.take(mut s.wishes)
+        for wish in wishes { run_wish(mut s, mut q, wish) }
+        if !q.is_idle() {
+            let _ = q.poll(mut s)
+            w.invalidate()
+        }
+        let kind = w.step_host_with(s, mut sh, draw)
+        let active = w.wants_frame()
+        if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            let _ = sh.present(mut w, kind, active)
+        }
+        let wait_ms: u64 = if active { FRAME_MS } else { IDLE_MS }
+        if !sh.poll_inputs_with(wait_ms, mut events, mut w, mut s, ui.OutlineText {}, draw, on) { break }
+    }
+    q.close()
+    0
+}
+
+priv fn run_screenshot(path: str) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let watch = start_theme_watch()
+    let palette = watch.current
+    let sh = noctalia_ui.open_headless(PANEL_W, PANEL_H, TITLE, palette)
+    if !sh.is_open() { return fail_with("no se pudo abrir la superficie GPU sin ventana") }
+    defer sh.close()
+    if !noctalia_ui.load_fonts(mut sh) { return fail_with("no se encontró ninguna fuente del sistema") }
+    if !noctalia_ui.load_icons(mut sh) { return fail_with("no se encontró ninguna fuente de iconos") }
+    let s = Snapshot { palette }
+    let q = Jobs.new()
+    q.refresh(mut s)
+    while q.poll(mut s) { std.sys.Clock.sleep(std.time.millis(IDLE_MS.to_i64())) }
+    q.close()
+    let w = ui.Scene.new<Msg>(PANEL_W, PANEL_H)
+    w.input_with(mut s, .Tick { now_ns: std.sys.Clock.now() }, draw, on)
+    let kind = w.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    if !sh.screenshot(path) { return fail_with("no se pudo guardar $path") }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+        match parse_cli(std.os.args()) {
+            .Panel { standard, toggle } => run_panel(standard, toggle)
+            .Screenshot(path) => run_screenshot(path)
+            .Help => {
+                std.sys.Stdio.eprintln(USAGE)
+                0
+            }
+            .Bad => {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            }
+        }
+    }
+}

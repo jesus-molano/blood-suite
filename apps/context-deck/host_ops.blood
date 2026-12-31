@@ -1,0 +1,206 @@
+/// Safe host commands for clipboard I/O, AI provider discovery, capture-context and client focus.
+/// Never invoked during unit tests or `--screenshot`; only triggered by interactive runtime.
+namespace context_deck
+
+const PASTE_TIMEOUT_NS: u64 = 1_500_000_000
+const PROVIDER_TIMEOUT_NS: u64 = 1_000_000_000
+/// Brief grace window to observe immediate `hypr-ai` success or failure without blocking startup.
+const FOCUS_CHECK_NS: u64 = 350_000_000
+const STDERR_READ_NS: u64 = 50_000_000
+
+@derive(Copy, Eq, Show)
+pub enum ClipboardKind {
+    Text
+    ImagePng
+    Empty
+}
+
+pub enum ClipboardResult {
+    Text(str)
+    ImagePng
+    Empty
+    Error
+}
+
+pub enum FocusResult {
+    Focused
+    Focusing
+    Failed(str)
+}
+
+/// Classifies `wl-paste --list-types` output into text, PNG image, or empty/unsupported.
+pub fn classify_clipboard_types(types_output: str) -> ClipboardKind {
+    let has_text = false
+    let has_png = false
+    for raw_line in types_output.lines() {
+        let mime = std.text.ascii_lower_str(raw_line.trim())
+        if mime.is_empty() { continue }
+        if mime.starts_with("text/plain")
+            || mime == "utf8_string"
+            || mime == "string"
+            || mime == "text"
+        {
+            has_text = true
+        } else if mime == "image/png" {
+            has_png = true
+        }
+    }
+    if has_text { return .Text }
+    if has_png { return .ImagePng }
+    .Empty
+}
+
+/// Reads plain text from the Wayland clipboard, or detects PNG image payloads honestly.
+pub fn read_clipboard(sh: ui.Window) -> ClipboardResult needs { ui.WindowHost, std.sys.Process } {
+    if sh.clipboard_read() is .Some(text) {
+        if !text.trim().is_empty() { return .Text(text) }
+    }
+    let list_cmd = std.sys.argv_command(["wl-paste", "--list-types"])
+    std.sys.timeout(mut list_cmd, PASTE_TIMEOUT_NS)
+    let listed = std.sys.Process.run_status(list_cmd) catch {
+        std.sys.IoError { .. } => return .Error
+    }
+    if listed.timed_out { return .Error }
+    if !(listed.status is std.sys.Exit.Code { code: 0 }) {
+        return .Empty
+    }
+    match classify_clipboard_types(listed.stdout) {
+        .ImagePng => return .ImagePng
+        .Empty => return .Empty
+        .Text => ()
+    }
+    let cmd = std.sys.argv_command(["wl-paste", "--no-newline"])
+    std.sys.timeout(mut cmd, PASTE_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .Error
+    }
+    if out.timed_out { return .Error }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { return .Empty }
+    if out.stdout.trim().is_empty() { return .Empty }
+    .Text(out.stdout)
+}
+
+/// Copies `text` to Wayland clipboard via protected `wl-copy --sensitive --paste-once`
+/// so sensitive logs/context are excluded from Noctalia clipboard history.
+pub fn write_clipboard(sh: ui.Window, text: str) -> bool needs { ui.WindowHost, std.sys.Process } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Null
+        stderr: .Null
+        detached: true
+        ..std.sys.SpawnOptions.piped()
+    }
+    let cmd = std.sys.argv_command(["wl-copy", "--sensitive", "--paste-once"])
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => {
+        return sh.clipboard_write(text)
+    } }
+    let write_ok = try {
+        child.write_all(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    child.close_stdin()
+    if !write_ok {
+        child.abort()
+        return sh.clipboard_write(text)
+    }
+    match move child.detach() {
+        .Ok(_) => true
+        .Err(std.sys.IoDetachError { child: kept, .. }) => {
+            kept.abort()
+            sh.clipboard_write(text)
+        }
+    }
+}
+
+/// Reads the real default AI client from `ai-provider get`, falling back safely to index `0`.
+pub fn detect_default_client(home: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bin = cachy_kit.resolve_helper("ai-provider", home) ?? "ai-provider"
+    let cmd = std.sys.argv_command([bin, "get"])
+    std.sys.timeout(mut cmd, PROVIDER_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    if out.timed_out || !(out.status is std.sys.Exit.Code { code: 0 }) {
+        return 0
+    }
+    parse_client_index(out.stdout) ?? 0
+}
+
+priv fn first_non_empty_line(text: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    ""
+}
+
+/// Focuses or opens the selected AI client via `hypr-ai --provider <id> --focus`.
+/// Waits briefly to catch immediate exit failures; detaches honestly as `.Focusing` if still launching.
+pub fn focus_ai_client(home: str, provider_id: str) -> FocusResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Capture
+        detached: true
+        ..std.sys.SpawnOptions.piped()
+    }
+    let bin = cachy_kit.resolve_helper("hypr-ai", home) ?? "hypr-ai"
+    let cmd = std.sys.argv_command([bin, "--provider", provider_id.clone(), "--focus"])
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { .. } => return .Failed("hypr-ai no disponible")
+    }
+    let exited = child.wait_within(FOCUS_CHECK_NS) catch {
+        std.sys.IoError { .. } => .None
+    }
+    match exited {
+        .Some(std.sys.Exit.Code { code: 0 }) => {
+            let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Code { code: 0 } }
+            .Focused
+        }
+        .Some(std.sys.Exit.Code { code }) => {
+            let err_buf = std.bytes.Bytes.new()
+            let _ = child.read_stderr_within(mut err_buf, STDERR_READ_NS) catch { std.sys.IoError { .. } => 0 }
+            let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Code { code } }
+            let msg = first_non_empty_line(err_buf.to_str() ?? "")
+            if msg.is_empty() {
+                .Failed("código $code")
+            } else {
+                .Failed(msg)
+            }
+        }
+        .Some(std.sys.Exit.Signal { number }) => {
+            let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Signal { number } }
+            .Failed("señal $number")
+        }
+        .Some(std.sys.Exit.Unknown) => {
+            let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            .Failed("estado desconocido")
+        }
+        .None => {
+            match move child.detach() {
+                .Ok(_) => .Focusing
+                .Err(std.sys.IoDetachError { child: kept, .. }) => {
+                    kept.abort()
+                    .Failed("no se pudo desvincular hypr-ai")
+                }
+            }
+        }
+    }
+}
+
+/// Launches `capture-context --focus none` non-blockingly so the panel stays responsive while annotating.
+pub fn spawn_capture_context(bin: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Capture
+        ..std.sys.SpawnOptions.piped()
+    }
+    let cmd = std.sys.argv_command([bin.clone(), "--focus", "none"])
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(move child)
+}

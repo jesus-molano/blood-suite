@@ -1,0 +1,149 @@
+/// Wheel state and its reducer. Launching is left to the window loop, so nothing here can run a
+/// command.
+namespace hyper_wheel
+
+/// Trackpad travel, in points, that turns the wheel one slice.
+const SCROLL_STEP: f32 = 40.0
+
+pub enum Msg {
+    Type(str)
+    Erase
+    Hover(u64)
+    Next
+    Prev
+    /// Vertical scroll: a mouse sends one event per notch, a trackpad many `precise` ones.
+    Scroll { dy: f32, precise: bool }
+    Launch(u64)
+    LaunchCurrent
+    Escape
+}
+
+pub struct State {
+    pub actions: Vec<Action>
+    pub palette: cachy_kit.Palette = cachy_kit.Palette {}
+    pub query: str = ""
+    /// Whether each action passes the filter; all of them do without one.
+    pub matches: Vec<bool> = []
+    pub selected: u64 = 0
+    /// Position of the marker in slices, not wrapped, so its spring takes the shorter way round.
+    pub turn: f32 = 0.0
+    /// Trackpad travel not yet turned into a step.
+    pub scrolled: f32 = 0.0
+    /// Whether the surface is transparent and the dial has no window behind it.
+    pub floating: bool = false
+    /// Whether the icon font loaded; without it icons would show as empty boxes.
+    pub icons: bool = true
+    pub notice: str = ""
+    /// Action chosen by the user; the window loop launches it.
+    pub launch: Option<u64> = .None
+}
+
+pub fn State.new(move actions: Vec<Action>, palette: cachy_kit.Palette) -> State {
+    let matches = Vec.filled(actions.len(), true)
+    State { actions, palette, matches }
+}
+
+/// The query without the `/` that may open it.
+pub fn State.needle(s: State) -> str {
+    let q = s.query.trim()
+    let from: u64 = if q.starts_with("/") { 1 } else { 0 }
+    let needle: view str = q[from..q.len()]
+    needle.to_owned()
+}
+
+pub fn State.is_filtering(s: State) -> bool { !s.needle().is_empty() }
+
+pub fn State.match_count(s: State) -> u64 {
+    let n: u64 = 0
+    for m in s.matches { if m { n += 1 } }
+    n
+}
+
+pub fn State.select(mut s: State, i: u64) {
+    s.notice = ""
+    if i >= s.actions.len() || i == s.selected || !s.matches[i] { return }
+    s.turn += shortest_turn(s.selected, i, s.actions.len())
+    s.selected = i
+}
+
+/// Applies the query and selects its best match.
+pub fn State.refilter(mut s: State) {
+    s.notice = ""
+    if !s.is_filtering() {
+        s.matches = Vec.filled(s.actions.len(), true)
+        return
+    }
+    let found = find_actions(s.actions, s.needle())
+    s.matches = found.matches.clone()
+    if found.best is .Some(i) { s.select(i) }
+}
+
+/// Moves to the next matching slice, clockwise or not.
+priv fn State.step(mut s: State, clockwise: bool) {
+    let n = s.actions.len()
+    for k in 1..n {
+        let i = (s.selected + if clockwise { k } else { n - k }) % n
+        if s.matches[i] {
+            s.select(i)
+            return
+        }
+    }
+}
+
+priv fn State.choose(mut s: State, i: u64) {
+    if i >= s.actions.len() || !s.matches[i] { return }
+    s.select(i)
+    s.launch = .Some(i)
+}
+
+priv fn State.scroll(mut s: State, dy: f32, precise: bool) {
+    if !precise {
+        if dy != 0.0 { s.step(dy > 0.0) }
+        return
+    }
+    s.scrolled += dy
+    while std.f32.abs(s.scrolled) >= SCROLL_STEP {
+        let down = s.scrolled > 0.0
+        s.step(down)
+        s.scrolled -= if down { SCROLL_STEP } else { -SCROLL_STEP }
+    }
+}
+
+/// Without a filter, digits launch; `/` starts a filter that begins with one. Every other
+/// character filters.
+priv fn State.type_text(mut s: State, text: str) {
+    if s.query.is_empty() && text.len() == 1 && text.byte(0) >= '1' && text.byte(0) <= '9' {
+        return s.choose((text.byte(0) - '1').to_u64())
+    }
+    s.query.push(text)
+    s.refilter()
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Type(text) => s.type_text(text)
+        .Erase => {
+            if !s.query.is_empty() {
+                let kept: view str = s.query[0..s.query.floor_char_boundary(s.query.len() - 1)]
+                let shorter = kept.to_owned()
+                s.query = move shorter
+                s.refilter()
+            }
+        }
+        .Hover(i) => s.select(i)
+        .Next => s.step(true)
+        .Prev => s.step(false)
+        .Scroll { dy, precise } => s.scroll(dy, precise)
+        .Launch(i) => s.choose(i)
+        .LaunchCurrent => s.choose(s.selected)
+        .Escape => {
+            if s.query.is_empty() {
+                cmds.quit()
+            } else {
+                s.query = ""
+                s.refilter()
+            }
+        }
+    }
+    move cmds
+}

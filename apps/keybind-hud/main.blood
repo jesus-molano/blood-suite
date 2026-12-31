@@ -1,3 +1,245 @@
+/// Keybind HUD: a floating, searchable list of the desktop's real shortcuts.
 namespace keybind_hud
 
-pub fn main() -> u8 { 0 }
+const TITLE: str = "Atajos de teclado"
+const APP_NAME: str = "keybind-hud"
+const FRAME_MS: u64 = 16
+const IDLE_MS: u64 = 250
+const PALETTE_CHECK_NS: u64 = 1_500_000_000
+const HYPRCTL_TIMEOUT_NS: u64 = 2_000_000_000
+const NOTIFY_TIMEOUT_NS: u64 = 1_500_000_000
+/// Time for Hyprland to hand the focus back to the window under the closed HUD, which is the
+/// one that binds such as "Close active window" must act on.
+const REFOCUS_MS: i64 = 120
+/// Search shown by `--screenshot` when none is given.
+const DEMO_QUERY: str = "open"
+const USAGE: str = "Uso: keybind-hud [--window] [--toggle] | --list | --screenshot RUTA.png [FILTRO] | --help"
+
+@derive(Eq, Show)
+pub enum Cli {
+    Panel { standard: bool, toggle: bool }
+    List
+    Screenshot { path: str, query: str }
+    Help
+}
+
+/// Parses command-line flags without touching the environment or launching anything.
+pub fn parse_cli(args: Vec<str>) -> Result<Cli, str> {
+    if args.is_empty() { return .Ok(.Panel { standard: false, toggle: false }) }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { return .Ok(.Help) }
+    if args.len() == 1 && args[0] == "--list" { return .Ok(.List) }
+    if args[0] == "--screenshot" {
+        if args.len() == 2 { return .Ok(.Screenshot { path: args[1].clone(), query: DEMO_QUERY }) }
+        if args.len() == 3 { return .Ok(.Screenshot { path: args[1].clone(), query: args[2].clone() }) }
+        return .Err(USAGE)
+    }
+    let standard = false
+    let toggle = false
+    for arg in args {
+        match arg {
+            "--window" if !standard => standard = true
+            "--toggle" if !toggle => toggle = true
+            _ => return .Err(USAGE)
+        }
+    }
+    .Ok(.Panel { standard, toggle })
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Runs `hyprctl`, returning stdout on exit 0 or a user-facing error detail otherwise.
+/// Without the session variable it targets the first running instance.
+priv fn hyprctl_run(args: Vec<str>) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("hyprctl")
+    if (std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "").is_empty() { cmd.args = ["-i", "0"] }
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = HYPRCTL_TIMEOUT_NS
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Err("no se pudo ejecutar hyprctl") }
+    if out.status is .Code(0) { return .Ok(out.stdout.clone()) }
+    if out.timed_out { return .Err("hyprctl agotó el tiempo de espera") }
+    let detail = out.stderr.trim()
+    if detail.is_empty() { detail = out.stdout.trim() }
+    if detail.is_empty() { detail = "hyprctl devolvió error" }
+    .Err(detail)
+}
+
+priv fn hyprctl(args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    hyprctl_run(args).ok()
+}
+
+/// Sends a desktop notification so dispatch failures after closing the HUD are visible to the user.
+priv fn notify_failure(summary: str, body: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("notify-send")
+    cmd.args = ["-u", "critical", "-a", TITLE, summary.clone(), body.clone()]
+    cmd.timeout_ns = NOTIFY_TIMEOUT_NS
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+}
+
+/// Dispatches `action` via `hyprctl eval`. On failure, surfaces a desktop notification before
+/// returning the error text so callers can also log it to stderr.
+pub fn dispatch_action(action: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
+    match hyprctl_run(["eval", "hl.dispatch($action)"]) {
+        .Ok(_) => .Ok(())
+        .Err(detail) => {
+            let msg = "Hyprland rechazó $action ($detail)"
+            notify_failure("No se pudo ejecutar el atajo", msg)
+            .Err(msg)
+        }
+    }
+}
+
+/// Reads every source and initializes the live palette watcher. No source is required: a missing
+/// one only leaves its rows out.
+priv fn load() -> (State, cachy_kit.ThemeWatch) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let lua: Vec<LuaBind> = []
+    if cachy_kit.config_dir() is .Some(cfg) {
+        let hypr_cfg = std.path.join(cfg, "hypr/config")
+        let globals = Scope.new()
+        let _ = parse_lua(read_or_empty("$hypr_cfg/variables.lua"), mut globals)
+        let paths: Vec<str> = ["$hypr_cfg/binds.lua", "$hypr_cfg/hardware-binds.lua"]
+        if cachy_kit.state_dir() is .Some(st) {
+            // hyprland.lua loads this generated directory before the tracked user binds.
+            let generated = std.path.join(st, "dotfiles/generated/hypr/config")
+            paths.push("$generated/hardware-binds.lua")
+            paths.push("$generated/user-inputs.lua")
+        }
+        paths.push("$hypr_cfg/user-binds.lua")
+        paths.push("$hypr_cfg/gaming.lua")
+        for path in paths {
+            let locals = globals.copy_of()
+            lua.append_move(parse_lua(read_or_empty(path), mut locals))
+        }
+    }
+    let source = Source.Live
+    let entries: Vec<Entry> = []
+    if hyprctl(["binds", "-j"]) is .Some(json) {
+        entries = from_hyprctl(json, lua) catch { std.json.Bad { .. } => [] }
+    }
+    if entries.is_empty() {
+        source = .Files
+        entries = from_lua(lua)
+    }
+    if cachy_kit.config_dir() is .Some(cfg) {
+        entries.append_move(parse_kanata(read_or_empty(std.path.join(cfg, "kanata/config.kbd"))))
+        entries.append_move(parse_zellij(read_or_empty(std.path.join(cfg, "zellij/config.kdl"))))
+    }
+    let watch = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    if !watch.path.is_empty() { let _ = watch.poll() }
+    (State.new(move entries, source, watch.current), move watch)
+}
+
+priv fn fail_with(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("keybind-hud: $message")
+    1
+}
+
+priv fn run_panel(standard: bool, toggle: bool) -> u8
+    needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let lock: Option<cachy_kit.InstanceLock> = .None
+    if cachy_kit.runtime_dir() is .Some(rt_dir) {
+        let got = cachy_kit.acquire(rt_dir, APP_NAME, toggle) catch {
+            std.sys.IoError { .. } => return fail_with("no se pudo gestionar la instancia única")
+            cachy_kit.BadAppName { .. } => return fail_with("nombre de instancia no válido")
+        }
+        match got {
+            .Owned(l) => lock = .Some(move l)
+            .ToggledOff | .AlreadyRunning => return 0
+        }
+    }
+    defer if lock is .Some(l) { l.release() }
+
+    let (s, watch) = load()
+    let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, s.palette, ui.WaylandOptions {
+        layer: .Some(.Top), keyboard: .Exclusive
+    }, standard)
+    if !sh.is_open() { return fail_with("no se pudo abrir la ventana (Wayland o Vulkan no disponible)") }
+    let _ = noctalia_ui.load_fonts(mut sh)
+    let _ = noctalia_ui.load_icons(mut sh)
+    let w = ui.Scene.open<Msg>(4096, PANEL_W, PANEL_H)
+    let _ = w.step_host_with(s, mut sh, draw)
+    w.input_with(mut s, .Focus { id: search_id() }, draw, on)
+    let checked = std.sys.Clock.now()
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    loop {
+        if !watch.path.is_empty() && std.sys.Clock.now() - checked >= PALETTE_CHECK_NS {
+            checked = std.sys.Clock.now()
+            if watch.poll() is .Some(next) {
+                s.palette = next
+                let _ = sh.set_theme(noctalia_ui.window_theme(s.palette))
+                w.invalidate()
+            }
+        }
+        let _ = sync_scroll(mut w, mut s)
+        let kind = w.step_host_with(s, mut sh, draw)
+        let active = w.wants_frame()
+        if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            let _ = sh.present(mut w, kind, active)
+        }
+        // The wheel may have moved the list; arrows continue from where it is.
+        s.scroll_y = w.scroll_of(list_id())
+        let wait_ms: u64 = if active { FRAME_MS } else { IDLE_MS }
+        if !sh.poll_inputs_with(wait_ms, mut events, mut w, mut s, ui.OutlineText {}, draw, on) { break }
+        // Clicking the search field directly updates focus without emitting a message until typing.
+        let focused_search = w.focused() == search_id()
+        if focused_search != s.searching {
+            s.searching = focused_search
+            w.invalidate()
+        }
+    }
+    sh.close()
+    if s.chosen.is_empty() { return 0 }
+    std.sys.Clock.sleep(std.time.millis(REFOCUS_MS))
+    if dispatch_action(s.chosen) is .Err(msg) { return fail_with(msg) }
+    0
+}
+
+/// Draws one frame offscreen. Neither this mode nor `--list` ever dispatches.
+priv fn run_screenshot(path: str, query: str) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (s, _) = load()
+    let sh = noctalia_ui.open_headless(PANEL_W, PANEL_H, TITLE, s.palette)
+    if !sh.is_open() { return fail_with("no se pudo abrir la superficie GPU sin ventana") }
+    defer sh.close()
+    if !noctalia_ui.load_fonts(mut sh) { return fail_with("no se encontró ninguna fuente del sistema") }
+    if !noctalia_ui.load_icons(mut sh) { return fail_with("no se encontró la fuente de iconos") }
+    let w = ui.Scene.open<Msg>(4096, PANEL_W, PANEL_H)
+    w.prefer(.Instant)
+    let _ = w.step_host_with(s, mut sh, draw)
+    w.input_with(mut s, .Focus { id: search_id() }, draw, on)
+    w.input_with(mut s, .Commit { text: query.clone() }, draw, on)
+    w.input_with(mut s, .Tick { now_ns: std.sys.Clock.now() }, draw, on)
+    w.invalidate()
+    let kind = w.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    if !sh.screenshot(path) { return fail_with("no se pudo guardar $path") }
+    0
+}
+
+/// Prints `category<TAB>keys<TAB>description<TAB>action` for every entry.
+priv fn run_list() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let (s, _) = load()
+    let out = ""
+    for e in s.entries {
+        out.push("${e.category.label()}\t${std.text.join(e.chips, " ")}\t${e.description}\t${e.action}\n")
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+        match parse_cli(std.os.args()) {
+            .Ok(.Panel { standard, toggle }) => run_panel(standard, toggle)
+            .Ok(.List) => run_list()
+            .Ok(.Screenshot { path, query }) => run_screenshot(path, query)
+            .Ok(.Help) => {
+                std.sys.Stdio.eprintln(USAGE)
+                0
+            }
+            .Err(usage) => {
+                std.sys.Stdio.eprintln(usage)
+                2
+            }
+        }
+    }
+}

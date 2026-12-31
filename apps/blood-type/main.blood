@@ -1,3 +1,198 @@
+/// blood-type: command line, single instance, host wiring and persistence.
 namespace blood_type
 
-pub fn main() -> u8 { 0 }
+const APP: str = "blood-type"
+const NODES: u64 = 1024
+const USAGE: str = """
+Uso: blood-type [--toggle] [--window]
+     blood-type --screenshot RUTA.png
+
+  --toggle      cierra la instancia abierta; si no hay ninguna, abre una
+  --window      ventana normal; es el modo habitual y se acepta por coherencia con la suite
+  --screenshot  guarda una captura con datos de ejemplo, sin abrir ventana
+  -h, --help    muestra esta ayuda
+"""
+
+@derive(Eq, Show)
+pub struct Cli {
+    pub toggle: bool = false
+    pub screenshot: Option<str> = .None
+    pub help: bool = false
+}
+
+/// Reads the command line, or `.None` when an option is unknown or incomplete.
+pub fn parse_cli(args: [str]) -> Option<Cli> {
+    let out = Cli {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "-h" | "--help" => out.help = true
+            "--toggle" => out.toggle = true
+            "--window" => {}
+            "--screenshot" => {
+                i += 1
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { return .None }
+                out.screenshot = .Some(args[i].clone())
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$APP: $text") }
+
+/// `.None` without a usable home, where the session can only live in memory.
+pub fn stats_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = cachy_kit.state_dir() else { return .None }
+    .Some(std.path.join(base, "blood-type/stats.json"))
+}
+
+/// A failed `font` call resets the slot to the system face, so the first hit must end the search.
+priv fn load_code_font(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    for family in ["JetBrains Mono", "JetBrainsMono Nerd Font", "DejaVu Sans Mono"] {
+        if sh.font(FACE_CODE, family, ui.FACE_REGULAR) { return true }
+    }
+    false
+}
+
+/// Registers every face and names the first group that is missing, or nothing.
+priv fn load_faces(mut sh: ui.Window) -> str needs { ui.WindowHost } {
+    let text = noctalia_ui.load_fonts(mut sh)
+    let icons = noctalia_ui.load_icons(mut sh)
+    let code = load_code_font(mut sh)
+    if !code { "la fuente monoespaciada" } else if !icons { "JetBrainsMono Nerd Font" } else if !text { "las fuentes de la interfaz" } else { "" }
+}
+
+/// Takes the palette Noctalia last wrote; a missing or broken file keeps the current colors.
+pub fn follow_theme(mut watch: cachy_kit.ThemeWatch, mut a: App) needs { std.sys.Fs } {
+    if watch.poll() is .Some(p) { a.palette = p }
+}
+
+/// Writes a finished session or a confirmed wipe. Memory-only sessions never touch the file.
+pub fn persist(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !a.unsaved && !a.wiped { return }
+    if a.unsaved {
+        let last = a.stats.history.len() - 1
+        a.stats.history[last].at = std.sys.Clock.wall().ns / 1_000_000_000
+    }
+    a.unsaved = false
+    a.wiped = false
+    if a.memory_only { return }
+    try {
+        save_stats(path, a.stats)?
+        a.store_notice = ""
+    } catch { std.sys.IoError { .. } => { a.store_notice = "No se pudo guardar en $path" } }
+}
+
+priv fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let watch = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    let _ = watch.poll()
+    let found = stats_path()
+    let store = found ?? ""
+    let opened_stats = if found.is_some() { open_stats(store) } else { Opened { stats: Stats.new(), readable: false } }
+    let readable = opened_stats.readable
+    let state = App.new(move opened_stats.stats, watch.current, std.sys.Clock.now() / 1_000_000 % 1000)
+    if !readable {
+        warn("no se pudo leer el historial; esta sesión no se guardará")
+        state.memory_only = true
+        state.store_notice = "No se pudo leer el historial. Lo de hoy no se guardará."
+    }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let opened = false
+    while r.next(mut state,
+        { a, mut sh =>
+            sh.window_with(ui.app.MAIN, APP, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: WIDTH, h: HEIGHT }, min: .Some(ui.Size { w: 720.0, h: 494.0 }) }
+                theme: noctalia_ui.window_theme(a.palette)
+                capacity: NODES
+            })
+            sh.every("palette", std.time.millis(1500), Msg.PollPalette)
+            if a.is_running() { sh.every("clock", std.time.millis(100), Msg.Tick) }
+        },
+        { _id, a, mut v => draw(a, mut v) },
+        { mut a, move msg, mut cmds =>
+            if msg is .PollPalette { follow_theme(mut watch, mut a) }
+            a.reduce(msg, std.sys.Clock.now())
+            persist(mut a, store)
+            if a.quitting { cmds.quit() }
+        }) {
+        if opened { continue }
+        if !r.is_open(ui.app.MAIN) {
+            warn("no se pudo abrir la ventana (Wayland o Vulkan no disponible)")
+            return 2
+        }
+        opened = true
+        // `Runner.font` does not report a missing family, so the fallback runs on the open window.
+        let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = load_faces(mut sh) }
+        r.invalidate_all()
+    }
+    0
+}
+
+/// Opens the window unless there is one already. Without a private runtime folder there is nowhere
+/// safe to keep the lock, so every launch opens its own. `--toggle` may end this process with
+/// SIGTERM: results reach the disk as soon as a session finishes, so nothing is left to save.
+priv fn run_single(toggle: bool) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_window() }
+    let got = cachy_kit.acquire(rt_dir, APP, toggle) catch {
+        std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
+            warn("no se pudo comprobar si ya está abierto")
+            return 1
+        }
+    }
+    match got {
+        .Owned(lock) => {
+            defer lock.release()
+            run_window()
+        }
+        .ToggledOff => 0
+        .AlreadyRunning => {
+            warn("ya está abierto; usa --toggle para cerrarlo")
+            1
+        }
+    }
+}
+
+/// Renders the sample session offscreen. It never reads or writes the stats file.
+priv fn capture(path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let watch = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
+    let _ = watch.poll()
+    let state = sample(watch.current)
+    let sh = noctalia_ui.open_headless(WIDTH, HEIGHT, APP, state.palette)
+    defer sh.close()
+    if !sh.is_open() {
+        warn("no se pudo abrir la superficie GPU")
+        return 2
+    }
+    let missing = load_faces(mut sh)
+    if !missing.is_empty() { warn("no se encontró $missing; uso la del sistema") }
+    let scene = ui.Scene.open<Msg>(NODES, WIDTH, HEIGHT)
+    scene.prefer(.Instant)
+    let _ = scene.step_host_with(state, mut sh, draw)
+    scene.invalidate()
+    let kind = scene.step_host_with(state, mut sh, draw)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    if !sh.screenshot(path) {
+        warn("no se pudo guardar $path")
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let .Some(cli) = parse_cli(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        if cli.help {
+            std.sys.Stdio.write_out("$USAGE\n") catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if cli.screenshot is .Some(path) { return capture(path) }
+        run_single(cli.toggle)
+    }
+}

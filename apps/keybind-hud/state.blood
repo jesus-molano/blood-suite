@@ -1,0 +1,322 @@
+/// HUD state and its reducer. Dispatching is left to the window loop, so nothing here can run a
+/// command.
+namespace keybind_hud
+
+@derive(Copy, Eq, Show)
+pub enum Source { Live, Files }
+
+pub enum Msg {
+    Search(str)
+    FocusSearch
+    Pick(u64)
+    NextTab
+    PrevTab
+    Select(u64)
+    Up
+    Down
+    HalfPageUp
+    HalfPageDown
+    PageUp
+    PageDown
+    First
+    Last
+    Run
+    RunAt(u64)
+    Escape
+    Close
+}
+
+pub struct State {
+    pub entries: Vec<Entry>
+    pub source: Source = .Live
+    pub palette: cachy_kit.Palette = cachy_kit.Palette {}
+    pub query: str = ""
+    /// Index in `TABS`; 0 shows every category.
+    pub tab: u64 = 0
+    /// Indices of `entries` that pass the filters, best match first.
+    pub shown: Vec<u64> = []
+    /// Per-tab match counts under the active `query`, kept in sync by `refilter`.
+    pub tab_counts: [u64; 6] = [0; 6]
+    /// Position in `shown`.
+    pub selected: u64 = 0
+    /// Offset the list should have. `sync_scroll` moves the scene there.
+    pub scroll_y: f32 = 0.0
+    /// Whether the search input owns keyboard typing; `false` enables single-key navigation.
+    pub searching: bool = true
+    pub notice: str = ""
+    /// Action chosen by the user; the window loop dispatches it after closing the HUD.
+    pub chosen: str = ""
+}
+
+pub const TABS: [str; 6] = ["Todos", "Ventanas", "Workspaces", "Apps & IA", "Escritorio & Audio", "Kanata & Zellij"]
+const HALF_PAGE: u64 = 5
+const PAGE: u64 = 10
+const NEG_INF: i64 = -1_000_000_000
+
+@derive(Copy)
+priv struct Hit {
+    index: u64
+    score: i64
+}
+
+priv fn category_tab(c: Category) -> u64 {
+    match c {
+        .Windows => 1
+        .Workspaces => 2
+        .Apps => 3
+        .Desktop => 4
+        .Keyboard => 5
+    }
+}
+
+priv fn lower_scalar(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    match c {
+        0x00c1 => 0x00e1
+        0x00c9 => 0x00e9
+        0x00cd => 0x00ed
+        0x00d3 => 0x00f3
+        0x00da => 0x00fa
+        0x00d1 => 0x00f1
+        0x00dc => 0x00fc
+        _ => c
+    }
+}
+
+priv fn to_lower_scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        out.push(lower_scalar(d.c))
+        at += d.len
+    }
+    out
+}
+
+priv fn is_word_sep(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '-' || c == '_' || c == '/' || c == ':' || c == '.' || c == '+' || c == '&' || c == 0x203a
+}
+
+priv fn is_subseq(pat: Vec<u32>, hay: Vec<u32>) -> bool {
+    let pi: u64 = 0
+    for c in hay {
+        if pi < pat.len() && c == pat[pi] { pi += 1 }
+    }
+    pi == pat.len()
+}
+
+/// Optimal subsequence score for a single query term against `hay`, rewarding word boundaries and
+/// consecutive matches while penalizing skipped characters.
+priv fn score_term(pat: Vec<u32>, hay: Vec<u32>) -> Option<i64> {
+    let m = pat.len()
+    let n = hay.len()
+    if m == 0 { return .Some(0) }
+    if m > n || !is_subseq(pat, hay) { return .None }
+    let prev: Vec<i64> = Vec.filled(n, NEG_INF)
+    let cur: Vec<i64> = Vec.filled(n, NEG_INF)
+    for i in 0..m {
+        let gap_best = NEG_INF
+        let p = pat[i]
+        for j in 0..n {
+            if i > 0 && j >= 2 {
+                let stepped = if gap_best > NEG_INF / 2 { gap_best - 1 } else { NEG_INF }
+                let from_prev = if prev[j - 2] > NEG_INF / 2 { prev[j - 2] - 1 } else { NEG_INF }
+                gap_best = if stepped >= from_prev { stepped } else { from_prev }
+            }
+            if hay[j] != p {
+                cur[j] = NEG_INF
+                continue
+            }
+            let bonus: i64 = 16
+            if j == 0 || is_word_sep(hay[j - 1]) { bonus += 12 }
+            if i + 1 == m && (j + 1 == n || is_word_sep(hay[j + 1])) { bonus += 8 }
+            if i == 0 {
+                cur[j] = bonus
+            } else {
+                let consec = if j > 0 && prev[j - 1] > NEG_INF / 2 { prev[j - 1] + bonus + 10 } else { NEG_INF }
+                let gapped = if gap_best > NEG_INF / 2 { gap_best + bonus } else { NEG_INF }
+                cur[j] = if consec >= gapped { consec } else { gapped }
+            }
+        }
+        for j in 0..n { prev[j] = cur[j] }
+    }
+    let best = NEG_INF
+    for v in prev {
+        if v > best { best = v }
+    }
+    if best <= NEG_INF / 2 { return .None }
+    .Some(if best > 1 { best } else { 1 })
+}
+
+priv fn score_query(terms: Vec<Vec<u32>>, line: str) -> Option<i64> {
+    let hay = to_lower_scalars(line)
+    let total: i64 = 0
+    for term in terms {
+        let .Some(s) = score_term(term, hay) else { return .None }
+        total += s
+    }
+    .Some(total)
+}
+
+pub fn State.new(move entries: Vec<Entry>, source: Source, palette: cachy_kit.Palette) -> State {
+    let s = State { entries, source, palette }
+    s.refilter()
+    s
+}
+
+/// Number of entries matching the current search query in `tab`.
+pub fn State.in_tab(s: State, tab: u64) -> u64 {
+    if tab < TABS.len() { s.tab_counts[tab] } else { 0 }
+}
+
+/// Fuzzy-ranks entries against `s.query`, updates per-tab counts, and selects the best hit in `s.tab`.
+pub fn State.refilter(mut s: State) {
+    let matched: Vec<u64> = []
+    let trimmed = s.query.trim()
+    if trimmed.is_empty() {
+        for i in 0..s.entries.len() { matched.push(i) }
+    } else {
+        let terms: Vec<Vec<u32>> = []
+        for raw_term in trimmed.split(" ") {
+            let clean = raw_term.trim()
+            if !clean.is_empty() { terms.push(to_lower_scalars(clean)) }
+        }
+        let hits: Vec<Hit> = []
+        for i in 0..s.entries.len() {
+            let e = s.entries[i]
+            let line = "${std.text.join(e.chips, " ")} ${e.description} ${e.category.label()}"
+            if score_query(terms, line) is .Some(score) {
+                hits.push(Hit { index: i, score })
+            }
+        }
+        hits.sort_by(|a, b| {
+            if a.score > b.score { return std.Ordering.Less }
+            if a.score < b.score { return std.Ordering.Greater }
+            if a.index < b.index { std.Ordering.Less } else if a.index > b.index { std.Ordering.Greater } else { std.Ordering.Equal }
+        })
+        if !hits.is_empty() {
+            let top = hits[0].score
+            for h in hits {
+                // Long lines contain most short queries as scattered letters; those score far below
+                // a real match and would bury it.
+                if h.score * 10 < top * 7 { continue }
+                matched.push(h.index)
+            }
+        }
+    }
+    let counts: [u64; 6] = [0; 6]
+    let shown: Vec<u64> = []
+    for idx in matched {
+        let t = category_tab(s.entries[idx].category)
+        counts[0] += 1
+        counts[t] += 1
+        if s.tab == 0 || s.tab == t { shown.push(idx) }
+    }
+    s.tab_counts = counts
+    s.shown = move shown
+    s.selected = 0
+    s.scroll_y = 0.0
+    s.notice = ""
+}
+
+pub fn State.current(s: State) -> Option<u64> { s.shown.get_cloned(s.selected) }
+
+priv fn State.choose(mut s: State) -> bool {
+    let .Some(i) = s.current() else { return false }
+    if s.entries[i].action.is_empty() {
+        s.notice = "Solo referencia: este atajo no se puede lanzar desde aquí"
+        return false
+    }
+    s.chosen = s.entries[i].action.clone()
+    true
+}
+
+fn list_id() -> ui.Id { ui.Id.root().child("root").child("list") }
+fn search_id() -> ui.Id { ui.Id.root().child("root").child("search_bar").child("search") }
+
+/// Offset that brings row `ix` fully into a list scrolled to `y`.
+pub fn scroll_for(ix: u64, y: f32) -> f32 {
+    let top = ix.to_f32() * ROW_PITCH
+    if top < y { return top }
+    let bottom = top + ROW_H
+    if bottom > y + LIST_H { bottom - LIST_H } else { y }
+}
+
+priv fn State.move_to(mut s: State, ix: u64) {
+    if s.shown.is_empty() { return }
+    s.selected = std.num.min(ix, s.shown.len() - 1)
+    s.notice = ""
+    s.scroll_y = scroll_for(s.selected, s.scroll_y)
+}
+
+priv fn State.show_tab(mut s: State, tab: u64) {
+    s.tab = tab
+    s.refilter()
+}
+
+/// Scrolls the list to `s.scroll_y`; returns whether it had to move. `ui` 0.0.28 has no call that
+/// sets a scroll offset, and `Cmds.animate` with `Prop.Scroll` does not reach `View.scroll`, so
+/// this sends the exact distance as a precise wheel event over the list.
+fn sync_scroll(mut w: ui.Scene<Msg>, mut s: State) -> bool {
+    let dy = s.scroll_y - w.scroll_of(list_id())
+    if dy == 0.0 { return false }
+    w.input_with(mut s, .Wheel { x: PANEL_W / 2.0, y: PANEL_H / 2.0, dy, precise: true }, draw, on)
+    true
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Search(text) => {
+            s.searching = true
+            s.query = text.clone()
+            s.refilter()
+        }
+        .FocusSearch => {
+            s.searching = true
+            s.notice = ""
+            cmds.focus(search_id())
+        }
+        .Pick(tab) => {
+            s.show_tab(tab)
+            // Keep the active input mode after pointer clicks or number jumps.
+            cmds.focus(if s.searching { search_id() } else { ui.Id.none() })
+        }
+        .NextTab => s.show_tab((s.tab + 1) % TABS.len())
+        .PrevTab => s.show_tab((s.tab + TABS.len() - 1) % TABS.len())
+        .Select(ix) => {
+            s.move_to(ix)
+            cmds.focus(if s.searching { search_id() } else { ui.Id.none() })
+        }
+        .Up => s.move_to(if s.selected == 0 { 0 } else { s.selected - 1 })
+        .Down => s.move_to(s.selected + 1)
+        .HalfPageUp => s.move_to(if s.selected < HALF_PAGE { 0 } else { s.selected - HALF_PAGE })
+        .HalfPageDown => s.move_to(s.selected + HALF_PAGE)
+        .PageUp => s.move_to(if s.selected < PAGE { 0 } else { s.selected - PAGE })
+        .PageDown => s.move_to(s.selected + PAGE)
+        .First => s.move_to(0)
+        .Last => if !s.shown.is_empty() { s.move_to(s.shown.len() - 1) }
+        .Run => if s.choose() { cmds.quit() }
+        .RunAt(ix) => {
+            s.move_to(ix)
+            if s.choose() { cmds.quit() }
+        }
+        .Escape => {
+            if s.searching {
+                if !s.query.is_empty() {
+                    s.query = ""
+                    s.refilter()
+                    cmds.focus(search_id())
+                } else {
+                    s.searching = false
+                    s.notice = ""
+                    cmds.focus(ui.Id.none())
+                }
+            } else {
+                cmds.quit()
+            }
+        }
+        .Close => cmds.quit()
+    }
+    move cmds
+}

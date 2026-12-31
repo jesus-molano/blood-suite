@@ -1,0 +1,41 @@
+/// Polar geometry of the wheel. Slice 0 is centered at twelve o'clock and the rest follow
+/// clockwise; angles are in radians on the screen's axes (y grows down).
+namespace hyper_wheel
+
+pub const WHEEL_W: f32 = 520.0
+pub const WHEEL_H: f32 = 520.0
+pub const CENTER_X: f32 = 260.0
+pub const CENTER_Y: f32 = 260.0
+pub const OUTER_R: f32 = 244.0
+pub const INNER_R: f32 = 122.0
+
+pub fn slice_step(n: u64) -> f32 { std.f32.TAU / n.to_f32() }
+
+/// Center angle of the slice at `turn`, which may be fractional while the marker is moving.
+pub fn slice_angle(turn: f32, n: u64) -> f32 { turn * slice_step(n) - std.f32.HALF_PI }
+
+pub fn polar(radius: f32, angle: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(CENTER_X + radius * std.f32.cos(angle), CENTER_Y + radius * std.f32.sin(angle))
+}
+
+priv fn center_distance(x: f32, y: f32) -> f32 { std.f32.hypot(x - CENTER_X, y - CENTER_Y) }
+
+pub fn in_core(x: f32, y: f32) -> bool { center_distance(x, y) < INNER_R }
+
+pub fn in_ring(x: f32, y: f32) -> bool { !in_core(x, y) && center_distance(x, y) <= OUTER_R }
+
+/// Slice under a pointer by angle alone, so it also answers past the outer edge. The core has
+/// none: there the angle would jump with the smallest movement.
+pub fn slice_at(x: f32, y: f32, n: u64) -> Option<u64> {
+    if n == 0 || in_core(x, y) { return .None }
+    let step = slice_step(n)
+    let from_top = std.f32.atan2(y - CENTER_Y, x - CENTER_X) + std.f32.HALF_PI + step / 2.0
+    let i = (std.f32.rem_euclid(from_top, std.f32.TAU) / step).to_u64()
+    .Some(std.num.min(i, n - 1))
+}
+
+/// Signed steps from slice `from` to `to` along the shorter side of the wheel.
+pub fn shortest_turn(from: u64, to: u64, n: u64) -> f32 {
+    let clockwise = (to + n - from) % n
+    if clockwise * 2 <= n { clockwise.to_f32() } else { clockwise.to_f32() - n.to_f32() }
+}

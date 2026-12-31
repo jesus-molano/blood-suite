@@ -1,0 +1,223 @@
+/// Panel state, and how the output of each helper command changes it.
+namespace cachy_cockpit
+
+pub enum Load {
+    Pending
+    Ready
+    Failed(str)
+}
+
+/// A read-only command that fills one part of the panel.
+@derive(Copy, Eq, Show)
+pub enum Probe { Provider, Quotas, Focus, Scanout, Audio, Ports, Sockets }
+
+pub struct Snapshot {
+    pub provider: str = ""
+    pub provider_load: Load = .Pending
+    pub quotas: Vec<Quota> = []
+    pub quotas_load: Load = .Pending
+    pub focus: Option<FocusMode> = .None
+    pub focus_load: Load = .Pending
+    pub scanout: Option<ScanoutMode> = .None
+    pub scanout_load: Load = .Pending
+    pub audio: Option<Audio> = .None
+    pub audio_load: Load = .Pending
+    pub ports: Vec<Port> = []
+    pub ports_load: Load = .Pending
+    /// Index of the keyboard-selected local port when `ports` is non-empty.
+    pub selected_port: u64 = 0
+    /// Last user action, or what is still loading. Empty when there is nothing to say.
+    pub notice: str = ""
+    pub notice_bad: bool = false
+    pub refreshing: bool = false
+    pub palette: cachy_kit.Palette = cachy_kit.Palette {}
+    /// What the user asked for since the last frame. The event loop runs these commands, so
+    /// handling a click never starts a process by itself.
+    pub wishes: Vec<Msg> = []
+}
+
+const PROVIDER_IDS: [str; 4] = ["antigravity", "claude", "codex", "t3code"]
+const PROVIDER_LABELS: [str; 4] = ["Antigravity", "Claude", "Codex", "T3 Code"]
+const FOCUS_IDS: [str; 3] = ["on", "demo", "off"]
+const FOCUS_LABELS: [str; 3] = ["Foco", "Demo", "Normal"]
+
+pub fn Probe.argv(p: Probe) -> Vec<str> {
+    match p {
+        .Provider => ["ai-provider", "get"]
+        .Quotas => ["ai-hub-status"]
+        .Focus => ["desktop-focus-mode", "status"]
+        .Scanout => ["direct-scanout-toggle", "status"]
+        .Audio => ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"]
+        .Ports => ["dev-ports", "list"]
+        .Sockets => ["ss", "-tlnpH"]
+    }
+}
+
+priv fn find_helper(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { return cachy_kit.resolve_helper(name, home) }
+    std.sys.which(name, .BinaryOnly)
+}
+
+/// Resolves `cmd` via `cachy_kit.resolve_helper` (`$HOME/.local/bin`, then `PATH`),
+/// keeping explicit paths and unresolved command names intact for `spawn_io` error reporting.
+pub fn resolve_command(cmd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cmd.is_empty() || cmd.contains("/") { return cmd.clone() }
+    find_helper(cmd) ?? cmd.clone()
+}
+
+/// Prefers `cycle-desktop-audio-output` (matching `user-binds.lua`) and falls back to
+/// `cycle-audio-output` when the wrapper is absent.
+pub fn resolve_audio_cycle_helper() -> str needs { std.sys.Env, std.sys.Fs } {
+    find_helper("cycle-desktop-audio-output")
+        ?? find_helper("cycle-audio-output")
+        ?? "cycle-audio-output"
+}
+
+/// Resolves `argv[0]` via `resolve_command` while keeping arguments intact.
+pub fn resolve_argv(argv: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if argv.is_empty() { return [] }
+    let out: Vec<str> = [resolve_command(argv[0])]
+    for i in 1..argv.len() { out.push(argv[i].clone()) }
+    out
+}
+
+fn FocusMode.index(m: FocusMode) -> u64 {
+    match m { .On => 0, .Demo => 1, .Off => 2 }
+}
+
+/// Position of `id` in the provider buttons, or their count when it is not one of them.
+fn provider_index(id: str) -> u64 {
+    for i in 0..PROVIDER_IDS.len() {
+        if PROVIDER_IDS[i] == id { return i }
+    }
+    PROVIDER_IDS.len()
+}
+
+pub fn Snapshot.say(mut s: Snapshot, text: str, bad: bool) {
+    s.notice = text.clone()
+    s.notice_bad = bad
+}
+
+priv fn Snapshot.set_ports(mut s: Snapshot, move ports: Vec<Port>) {
+    let prev_number: Option<u64> = if s.selected_port < s.ports.len() {
+        .Some(s.ports[s.selected_port].number)
+    } else {
+        .None
+    }
+    s.ports = move ports
+    s.ports_load = .Ready
+    if s.ports.is_empty() {
+        s.selected_port = 0
+        return
+    }
+    if prev_number is .Some(n) {
+        for i in 0..s.ports.len() {
+            if s.ports[i].number == n {
+                s.selected_port = i
+                return
+            }
+        }
+    }
+    if s.selected_port >= s.ports.len() {
+        s.selected_port = s.ports.len() - 1
+    }
+}
+
+priv fn Snapshot.move_port(mut s: Snapshot, delta: i64) {
+    if s.ports.is_empty() {
+        s.selected_port = 0
+        return
+    }
+    let last = s.ports.len() - 1
+    if s.selected_port > last { s.selected_port = last }
+    if delta > 0 {
+        if s.selected_port < last { s.selected_port += 1 }
+    } else if delta < 0 {
+        if s.selected_port > 0 { s.selected_port -= 1 }
+    }
+}
+
+/// Handles one message from the panel.
+pub fn on(mut s: Snapshot, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Quit => cmds.quit()
+        .SelectPortNext => s.move_port(1)
+        .SelectPortPrev => s.move_port(-1)
+        .OpenSelectedPort => {
+            if !s.ports.is_empty() {
+                let ix = if s.selected_port < s.ports.len() { s.selected_port } else { s.ports.len() - 1 }
+                s.wishes.push(.OpenPort(s.ports[ix].number))
+            }
+        }
+        _ => s.wishes.push(msg)
+    }
+    move cmds
+}
+
+/// Records that `p` could not be read, leaving the last good value in place.
+pub fn Snapshot.miss(mut s: Snapshot, p: Probe, why: str) {
+    match p {
+        .Provider => s.provider_load = .Failed(why.clone())
+        .Quotas => s.quotas_load = .Failed(why.clone())
+        .Focus => s.focus_load = .Failed(why.clone())
+        .Scanout => s.scanout_load = .Failed(why.clone())
+        .Audio => s.audio_load = .Failed(why.clone())
+        .Ports | .Sockets => s.ports_load = .Failed(why.clone())
+    }
+}
+
+/// Stores the output of a finished probe. Returns the probe to run next, if any: an empty
+/// `dev-ports list` is followed by a wider look at the listening sockets.
+pub fn Snapshot.accept(mut s: Snapshot, p: Probe, text: str) -> Option<Probe> {
+    match p {
+        .Provider => {
+            s.provider = text.trim()
+            s.provider_load = .Ready
+        }
+        .Quotas => {
+            let hub = parse_hub(text) catch { std.json.Bad { .. } => {
+                s.miss(p, "ai-hub-status devolvió datos no válidos")
+                return .None
+            } }
+            // `ai-provider get` answers in milliseconds and is newer than the hub's copy.
+            if s.provider.is_empty() { s.provider = hub.active.clone() }
+            s.quotas = hub.providers.clone()
+            s.quotas_load = .Ready
+        }
+        .Focus => {
+            s.focus = parse_focus(text)
+            if s.focus.is_some() {
+                s.focus_load = .Ready
+            } else {
+                s.miss(p, "desktop-focus-mode devolvió un estado desconocido")
+            }
+        }
+        .Scanout => {
+            let parsed = parse_scanout(text)
+            if parsed.is_some() {
+                s.scanout = parsed
+                s.scanout_load = .Ready
+            } else {
+                s.miss(p, "direct-scanout-toggle devolvió un estado desconocido")
+            }
+        }
+        .Audio => {
+            s.audio = parse_audio(text)
+            if s.audio.is_some() {
+                s.audio_load = .Ready
+            } else {
+                s.miss(p, "No hay salida de audio predeterminada")
+            }
+        }
+        .Ports => {
+            let found = parse_dev_ports(text)
+            if found.is_empty() { return .Some(.Sockets) }
+            s.set_ports(move found)
+        }
+        .Sockets => {
+            s.set_ports(parse_sockets(text))
+        }
+    }
+    .None
+}

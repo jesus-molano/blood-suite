@@ -1,0 +1,597 @@
+namespace keybind_hud
+
+priv const LUA: str = """
+-- bind(alt .. " + 0", hl.dsp.nothing(), "Commented out")
+local alt = "ALT"
+local hyper = "CONTROL + ALT + SUPER + SHIFT"
+local launch = "uwsm app -- "
+local function bind(keys, dispatcher, description, options)
+    options = options or {}
+    return HYPR_BIND(keys, dispatcher, options)
+end
+local directions = {
+    H = { focus = "left", label = "left", resize = { x = -40, y = 0 } },
+    J = { focus = "down", label = "down", resize = { x = 0, y = 40 } },
+}
+for key, direction in pairs(directions) do
+    bind(alt .. " + " .. key, hl.dsp.focus({ direction = direction.focus }),
+        "Move focus " .. direction.label)
+    bind(alt .. " + CONTROL + " .. key,
+        hl.dsp.window.resize({ x = direction.resize.x, y = direction.resize.y, relative = true }),
+        "Resize window " .. direction.label, { repeating = true })
+end
+local workspace_keys = { "Q", "W" }
+for workspace, key in ipairs(workspace_keys) do
+    bind(alt .. " + " .. key, hl.dsp.focus({ workspace = workspace }), "Go to workspace " .. workspace)
+end
+bind(hyper .. " + Return", hl.dsp.exec_cmd(launch .. TERMINAL), "Open Ghostty")
+bind(alt .. " + mouse:272", hl.dsp.window.drag(), "Drag window", { mouse = true })
+HYPR_BIND("SUPER + Minus", function() change_zoom(-0.3) end, {
+    description = "Zoom out",
+    repeating = true,
+})
+HYPR_BIND("Print", hl.dsp.exec_cmd(unknown .. "x"), { description = "Capture a region" })
+"""
+
+priv fn sample() -> Vec<LuaBind> {
+    let s = Scope.new()
+    let _ = parse_lua("TERMINAL     = \"ghostty\"\n", mut s)
+    parse_lua(LUA, mut s)
+}
+
+test "parse_lua unrolls pairs and ipairs loops" {
+    let b = sample()
+    assert b.len() == 10
+    assert b[0].keys == "ALT + H"
+    assert b[0].description == "Move focus left"
+    assert b[0].action == "hl.dsp.focus({direction = \"left\"})"
+    assert b[1].action == "hl.dsp.window.resize({x = -40, y = 0, relative = true})"
+    assert b[3].description == "Resize window down"
+    assert b[5].keys == "ALT + W"
+    assert b[5].description == "Go to workspace 2"
+    assert b[5].action == "hl.dsp.focus({workspace = 2})"
+}
+
+test "parse_lua keeps only actions it can fully resolve" {
+    let b = sample()
+    assert b[6].action == "hl.dsp.exec_cmd(\"uwsm app -- \" .. \"ghostty\")"
+    assert b[7].mouse
+    assert b[8].description == "Zoom out"
+    assert b[8].action.is_empty()
+    assert b[9].description == "Capture a region"
+    assert b[9].action.is_empty()
+}
+
+test "lex survives unterminated input" {
+    assert lex("bind(\"abc").len() == 2
+    assert lex("--").is_empty()
+    assert lex("--[[ open").is_empty()
+    let s = Scope.new()
+    assert parse_lua("for a, b in pairs(t) do bind(", mut s).is_empty()
+}
+
+priv const JSON: str = """
+[{"modmask": 77, "key": "Return", "keycode": 0, "mouse": false, "description": "Open Ghostty", "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "165"},
+{"modmask": 8, "key": "H", "keycode": 0, "mouse": false, "description": "Renamed since reload", "dispatcher": "HL.Dispatcher(focus)", "arg": "7"},
+{"modmask": 64, "key": "", "keycode": 82, "mouse": false, "description": "Zoom out with numpad", "dispatcher": "function: 0x1", "arg": "21"}]
+"""
+
+test "from_hyprctl joins live binds with their Lua action" {
+    let e = from_hyprctl(JSON, sample())?
+    assert e.len() == 3
+    assert e[0].chips == ["Hyper", "Enter"]
+    assert e[0].category == .Apps
+    assert e[0].action == "hl.dsp.exec_cmd(\"uwsm app -- \" .. \"ghostty\")"
+    // Same keys, different description: the file no longer matches what Hyprland runs.
+    assert e[1].action.is_empty()
+    assert e[2].chips == ["Super", "Num −"]
+    assert e[2].category == .Desktop
+    assert (try from_hyprctl("HYPRLAND_INSTANCE_SIGNATURE not set!", [])).is_err()
+}
+
+test "parse_kanata reads the tap and the hold of caps lock" {
+    let e = parse_kanata("""
+;; (defalias cap (tap-hold 1 2 a b))
+(defsrc
+  caps a s
+)
+(defalias
+  cap (tap-hold 150 200 esc (multi lctl lalt lmet lsft))
+)
+(deflayer base
+  @cap a s
+)
+""")
+    assert e.len() == 2
+    assert e[0].chips == ["Caps Lock"]
+    assert e[0].description == "Pulsar: envía Esc"
+    assert e[1].description == "Mantener 200 ms: Hyper (Ctrl + Alt + Super + Shift)"
+    assert parse_kanata("(defalias cap").is_empty()
+}
+
+test "parse_zellij spells the whole key sequence" {
+    let e = parse_zellij("""
+keybinds clear-defaults=true {
+    locked {
+        bind "Ctrl g" { SwitchToMode "normal"; }
+    }
+    normal {
+        // bind "z" { Quit; }
+        bind "p" { SwitchToMode "pane"; }
+    }
+    pane {
+        bind "h" "left" { MoveFocus "left"; SwitchToMode "locked"; }
+    }
+}
+""")
+    assert e.len() == 3
+    assert e[2].chips == ["Ctrl", "G", THEN.clone(), "P", THEN.clone(), "H"]
+    assert e[2].description == "Zellij: foco al panel izquierdo"
+}
+
+priv fn state() -> State { State.new(from_lua(sample()), .Files, cachy_kit.Palette {}) }
+
+test "search ranks by fuzzy score inside the chosen tab" {
+    let s = state()
+    assert s.shown.len() == 10
+    s.query = "ghsty"
+    s.refilter()
+    assert s.entries[s.shown[0]].description == "Open Ghostty"
+    s.query = "alt focus left"
+    s.refilter()
+    assert s.entries[s.shown[0]].description == "Move focus left"
+    s.query = "zzzz"
+    s.refilter()
+    assert s.shown.is_empty()
+    assert s.current().is_none()
+    s.query = ""
+    s.tab = 2
+    s.refilter()
+    assert s.shown.len() == 2
+}
+
+test "Run only chooses entries that have an action" {
+    let s = state()
+    s.selected = 7
+    let quiet = on(mut s, .Run, ui.Cmds.new<Msg>())
+    assert quiet.is_empty()
+    assert s.chosen.is_empty()
+    assert !s.notice.is_empty()
+    s.selected = 0
+    let quits = on(mut s, .Run, ui.Cmds.new<Msg>())
+    assert quits.len() == 1
+    assert s.chosen == "hl.dsp.focus({direction = \"left\"})"
+}
+
+test "scroll_for keeps the selection inside the list" {
+    assert scroll_for(0, 0.0) == 0.0
+    assert scroll_for(2, 300.0) == 2.0 * ROW_PITCH
+    let y = scroll_for(20, 0.0)
+    assert 20.0 * ROW_PITCH + ROW_H == y + LIST_H
+    assert scroll_for(20, y) == y
+}
+
+priv fn palette_json(root: str, surface: str) -> str {
+    """
+{"$root": {"mPrimary": "#112233", "mOnPrimary": "#FFffFF", "mSecondary": "#000001", "mTertiary": "#000002",
+"mError": "#000003", "mSurface": "$surface", "mOnSurface": "#101010", "mSurfaceVariant": "#eeeeee",
+"mOnSurfaceVariant": "#444444", "mOutline": "#999999", "mHover": "#dddddd", "mOnHover": "#101010"}}
+"""
+}
+
+test "cachy_kit palette derives light mode from mSurface luminance even under dark root" {
+    let dark = cachy_kit.decode_palette(palette_json("dark", "#0d1015"))?
+    assert !dark.is_light
+    assert dark.primary == 0x112233
+    assert dark.on_primary == 0xffffff
+    assert noctalia_ui.window_theme(dark) is .Dark
+    // Noctalia wraps light themes like Washi Paper under the `"dark"` JSON key.
+    let washi_under_dark = cachy_kit.decode_palette(palette_json("dark", "#f6f1e7"))?
+    assert washi_under_dark.is_light
+    assert washi_under_dark.surface == 0xf6f1e7
+    assert noctalia_ui.window_theme(washi_under_dark) is .Light
+    let light_under_light = cachy_kit.decode_palette(palette_json("light", "#fafafa"))?
+    assert light_under_light.is_light
+    let dark_under_light = cachy_kit.decode_palette(palette_json("light", "#121418"))?
+    assert !dark_under_light.is_light
+    let fallback = cachy_kit.Palette {}
+    assert cachy_kit.parse_active_palette("") == fallback
+    assert cachy_kit.parse_active_palette("{\"dark\": {}}") == fallback
+    assert cachy_kit.parse_active_palette(palette_json("dark", "#0d1015").replace("#112233", "#11223g")) == fallback
+}
+
+test "in_tab reports filtered counts under active search query" {
+    let s = state()
+    assert s.in_tab(0) == 10
+    assert s.in_tab(1) == 6
+    assert s.in_tab(2) == 2
+    assert s.in_tab(3) == 1
+    assert s.in_tab(4) == 1
+    assert s.in_tab(5) == 0
+    s.query = "ghsty"
+    s.refilter()
+    assert s.shown.len() == 1
+    assert s.in_tab(0) == 1
+    assert s.in_tab(3) == 1
+    assert s.in_tab(1) == 0
+    assert s.in_tab(2) == 0
+    // Switching to another tab keeps global query counts coherent.
+    s.tab = 1
+    s.refilter()
+    assert s.shown.is_empty()
+    assert s.in_tab(0) == 1
+    assert s.in_tab(1) == 0
+    assert s.in_tab(3) == 1
+    s.query = "resize"
+    s.tab = 0
+    s.refilter()
+    let sum = s.in_tab(1) + s.in_tab(2) + s.in_tab(3) + s.in_tab(4) + s.in_tab(5)
+    assert s.in_tab(0) == s.shown.len()
+    assert sum == s.in_tab(0)
+    assert s.in_tab(1) == 2
+}
+
+test "parse_zellij tracks nested blocks, shared_except, ui and themes" {
+    let e = parse_zellij("""
+ui {
+    pane_frames {
+        bind "q" { Quit; }
+    }
+}
+themes {
+    normal {
+        bind "q" { Quit; }
+    }
+}
+keybinds clear-defaults=true {
+    locked {
+        bind "Ctrl g" { SwitchToMode "normal"; }
+    }
+    shared_except "locked" {
+        bind "Ctrl g" "esc" "enter" { SwitchToMode "locked"; }
+    }
+    normal {
+        bind "o" { SwitchToMode "session"; }
+        bind "p" { SwitchToMode "pane"; }
+    }
+    session {
+        bind "w" {
+            LaunchOrFocusPlugin "session-manager" {
+                floating true
+                move_to_focused_tab true
+            }
+            SwitchToMode "locked"
+        }
+        bind "d" { Detach; }
+    }
+    pane {
+        bind "h" { MoveFocus "left"; SwitchToMode "locked"; }
+    }
+}
+themes {
+    locked {
+        bind "q" { Quit; }
+    }
+}
+""")
+    assert e.len() == 5
+    assert e[0].description == "Zellij: abrir el hub de comandos"
+    assert e[3].chips == ["Ctrl", "G", THEN.clone(), "O", THEN.clone(), "D"]
+    assert e[3].description == "Zellij: desacoplar la sesión"
+    assert e[4].chips == ["Ctrl", "G", THEN.clone(), "P", THEN.clone(), "H"]
+    assert e[4].description == "Zellij: foco al panel izquierdo"
+}
+
+test "parse_kanata traverses all deflayer and defalias sections" {
+    let e = parse_kanata("""
+(defsrc
+  caps a s d
+)
+(defalias
+  cap (tap-hold 150 200 esc (multi lctl lalt lmet lsft))
+  nav (tap-hold 150 180 a (layer-while-held nav))
+)
+(defalias
+  sym_s (tap-hold 140 190 s lctl)
+  cpy (multi lctl c)
+)
+(deflayer base
+  @cap @nav s d
+)
+(deflayer nav
+  @cap (multi lctl x) @sym_s _
+)
+(deflayer sym
+  _ _ _ @cpy
+)
+""")
+    // base: @cap (2) + @nav (2); nav: @cap deduped, inline (multi lctl x) (1) + @sym_s (2); sym: @cpy (1).
+    assert e.len() == 8
+    assert e[0].chips == ["Caps Lock"]
+    assert e[2].chips == ["A"]
+    assert e[3].description == "Mantener 180 ms: capa nav"
+    assert e[4].chips == ["A"]
+    assert e[4].description == "Capa nav · Envía Ctrl + X"
+    assert e[5].chips == ["S"]
+    assert e[5].description == "Capa nav · Pulsar: envía S"
+    assert e[6].description == "Capa nav · Mantener 190 ms: Ctrl"
+    assert e[7].chips == ["D"]
+    assert e[7].description == "Capa sym · Envía Ctrl + C"
+}
+
+test "truncate_text and fit_chips add ellipsis without overflowing" {
+    assert truncate_text("Open Ghostty", 20) == "Open Ghostty"
+    assert truncate_text("Open Ghostty window now", 13) == "Open Ghostty…"
+    assert truncate_text("Atajos rápidos de teclado", 10) == "Atajos rá…"
+    assert truncate_text("abc", 1) == "…"
+    let normal = fit_chips(["Ctrl", "G", THEN.clone(), "P", THEN.clone(), "F"], 192.0)
+    assert normal == ["Ctrl", "G", THEN.clone(), "P", THEN.clone(), "F"]
+    let overflow = fit_chips(["Ctrl", "Shift", "Alt", THEN.clone(), "Super", "Space", THEN.clone(), "Enter"], 150.0)
+    assert overflow.len() < 8
+    assert overflow[overflow.len() - 1] == "…"
+}
+
+test "typing, arrows, Tab and Enter work while the search field has the focus" {
+    let entries: Vec<Entry> = []
+    for i in 0..40 { entries.push(Entry { chips: ["Alt"], description: "Row $i", category: .Windows, action: "hl.dsp.n$i()" }) }
+    let s = State.new(entries, .Live, cachy_kit.Palette {})
+    let shell = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(4096, PANEL_W, PANEL_H)
+    w.prefer(.Instant)
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: search_id() }, draw, on)
+    assert w.focused() == search_id()
+    for _ in 0..20 { w.input_with(mut s, .Key { key: .Down }, draw, on) }
+    assert s.selected == 20
+    assert sync_scroll(mut w, mut s)
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.scroll_of(list_id()) == scroll_for(20, 0.0)
+    w.input_with(mut s, .Commit { text: "Row 7" }, draw, on)
+    assert s.query == "Row 7"
+    assert s.entries[s.shown[0]].description == "Row 7"
+    assert s.selected == 0
+    assert sync_scroll(mut w, mut s)
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.scroll_of(list_id()) == 0.0
+    w.input_with(mut s, .Key { key: .Tab }, draw, on)
+    assert s.tab == 1
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.chosen == "hl.dsp.n7()"
+}
+
+test "Ctrl+N/P and Ctrl+J/K move selection while search field has focus" {
+    let entries: Vec<Entry> = []
+    for i in 0..10 { entries.push(Entry { chips: ["Alt"], description: "Item $i", category: .Windows, action: "hl.dsp.i$i()" }) }
+    let s = State.new(entries, .Live, cachy_kit.Palette {})
+    let shell = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(4096, PANEL_W, PANEL_H)
+    w.prefer(.Instant)
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: search_id() }, draw, on)
+    w.input_with(mut s, .Commit { text: "Item" }, draw, on)
+    assert w.focused() == search_id()
+    // Linux physical Ctrl arrives as `cmd: true`; test both `cmd` and `ctrl`.
+    w.input_with(mut s, .Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.selected == 1
+    w.input_with(mut s, .Key { key: .Char { ch: 'j' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.selected == 2
+    w.input_with(mut s, .Key { key: .Char { ch: 'p' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.selected == 1
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.selected == 0
+    w.input_with(mut s, .Key { key: .Char { ch: 'n' }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert s.selected == 1
+    w.input_with(mut s, .Key { key: .Char { ch: 'j' }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert s.selected == 2
+    w.input_with(mut s, .Key { key: .Char { ch: 'p' }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert s.selected == 1
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert s.selected == 0
+    assert s.query == "Item"
+}
+
+priv fn multi_category_entries() -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let cats: [Category; 5] = [.Windows, .Workspaces, .Apps, .Desktop, .Keyboard]
+    for i in 0..20 {
+        let cat = cats[i % cats.len()]
+        entries.push(Entry { chips: ["Alt"], description: "Entry $i", category: cat, action: "hl.dsp.e$i()" })
+    }
+    entries
+}
+
+priv fn open_scene(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(4096, PANEL_W, PANEL_H)
+    w.prefer(.Instant)
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    w
+}
+
+test "Ctrl+D/U and Ctrl+H/L move half-page and switch tabs while search has focus" {
+    let s = State.new(multi_category_entries(), .Live, cachy_kit.Palette {})
+    let shell = ui.FakeShell {}
+    let w = open_scene(s, mut shell)
+    w.input_with(mut s, .Focus { id: search_id() }, draw, on)
+    w.input_with(mut s, .Commit { text: "Entry" }, draw, on)
+    assert w.focused() == search_id()
+    assert s.shown.len() == 20
+
+    // Half-page down/up with Linux primary (`cmd`) and raw `ctrl`.
+    w.input_with(mut s, .Key { key: .Char { ch: 'd' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.selected == HALF_PAGE
+    w.input_with(mut s, .Key { key: .Char { ch: 'd' }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert s.selected == HALF_PAGE * 2
+    w.input_with(mut s, .Key { key: .Char { ch: 'u' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.selected == HALF_PAGE
+    w.input_with(mut s, .Key { key: .Char { ch: 'u' }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert s.selected == 0
+
+    // Category navigation with Ctrl+L / Ctrl+H (`cmd` and `ctrl`).
+    w.input_with(mut s, .Key { key: .Char { ch: 'l' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.tab == 1
+    w.input_with(mut s, .Key { key: .Char { ch: 'l' }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert s.tab == 2
+    w.input_with(mut s, .Key { key: .Char { ch: 'h' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.tab == 1
+    w.input_with(mut s, .Key { key: .Char { ch: 'h' }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert s.tab == 0
+    assert s.query == "Entry"
+    assert s.searching
+    assert w.focused() == search_id()
+}
+
+test "Esc clears search, then exits search to navigation mode before closing" {
+    let s = State.new(multi_category_entries(), .Live, cachy_kit.Palette {})
+    let shell = ui.FakeShell {}
+    let w = open_scene(s, mut shell)
+    w.input_with(mut s, .Focus { id: search_id() }, draw, on)
+    w.input_with(mut s, .Commit { text: "Entry 1" }, draw, on)
+    assert s.searching && !s.query.is_empty()
+
+    // 1st Esc clears non-empty query and keeps focus in search.
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert s.query.is_empty()
+    assert s.searching
+    assert w.focused() == search_id()
+    assert !w.quit
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+
+    // 2nd Esc with empty search exits to navigation mode without closing.
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.searching
+    assert w.focused() == ui.Id.none()
+    assert !w.quit
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+
+    // 3rd Esc in navigation mode closes the HUD.
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert w.quit
+}
+
+test "search mode types j, k, q and 1 into filter instead of navigating or closing" {
+    let s = State.new(multi_category_entries(), .Live, cachy_kit.Palette {})
+    let shell = ui.FakeShell {}
+    let w = open_scene(s, mut shell)
+    w.input_with(mut s, .Focus { id: search_id() }, draw, on)
+    assert s.searching && w.focused() == search_id()
+
+    let chars: [u32; 4] = ['j', 'k', 'q', '1']
+    for ch in chars {
+        w.input_with(mut s, .Key { key: .Char { ch } }, draw, on)
+    }
+    assert s.query == "jkq1"
+    assert s.selected == 0
+    assert s.tab == 0
+    assert s.searching
+    assert !w.quit
+}
+
+test "navigation mode handles j/k/d/u/g/G/h/l/arrows/1-6, slash and q" {
+    let s = State.new(multi_category_entries(), .Live, cachy_kit.Palette {})
+    let shell = ui.FakeShell {}
+    let w = open_scene(s, mut shell)
+    w.input_with(mut s, .Focus { id: search_id() }, draw, on)
+
+    // Enter navigation mode from empty search with Esc.
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.searching && w.focused() == ui.Id.none() && !w.quit
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+
+    // Vertical movement: j, k, d, u, G (shifted), g.
+    w.input_with(mut s, .Key { key: .Char { ch: 'j' } }, draw, on)
+    assert s.selected == 1
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' } }, draw, on)
+    assert s.selected == 0
+    w.input_with(mut s, .Key { key: .Char { ch: 'd' } }, draw, on)
+    assert s.selected == HALF_PAGE
+    w.input_with(mut s, .Key { key: .Char { ch: 'u' } }, draw, on)
+    assert s.selected == 0
+    w.input_with(mut s, .Key { key: .Char { ch: 'G' }, mods: ui.Mods { shift: true } }, draw, on)
+    assert s.selected == 19
+    w.input_with(mut s, .Key { key: .Char { ch: 'g' } }, draw, on)
+    assert s.selected == 0
+
+    // Tab movement: l, h, Right, Left, and direct 1-6 jumps (staying in navigation mode).
+    w.input_with(mut s, .Key { key: .Char { ch: 'l' } }, draw, on)
+    assert s.tab == 1
+    w.input_with(mut s, .Key { key: .Right }, draw, on)
+    assert s.tab == 2
+    w.input_with(mut s, .Key { key: .Char { ch: 'h' } }, draw, on)
+    assert s.tab == 1
+    w.input_with(mut s, .Key { key: .Left }, draw, on)
+    assert s.tab == 0
+    for ix in 0..6 {
+        let digit: u32 = '1' + ix.to_u32()
+        w.input_with(mut s, .Key { key: .Char { ch: digit } }, draw, on)
+        assert s.tab == ix
+        assert !s.searching && w.focused() == ui.Id.none()
+    }
+    w.input_with(mut s, .Key { key: .Char { ch: '1' } }, draw, on)
+    assert s.tab == 0
+
+    // `/` refocuses search (test both plain and Shift+7 ES-layout `/`).
+    w.input_with(mut s, .Key { key: .Char { ch: '/' } }, draw, on)
+    assert s.searching && w.focused() == search_id()
+    let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.searching && w.focused() == ui.Id.none()
+    w.input_with(mut s, .Key { key: .Char { ch: '/' }, mods: ui.Mods { shift: true } }, draw, on)
+    assert s.searching && w.focused() == search_id()
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.searching && w.focused() == ui.Id.none()
+
+    // `q` closes the HUD in navigation mode.
+    w.input_with(mut s, .Key { key: .Char { ch: 'q' } }, draw, on)
+    assert w.quit
+}
+
+test "parse_cli handles toggle, window, list, screenshot, help and invalid flags" {
+    assert parse_cli([]) == .Ok(.Panel { standard: false, toggle: false })
+    assert parse_cli(["--window"]) == .Ok(.Panel { standard: true, toggle: false })
+    assert parse_cli(["--toggle"]) == .Ok(.Panel { standard: false, toggle: true })
+    assert parse_cli(["--window", "--toggle"]) == .Ok(.Panel { standard: true, toggle: true })
+    assert parse_cli(["--toggle", "--window"]) == .Ok(.Panel { standard: true, toggle: true })
+    assert parse_cli(["--list"]) == .Ok(.List)
+    assert parse_cli(["--screenshot", "out.png"]) == .Ok(.Screenshot { path: "out.png", query: DEMO_QUERY })
+    assert parse_cli(["--screenshot", "out.png", "ghostty"]) == .Ok(.Screenshot { path: "out.png", query: "ghostty" })
+    assert parse_cli(["--help"]) == .Ok(.Help)
+    assert parse_cli(["--toggle", "--toggle"]).is_err()
+    assert parse_cli(["--toggle", "--list"]).is_err()
+    assert parse_cli(["--screenshot"]).is_err()
+    assert parse_cli(["--screenshot", "a.png", "q", "extra"]).is_err()
+    assert parse_cli(["--nope"]).is_err()
+}
+
+priv layer FailingHyprctl: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "hyprctl" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1 }
+                stdout: ""
+                stderr: "dispatcher failed"
+            }
+        }
+        assert cmd.program == "notify-send"
+        assert cmd.args.contains("critical")
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+test "dispatch_action reports and notifies when hyprctl fails" {
+    provide { FailingHyprctl, std.sys.Env.Empty } {
+        let r = dispatch_action("hl.dsp.bad()")
+        assert r.is_err()
+        let msg = r.err() ?? ""
+        assert msg.contains("hl.dsp.bad()")
+        assert msg.contains("dispatcher failed")
+    }
+}

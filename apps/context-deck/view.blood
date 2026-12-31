@@ -1,0 +1,593 @@
+/// Context Deck view: photographer's light-table layout synced with live Noctalia tokens.
+/// Controls are built directly on `ui.View` instead of `ui.kit` because `ui.kit` fixes a stock
+/// theme and system font rather than live Noctalia palette tokens and shared `noctalia_ui` faces.
+namespace context_deck
+
+pub const PANEL_W: f32 = 540.0
+pub const PANEL_H: f32 = 740.0
+
+/// Stable `ui.Id` of the note text field for initial focus and keyboard routing.
+pub fn note_field_id() -> ui.Id {
+    ui.key("root").child("body").child("note").child("note_input")
+}
+
+/// Stable `ui.Id` of screenshot tile `ix` inside the 2-column light-table grid.
+pub fn shot_card_id(ix: u64) -> ui.Id {
+    ui.key("root").child("body").child("shots").child("grid").child("shot").index(ix)
+}
+
+/// Stable `ui.Id` of a snippet's selectable row inside `Recortes`.
+pub fn snippet_pick_id(snippet_id: u64) -> ui.Id {
+    ui.key("root").child("body").child("snippets").child("snip").index(snippet_id).child("pick")
+}
+
+/// Stable `ui.Id` of a client action button (`default_ix` lives on the primary row, others on `"others"`).
+pub fn client_button_id(ix: u64, default_ix: u64) -> ui.Id {
+    let base = ui.key("root").child("actions")
+    if ix == default_ix {
+        base.child(CLIENT_IDS[ix])
+    } else {
+        base.child("others").child(CLIENT_IDS[ix])
+    }
+}
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn mix(a: u32, b: u32, t: f32) -> ui.Color {
+    ui.Color.mix_srgb(ink(a), ink(b), t)
+}
+
+priv fn write(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(rgb)) })
+    v.text(key, text, st)
+}
+
+priv fn icon_glyph(mut v: ui.View<Msg>, key: str, glyph: str, size: f32, rgb: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, noctalia_ui.FACE_ICON), color: .Some(ink(rgb)) })
+    v.text(key, glyph, st)
+}
+
+priv fn hairline(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str) {
+    let st = v.style(ui.Style { bg: .Some(mix(p.surface, p.outline, 0.28)) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: st }) { mut _v => () }
+}
+
+priv struct ButtonSpec {
+    key: str
+    lead: str = ""
+    num: str = ""
+    label: str = ""
+    trail: str = ""
+}
+
+priv fn primary_action_button(
+    mut v: ui.View<Msg>,
+    p: cachy_kit.Palette,
+    btn: ButtonSpec,
+    w: ui.Sizing,
+    h: f32,
+    size: f32,
+    move msg: Msg,
+) {
+    let bg = ink(p.primary)
+    let hover_bg = ui.Color.mix_srgb(bg, ink(p.on_surface), 0.12)
+    let pressed_bg = ui.Color.mix_srgb(bg, ink(p.surface), 0.16)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(pressed_bg)
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets.xy(12.0, 0.0)
+        focus_for: v.scope_id().child(btn.key)
+    })
+    v.row(btn.key, ui.Box { w, h: .Fixed(h), align: .Center, justify: .Center, gap: 7.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        if !btn.lead.is_empty() {
+            icon_glyph(mut v, "lead", btn.lead, size + 1.0, p.on_primary)
+        }
+        write(mut v, "lbl", btn.label, size, noctalia_ui.FACE_STRONG, p.on_primary)
+        if !btn.trail.is_empty() {
+            icon_glyph(mut v, "trail", btn.trail, size, p.on_primary)
+        }
+    }
+}
+
+priv fn quiet_icon_button(
+    mut v: ui.View<Msg>,
+    p: cachy_kit.Palette,
+    btn: ButtonSpec,
+    w: ui.Sizing,
+    h: f32,
+    size: f32,
+    move msg: Msg,
+) {
+    let bg = ink(p.surface_variant)
+    let border = mix(p.surface_variant, p.outline, 0.42)
+    let hover_bg = ink(p.hover)
+    let pressed_bg = ui.Color.mix_srgb(ink(p.hover), ink(p.surface), 0.18)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(pressed_bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 0.0)
+        focus_for: v.scope_id().child(btn.key)
+    })
+    v.row(btn.key, ui.Box { w, h: .Fixed(h), align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        if !btn.lead.is_empty() {
+            icon_glyph(mut v, "ico", btn.lead, size + 1.5, p.on_surface)
+        }
+        if !btn.num.is_empty() {
+            write(mut v, "num", btn.num, size - 1.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+        }
+        write(mut v, "lbl", btn.label, size, noctalia_ui.FACE_STRONG, p.on_surface)
+    }
+}
+
+priv fn ghost_icon_button(
+    mut v: ui.View<Msg>,
+    p: cachy_kit.Palette,
+    key: str,
+    icon: str,
+    label: str,
+    w: ui.Sizing,
+    h: f32,
+    size: f32,
+    fg_rgb: u32,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        hover_bg: .Some(ink(p.hover))
+        pressed_bg: .Some(mix(p.surface, p.outline, 0.25))
+        radius: 6.0
+        corners: .Squircle
+        pad: ui.Insets.xy(7.0, 0.0)
+        focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { w, h: .Fixed(h), align: .Center, justify: .Center, gap: 5.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        if !icon.is_empty() {
+            icon_glyph(mut v, "ico", icon, size + 1.5, fg_rgb)
+        }
+        if !label.is_empty() {
+            write(mut v, "lbl", label, size, noctalia_ui.FACE_STRONG, fg_rgb)
+        }
+    }
+}
+
+priv fn icon_only_ghost_button(
+    mut v: ui.View<Msg>,
+    p: cachy_kit.Palette,
+    key: str,
+    glyph: str,
+    box_pt: f32,
+    glyph_size: f32,
+    fg_rgb: u32,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        hover_bg: .Some(ink(p.hover))
+        pressed_bg: .Some(mix(p.surface, p.outline, 0.25))
+        radius: 6.0
+        corners: .Squircle
+        focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { w: .Fixed(box_pt), h: .Fixed(box_pt), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        icon_glyph(mut v, "ico", glyph, glyph_size, fg_rgb)
+    }
+}
+
+priv fn checkbox_mark(mut v: ui.View<Msg>, p: cachy_kit.Palette, key: str, checked: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if checked { ink(p.primary) } else { ink(p.surface) })
+        border: .Some(if checked { ink(p.primary) } else { mix(p.surface, p.outline, 0.68) })
+        border_w: 1.5
+        radius: 4.0
+        corners: .Squircle
+    })
+    v.row(key, ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        if checked {
+            write(mut v, "tick", "✓", 10.0, noctalia_ui.FACE_TITLE, p.on_primary)
+        }
+    }
+}
+
+priv fn header(mut v: ui.View<Msg>, s: DeckState) {
+    let p = s.palette
+    v.row("header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        write(mut v, "title", "Context Deck", 16.5, noctalia_ui.FACE_TITLE, p.on_surface)
+        v.space()
+        if s.has_content() {
+            ghost_icon_button(mut v, p, "clear", noctalia_ui.ICON_TRASH, "Vaciar", .Hug, 26.0, 11.5, p.on_surface_variant, .ClearAll)
+        }
+        if s.capture_context_bin.is_some() {
+            let cap_label = if s.capturing { "Capturando…" } else { "Capturar región" }
+            quiet_icon_button(
+                mut v,
+                p,
+                ButtonSpec { key: "capture", lead: noctalia_ui.ICON_DEVICE_CAMERA, label: cap_label },
+                .Hug,
+                26.0,
+                11.5,
+                .CaptureRegion,
+            )
+        }
+    }
+}
+
+priv fn shot_card(mut v: ui.View<Msg>, s: DeckState, ix: u64) {
+    let p = s.palette
+    let shot = s.shots[ix]
+    let nav_focused = !s.editing_note && s.nav_target == .Some(.Shot(ix))
+    // Clean selection: accent border + checkbox; navigation focus lifts surface and thickens border.
+    let bg = if nav_focused { mix(p.surface_variant, p.hover, 0.85) } else { ink(p.surface_variant) }
+    let border = if nav_focused {
+        if shot.selected { ink(p.primary) } else { ink(p.secondary) }
+    } else if shot.selected {
+        ink(p.primary)
+    } else {
+        mix(p.surface, p.outline, 0.28)
+    }
+    let border_w: f32 = if nav_focused { 2.0 } else if shot.selected { 1.5 } else { 1.0 }
+    let card_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(mix(p.surface_variant, p.hover, 0.65))
+        pressed_bg: .Some(ink(p.hover))
+        border: .Some(border)
+        border_w
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets.all(6.0)
+        focus_for: v.id_at("shot", ix)
+    })
+    v.col_at("shot", ix, ui.Box { gap: 6.0, style: card_st }) { mut v =>
+        v.on_click(.ToggleShot(ix))
+        v.on_key(.Space, ui.Mods {}, .ToggleShot(ix))
+        v.on_key(.Enter, ui.Mods {}, .ToggleShot(ix))
+        let well_st = v.style(ui.Style {
+            bg: .Some(ink(p.surface))
+            radius: 5.0
+            clip_children: true
+        })
+        v.row("well", ui.Box { w: .Fill, h: .Fixed(THUMB_BOX_H_PT), align: .Center, justify: .Center, style: well_st }) { mut v =>
+            if !shot.image_id.is_none() {
+                let pt = fit_thumb_pt(shot.thumb_w, shot.thumb_h, THUMB_BOX_W_PT, THUMB_BOX_H_PT)
+                let img_st = v.style(ui.Style { radius: 4.0 })
+                v.image_styled("thumb", pt, shot.image_id, img_st)
+            } else {
+                write(mut v, "missing", "PNG", 11.0, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+            }
+        }
+        let caption = format_relative_age(shot.modified_ns, s.now_ns, shot.label)
+        v.row("caption", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            checkbox_mark(mut v, p, "chk", shot.selected)
+            write(mut v, "when", clip_text(caption, 26), 11.0, noctalia_ui.FACE_BODY, if shot.selected || nav_focused { p.on_surface } else { p.on_surface_variant })
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Focus)) { move e =>
+        if e.kind is .Focus { .Send(.NavFocused(.Shot(ix))) } else { .Pass }
+    }
+}
+
+priv fn shots_section(mut v: ui.View<Msg>, s: DeckState) {
+    let p = s.palette
+    v.col("shots", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            icon_glyph(mut v, "ico", noctalia_ui.ICON_FILE_MEDIA, 13.5, p.on_surface_variant)
+            write(mut v, "title", "Capturas", 12.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            v.space()
+            write(mut v, "hint", "Se enlazan por ruta absoluta", 10.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        }
+        if !(s.shot_status is .Ok) {
+            let msg = if s.shot_warning.is_empty() { "Error al leer ~/Pictures/Screenshots." } else { s.shot_warning }
+            write(mut v, "err", msg, 11.5, noctalia_ui.FACE_BODY, p.error)
+        } else if s.shots.is_empty() {
+            if s.total_pngs > 0 && !s.shot_warning.is_empty() {
+                write(mut v, "decode_err", s.shot_warning, 11.5, noctalia_ui.FACE_BODY, p.error)
+            } else {
+                write(mut v, "empty", "Sin capturas PNG en ~/Pictures/Screenshots.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            }
+        } else {
+            let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+            v.grid("grid", ui.Box { gap: 10.0 }, cols) { mut v =>
+                for i in 0..s.shots.len() {
+                    shot_card(mut v, s, i)
+                }
+            }
+            if !s.shot_warning.is_empty() {
+                write(mut v, "warn", "Aviso: ${s.shot_warning}", 11.0, noctalia_ui.FACE_BODY, p.error)
+            }
+        }
+    }
+}
+
+priv fn snippet_row(mut v: ui.View<Msg>, s: DeckState, ix: u64, sn: SnippetItem) {
+    let p = s.palette
+    let nav_focused = !s.editing_note && s.nav_target == .Some(.Snippet(ix))
+    let row_st = v.style(ui.Style {
+        bg: .Some(if nav_focused { ink(p.hover) } else { ink(p.surface_variant) })
+        border: if nav_focused { .Some(ink(p.primary)) } else { .None }
+        border_w: if nav_focused { 1.5 } else { 0.0 }
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    v.row_at("snip", sn.id, ui.Box { align: .Center, gap: 6.0, style: row_st }) { mut v =>
+        let pick_st = v.style(ui.Style {
+            hover_bg: .Some(ink(p.hover))
+            radius: 5.0
+            pad: ui.Insets.xy(3.0, 2.0)
+            focus_for: v.scope_id().child("pick")
+        })
+        v.row("pick", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: pick_st }) { mut v =>
+            v.on_click(.ToggleSnippet(sn.id))
+            v.on_key(.Space, ui.Mods {}, .ToggleSnippet(sn.id))
+            v.on_key(.Enter, ui.Mods {}, .ToggleSnippet(sn.id))
+            checkbox_mark(mut v, p, "chk", sn.selected)
+            v.col("text", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                write(mut v, "title", clip_text(sn.title, 68), 11.5, noctalia_ui.FACE_STRONG, if sn.selected || nav_focused { p.on_surface } else { p.on_surface_variant })
+                let line_count = sn.content.lines().len()
+                if line_count > 1 {
+                    write(mut v, "lines", format_line_count(line_count), 10.0, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Focus)) { move e =>
+            if e.kind is .Focus { .Send(.NavFocused(.Snippet(ix))) } else { .Pass }
+        }
+        icon_only_ghost_button(mut v, p, "remove", noctalia_ui.ICON_CLOSE, 24.0, 13.0, p.on_surface_variant, .RemoveSnippet(sn.id))
+    }
+}
+
+priv fn snippets_section(mut v: ui.View<Msg>, s: DeckState) {
+    let p = s.palette
+    v.col("snippets", ui.Box { gap: 7.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            icon_glyph(mut v, "ico", noctalia_ui.ICON_FILE_CODE, 13.5, p.on_surface_variant)
+            write(mut v, "title", "Recortes", 12.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            if s.last_removed_snippet.is_some() {
+                ghost_icon_button(mut v, p, "undo", noctalia_ui.ICON_DISCARD, "Deshacer", .Hug, 24.0, 11.0, p.primary, .UndoRemoveSnippet)
+            }
+            v.space()
+            ghost_icon_button(mut v, p, "paste", noctalia_ui.ICON_CLIPPY, "Pegar portapapeles", .Hug, 24.0, 11.0, p.primary, .PasteClipboard)
+        }
+        if s.snippets.is_empty() {
+            write(mut v, "empty", "Pulsa Ctrl+Shift+V o «Pegar portapapeles» para añadir texto o logs.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        } else {
+            for i in 0..s.snippets.len() {
+                snippet_row(mut v, s, i, s.snippets[i])
+            }
+        }
+    }
+}
+
+priv fn note_section(mut v: ui.View<Msg>, s: DeckState) {
+    let p = s.palette
+    let border = mix(p.surface, p.outline, 0.48)
+    v.col("note", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            icon_glyph(mut v, "ico", noctalia_ui.ICON_EDIT, 13.5, p.on_surface_variant)
+            write(mut v, "title", "Nota", 12.5, noctalia_ui.FACE_TITLE, p.on_surface)
+        }
+        let field_st = v.style(ui.Style {
+            bg: .Some(ink(p.surface_variant))
+            color: .Some(ink(if s.note.is_empty() { p.on_surface_variant } else { p.on_surface }))
+            caret_ink: .Some(ink(p.primary))
+            border: .Some(border)
+            border_w: 1.0
+            radius: 8.0
+            corners: .Squircle
+            pad: ui.Insets.xy(12.0, 12.0)
+            focus_for: v.scope_id().child("note_input")
+        })
+        let spec = ui.FieldSpec {
+            h: .Fixed(46.0)
+            font: .Some(ui.Font.sized(13.0, noctalia_ui.FACE_BODY))
+            style: field_st
+            follow_caret: true
+        }
+        v.field("note_input", "Escribe qué pedirle a la IA con este contexto…", s.note, spec) { move text => Msg.SetNote(text) }
+        // First Esc exits Note into keyboard navigation; Up/Down/Enter do not leak to nav bindings on Linux.
+        v.on_key(.Escape, ui.Mods {}, .ExitNote)
+        v.on_key(.Up, ui.Mods {}, .Noop)
+        v.on_key(.Down, ui.Mods {}, .Noop)
+        v.on_key(.Enter, ui.Mods {}, .Noop)
+        v.on_input_masked(ui.InputMask.focus_change()) { move e =>
+            match e.kind {
+                .Focus => .Send(.NoteFocusChanged(true))
+                .Blur => .Send(.NoteFocusChanged(false))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn preview_line_color(p: cachy_kit.Palette, line: str) -> u32 {
+    if line.starts_with("## ") { return p.primary }
+    if line.starts_with("### ") || line.starts_with("#### ") { return p.secondary }
+    if line.starts_with("- `") { return p.tertiary }
+    if line.starts_with("```") { return p.on_surface_variant }
+    p.on_surface
+}
+
+priv fn markdown_section(mut v: ui.View<Msg>, s: DeckState, md: str, pieces: u64) {
+    let p = s.palette
+    v.col("markdown", ui.Box { gap: 6.0 }) { mut v =>
+        let toggle_st = v.style(ui.Style {
+            hover_bg: .Some(ink(p.hover))
+            radius: 6.0
+            pad: ui.Insets.xy(4.0, 4.0)
+            focus_for: v.scope_id().child("toggle")
+        })
+        v.row("toggle", ui.Box { w: .Fill, align: .Center, gap: 5.0, style: toggle_st }) { mut v =>
+            v.on_click(.ToggleMarkdown)
+            let chevron = if s.show_markdown { noctalia_ui.ICON_CHEVRON_DOWN } else { noctalia_ui.ICON_CHEVRON_RIGHT }
+            icon_glyph(mut v, "chev", chevron, 12.5, p.on_surface_variant)
+            icon_glyph(mut v, "ico", noctalia_ui.ICON_FILE_CODE, 12.5, p.on_surface_variant)
+            let label = if s.show_markdown { "Ocultar Markdown" } else { "Ver Markdown" }
+            write(mut v, "label", label, 11.5, noctalia_ui.FACE_STRONG, p.on_surface_variant)
+            v.space()
+            if pieces > 0 {
+                write(mut v, "pieces", format_piece_count(pieces), 11.0, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+            }
+        }
+        if s.show_markdown {
+            let well_st = v.style(ui.Style {
+                bg: .Some(ink(p.surface_variant))
+                radius: 7.0
+                pad: ui.Insets.xy(10.0, 8.0)
+            })
+            v.col("code", ui.Box { gap: 2.0, style: well_st }) { mut v =>
+                if md.is_empty() {
+                    write(mut v, "empty", "Selecciona capturas, añade recortes o escribe una nota para generar el Markdown.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+                } else {
+                    let pv = preview_lines(md, 8, 72)
+                    for i in 0..pv.lines.len() {
+                        let line = pv.lines[i]
+                        let rgb = preview_line_color(p, line)
+                        let st = v.style(ui.Style { font: ui.Font.sized(10.5, noctalia_ui.FACE_DIGITS), color: .Some(ink(rgb)) })
+                        v.text("ln_$i", line, st)
+                    }
+                    if pv.hidden_lines > 0 {
+                        let more = if pv.hidden_lines == 1 {
+                            "+1 línea más en el paquete completo"
+                        } else {
+                            "+${pv.hidden_lines} líneas más en el paquete completo"
+                        }
+                        write(mut v, "more", more, 10.0, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn action_dock(mut v: ui.View<Msg>, s: DeckState) {
+    let p = s.palette
+    let default_ix = if s.default_client < CLIENT_IDS.len() { s.default_client } else { 0 }
+    let others: Vec<u64> = []
+    for i in 0..CLIENT_IDS.len() {
+        if i != default_ix { others.push(i) }
+    }
+
+    v.col("actions", ui.Box { gap: 7.0 }) { mut v =>
+        if !s.notice.is_empty() {
+            let rgb = if s.notice_error { p.error } else { p.ok }
+            write(mut v, "notice", s.notice, 11.5, noctalia_ui.FACE_BODY, rgb)
+        }
+        let primary_label = "Copiar y abrir en ${CLIENT_LABELS[default_ix]}"
+        primary_action_button(
+            mut v,
+            p,
+            ButtonSpec {
+                key: CLIENT_IDS[default_ix]
+                lead: noctalia_ui.ICON_COPY
+                label: primary_label
+                trail: noctalia_ui.ICON_LINK_EXTERNAL
+            },
+            .Fill,
+            36.0,
+            12.5,
+            .SendTo(default_ix),
+        )
+        if !others.is_empty() {
+            v.on_key(.Down, ui.Mods {}, .FocusControl(client_button_id(others[0], default_ix)))
+        }
+
+        v.row("others", ui.Box { gap: 6.0 }) { mut v =>
+            for pos in 0..others.len() {
+                let ix = others[pos]
+                quiet_icon_button(
+                    mut v,
+                    p,
+                    ButtonSpec { key: CLIENT_IDS[ix], num: "${ix + 1}", label: CLIENT_LABELS[ix] },
+                    .Fill,
+                    28.0,
+                    11.5,
+                    .SendTo(ix),
+                )
+                v.on_key(.Up, ui.Mods {}, .FocusControl(client_button_id(default_ix, default_ix)))
+                if pos > 0 {
+                    v.on_key(.Left, ui.Mods {}, .FocusControl(client_button_id(others[pos - 1], default_ix)))
+                }
+                if pos + 1 < others.len() {
+                    v.on_key(.Right, ui.Mods {}, .FocusControl(client_button_id(others[pos + 1], default_ix)))
+                }
+            }
+        }
+
+        let footer_hints = if s.editing_note {
+            "Ctrl+Enter abrir · Ctrl+Shift+V recorte · Ctrl+R refrescar · Esc navegar"
+        } else {
+            "hjkl mover · Esp marcar · x/u · c cap · p pegar · m md · 1-4 IA · / nota · q/Esc salir"
+        }
+        write(mut v, "keys", footer_hints, 9.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+    }
+}
+
+pub fn draw(s: DeckState, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let md = build_markdown(s)
+    let pieces = s.piece_count()
+
+    let root = v.style(ui.Style {
+        bg: .Some(ink(p.surface))
+        pad: ui.Insets.xy(16.0, 12.0)
+    })
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        header(mut v, s)
+        hairline(mut v, p, "sep_top")
+        v.scroll("body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            shots_section(mut v, s)
+            hairline(mut v, p, "sep_shots")
+            snippets_section(mut v, s)
+            hairline(mut v, p, "sep_snippets")
+            note_section(mut v, s)
+            hairline(mut v, p, "sep_note")
+            markdown_section(mut v, s, md, pieces)
+        }
+        hairline(mut v, p, "sep_bottom")
+        action_dock(mut v, s)
+    }
+
+    // Global chords active inside Note and navigation (never Alt+*, Ctrl+G, Super+*, or Hyper+*).
+    v.key(.Enter, ui.Mods { cmd: true }, .SendDefault)
+    v.key(.Enter, ui.Mods { ctrl: true }, .SendDefault)
+    noctalia_ui.bind_ctrl(mut v, 'r', .ReloadShots)
+    noctalia_ui.bind_ctrl_shift(mut v, 'v', .PasteClipboard)
+
+    // Navigation keys: automatically skipped by `pkg/ui` while the single-line Note field is focused,
+    // and `Escape`/`Up`/`Down`/`Enter` are intercepted by `note_input`'s `on_key` bindings.
+    let no_mod = ui.Mods {}
+    v.key(.Escape, no_mod, .Quit)
+    v.key(.Char { ch: 'q' }, no_mod, .Quit)
+    v.key(.Char { ch: 'h' }, no_mod, .NavMove(.Left))
+    v.key(.Char { ch: 'j' }, no_mod, .NavMove(.Down))
+    v.key(.Char { ch: 'k' }, no_mod, .NavMove(.Up))
+    v.key(.Char { ch: 'l' }, no_mod, .NavMove(.Right))
+    v.key(.Left, no_mod, .NavMove(.Left))
+    v.key(.Down, no_mod, .NavMove(.Down))
+    v.key(.Up, no_mod, .NavMove(.Up))
+    v.key(.Right, no_mod, .NavMove(.Right))
+    v.key(.Char { ch: 'x' }, no_mod, .RemoveFocusedSnippet)
+    v.key(.Char { ch: 'u' }, no_mod, .UndoRemoveSnippet)
+    v.key(.Char { ch: 'c' }, no_mod, .CaptureRegion)
+    v.key(.Char { ch: 'p' }, no_mod, .PasteClipboard)
+    v.key(.Char { ch: 'm' }, no_mod, .ToggleMarkdown)
+    v.key(.Char { ch: 'r' }, no_mod, .ReloadShots)
+    v.key(.Char { ch: '1' }, no_mod, .SendTo(0))
+    v.key(.Char { ch: '2' }, no_mod, .SendTo(1))
+    v.key(.Char { ch: '3' }, no_mod, .SendTo(2))
+    v.key(.Char { ch: '4' }, no_mod, .SendTo(3))
+    noctalia_ui.bind_slash(mut v, .FocusNote)
+    v.key(.Char { ch: 'i' }, no_mod, .FocusNote)
+    if !s.editing_note {
+        noctalia_ui.bind_ctrl(mut v, 'v', .PasteClipboard)
+    }
+}

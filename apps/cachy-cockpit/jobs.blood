@@ -1,0 +1,199 @@
+/// Child processes run beside the frame loop. `ai-hub-status` takes over ten seconds and
+/// `desktop-focus-mode demo` waits on a dialog, so nothing here may block a frame.
+namespace cachy_cockpit
+
+const PROBE_LIMIT_NS: u64 = 60_000_000_000
+/// Upper bound for user-triggered desktop actions so a hung helper cannot block later actions.
+const ACT_LIMIT_NS: u64 = 30_000_000_000
+
+enum Task {
+    Read(Probe)
+    /// A command that changes the desktop, and the probe that shows its result.
+    Act { label: str, then: Option<Probe> }
+}
+
+struct Job {
+    task: Task
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    started: u64
+}
+
+/// The running children. Kept apart from `Snapshot` because a child must be closed exactly once.
+struct Jobs {
+    list: Vec<Job>
+}
+
+fn Jobs.new() -> Jobs { Jobs { list: Vec.new_linear<Job>() } }
+
+fn Jobs.is_idle(q: Jobs) -> bool { q.list.len() == 0 }
+
+fn Jobs.reading(q: Jobs, p: Probe) -> bool {
+    for i in 0..q.list.len() {
+        if q.list[i].task is .Read(other) && other == p { return true }
+    }
+    false
+}
+
+fn Jobs.probing(q: Jobs) -> bool {
+    for i in 0..q.list.len() {
+        if q.list[i].task is .Read(_) { return true }
+    }
+    false
+}
+
+/// Whether a desktop change is currently running. Fire-and-forget launches (e.g. `xdg-open`)
+/// detach immediately and never enter `q.list`.
+fn Jobs.acting(q: Jobs) -> bool {
+    for i in 0..q.list.len() {
+        if q.list[i].task is .Act { .. } { return true }
+    }
+    false
+}
+
+fn task_limit_ns(task: Task) -> u64 {
+    match task {
+        .Read(_) => PROBE_LIMIT_NS
+        .Act { .. } => ACT_LIMIT_NS
+    }
+}
+
+/// Safe timeout check: a backwards clock jump (`now < started`) saturates to `0`.
+fn job_timed_out(task: Task, started: u64, now: u64) -> bool {
+    now.saturating_sub(started) > task_limit_ns(task)
+}
+
+/// Starts reading `p` unless a read of it is already running.
+fn Jobs.read(mut q: Jobs, mut s: Snapshot, p: Probe) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if q.reading(p) { return }
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let raw_argv = p.argv()
+    let argv = resolve_argv(raw_argv)
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), options) catch { std.sys.IoError { .. } => {
+        s.miss(p, "No se pudo ejecutar ${raw_argv[0]}")
+        return
+    } }
+    q.list.push_linear(Job { task: .Read(p), child: move child, out: std.bytes.Bytes.new(), started: std.sys.Clock.now() })
+    s.refreshing = true
+}
+
+fn Jobs.refresh(mut q: Jobs, mut s: Snapshot) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    for p in [Probe.Provider, .Quotas, .Focus, .Scanout, .Audio, .Ports] { q.read(mut s, p) }
+}
+
+/// Runs a command the user clicked. It gets its own session so closing the panel leaves it alone.
+fn Jobs.act(mut q: Jobs, mut s: Snapshot, argv: Vec<str>, label: str, then: Option<Probe>) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if q.acting() {
+        s.say("Espera a que termine la acción anterior", true)
+        return
+    }
+    let resolved = resolve_argv(argv)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, detached: true
+        ..std.sys.SpawnOptions.piped()
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(resolved), options) catch { std.sys.IoError { .. } => {
+        s.say("No se pudo ejecutar ${argv[0]}", true)
+        return
+    } }
+    s.say("$label…", false)
+    q.list.push_linear(Job { task: .Act { label: label.clone(), then }, child: move child, out: std.bytes.Bytes.new(), started: std.sys.Clock.now() })
+}
+
+/// Launches a fire-and-forget command (`xdg-open`) detached immediately without tracking it in
+/// `q.list`, so a long-lived browser never keeps `q.is_idle()` false or forces continuous redraws.
+fn Jobs.launch_detached(_q: Jobs, mut s: Snapshot, argv: Vec<str>, label: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let resolved = resolve_argv(argv)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, detached: true
+        ..std.sys.SpawnOptions.piped()
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(resolved), options) catch { std.sys.IoError { .. } => {
+        s.say("No se pudo ejecutar ${argv[0]}", true)
+        return
+    } }
+    match move child.detach() {
+        .Ok(_) => s.say("$label: abierto", false)
+        .Err(std.sys.IoDetachError { child: kept, .. }) => {
+            kept.abort()
+            s.say("No se pudo separar ${argv[0]}", true)
+        }
+    }
+}
+
+/// Takes whatever the child has written so far, without waiting.
+priv fn drain(mut j: Job) {
+    loop {
+        let n = j.child.read_stdout_within(mut j.out, 0) catch { std.sys.IoError { .. } => return }
+        if n == 0 { return }
+    }
+}
+
+priv fn finish(mut q: Jobs, mut s: Snapshot, task: Task, exit: std.sys.Exit, text: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let ok = exit is std.sys.Exit.Code(0)
+    match task {
+        .Read(p) => {
+            if !ok {
+                s.miss(p, "${p.argv()[0]} terminó con error")
+            } else if s.accept(p, text) is .Some(next) {
+                q.read(mut s, next)
+            }
+        }
+        .Act { label, then } => {
+            s.say(if ok { "$label: hecho" } else { "$label: falló o se canceló" }, !ok)
+            if then is .Some(p) { q.read(mut s, p) }
+        }
+    }
+}
+
+/// Collects every finished child. Returns whether any is still running.
+fn Jobs.poll(mut q: Jobs, mut s: Snapshot) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let i: u64 = 0
+    while i < q.list.len() {
+        let reads = q.list[i].task is .Read(_)
+        // Asking for the exit first makes the drain below see all of a finished child's output.
+        let exit = q.list[i].child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if reads { drain(mut q.list[i]) }
+        // Read the clock here: finishing one job can start another later in this same pass.
+        let late = job_timed_out(q.list[i].task, q.list[i].started, std.sys.Clock.now())
+        if exit.is_none() && !late {
+            i += 1
+            continue
+        }
+        let job = q.list.remove(i) catch { NotFound => break }
+        let Job { task, child, out, .. } = move job
+        if exit is .Some(code) {
+            // The status is already known; closing only releases the pipes.
+            child.close_exit() catch { std.sys.IoError { .. } => code }
+            finish(mut q, mut s, task, code, out.to_str() ?? "")
+        } else {
+            child.abort()
+            match task {
+                .Read(p) => s.miss(p, "${p.argv()[0]} tardó demasiado")
+                .Act { label, then } => {
+                    s.say("$label: tardó demasiado", true)
+                    if then is .Some(p) { q.read(mut s, p) }
+                }
+            }
+        }
+    }
+    s.refreshing = q.probing()
+    !q.is_idle()
+}
+
+/// Stops unfinished reads and lets actions the user started finish on their own.
+fn Jobs.close(move q: Jobs) needs { std.sys.Process } {
+    let Jobs { list } = move q
+    list.drain_with { move job =>
+        let Job { task, child, .. } = move job
+        if task is .Read(_) {
+            child.abort()
+        } else {
+            match move child.detach() {
+                .Ok(_) => {}
+                // Only Windows refuses to detach, and it hands the child back.
+                .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
+            }
+        }
+    }
+}
