@@ -32,6 +32,15 @@ test "window_theme follows the palette's surface" {
     assert window_theme(cachy_kit.Palette { is_light: true }) is .Light
 }
 
+test "overlay_options defaults to Overlay layer with exclusive keyboard" {
+    let defaults = overlay_options(ui.WaylandOptions {})
+    assert defaults.layer is .Some(.Overlay)
+    assert defaults.keyboard is .Exclusive
+    let custom = overlay_options(ui.WaylandOptions { layer: .Some(.Top), keyboard: .None })
+    assert custom.layer is .Some(.Top)
+    assert custom.keyboard is .Exclusive
+}
+
 test "bind_ctrl answers to both spellings of Ctrl and to nothing else" {
     assert press('d', ui.Mods { cmd: true }) == [Msg.Ctrl]
     assert press('d', ui.Mods { ctrl: true }) == [Msg.Ctrl]

@@ -3,17 +3,24 @@ namespace noctalia_ui
 
 pub fn window_theme(p: cachy_kit.Palette) -> ui.tokens.Theme { if p.is_light { .Light } else { .Dark } }
 
+/// Resolves Wayland overlay options: enforces exclusive keyboard focus and defaults the layer to
+/// `.Overlay` so floating panels render above special workspaces and fullscreen windows.
+pub fn overlay_options(opts: ui.WaylandOptions) -> ui.WaylandOptions {
+    let placed = opts
+    placed.keyboard = .Exclusive
+    if placed.layer.is_none() { placed.layer = .Some(.Overlay) }
+    placed
+}
+
 /// Opens a floating panel that takes the keyboard at once, so it works without clicking it first:
-/// `opts` places it, its `keyboard` is ignored and its layer is `.Top` when unset. With `standard`,
-/// or when the compositor has no layer-shell, opens a normal window instead. Check `is_open()` on
-/// the result; `uses_layer_shell()` tells which kind it is.
+/// `opts` places it, its `keyboard` is ignored and its layer is `.Overlay` when unset. With
+/// `standard`, or when the compositor has no layer-shell, opens a normal window instead. Check
+/// `is_open()` on the result; `uses_layer_shell()` tells which kind it is.
 pub fn open_overlay(w: f32, h: f32, title: str, p: cachy_kit.Palette, opts: ui.WaylandOptions, standard: bool) -> ui.Window
     needs { ui.WindowHost, ui.WaylandHost } {
     let theme = window_theme(p)
     if !standard {
-        let placed = opts
-        placed.keyboard = .Exclusive
-        if placed.layer.is_none() { placed.layer = .Some(.Top) }
+        let placed = overlay_options(opts)
         let sh = ui.Window.open_layer(w, h, title, theme, .FloatingPanel {}, placed)
         if sh.is_open() && sh.uses_layer_shell() { return sh }
         sh.close()

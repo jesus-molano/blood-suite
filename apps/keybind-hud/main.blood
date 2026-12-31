@@ -149,9 +149,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8
     defer if lock is .Some(l) { l.release() }
 
     let (s, watch) = load()
-    let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, s.palette, ui.WaylandOptions {
-        layer: .Some(.Top), keyboard: .Exclusive
-    }, standard)
+    let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, s.palette, ui.WaylandOptions {}, standard)
     if !sh.is_open() { return fail_with("failed to open window (Wayland or Vulkan unavailable)") }
     let _ = noctalia_ui.load_fonts(mut sh)
     let _ = noctalia_ui.load_icons(mut sh)

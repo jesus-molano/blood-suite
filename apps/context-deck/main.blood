@@ -326,7 +326,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
         PANEL_H,
         TITLE,
         initial_palette,
-        ui.WaylandOptions { layer: .Some(.Top), top: .Some(48), right: .Some(18), keyboard: .Exclusive },
+        ui.WaylandOptions { top: .Some(48), right: .Some(18) },
         standard,
     )
     if !sh.is_open() { return fail_with("could not open window (Wayland or Vulkan unavailable)") }

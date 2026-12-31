@@ -154,11 +154,7 @@ priv fn run_live(standard: bool, toggle: bool) -> u8
     }
 
     let (palette, watcher_opt) = load_initial_palette()
-    let opts = ui.WaylandOptions {
-        r#layer: .Some(.Top)
-        keyboard: .Exclusive
-    }
-    let sh = noctalia_ui.open_overlay(WIN_W, WIN_H, APP_TITLE, palette, opts, standard)
+    let sh = noctalia_ui.open_overlay(WIN_W, WIN_H, APP_TITLE, palette, ui.WaylandOptions {}, standard)
     if !sh.is_open() {
         std.sys.Stdio.eprintln("clip-vault: could not open the window")
         return 2
