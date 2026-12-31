@@ -71,6 +71,39 @@ pub const ICON_ARROW_LEFT: str = "\u{ea9b}"
 pub const ICON_ARROW_RIGHT: str = "\u{ea9c}"
 pub const ICON_ARROW_DOWN: str = "\u{ea9a}"
 pub const ICON_ARROW_UP: str = "\u{eaa1}"
+pub const ICON_MUTE: str = "\u{eb24}"
+/// `fa-microphone_slash`.
+pub const ICON_MIC_OFF: str = "\u{f131}"
+/// `fa-headset`.
+pub const ICON_HEADSET: str = "\u{ee59}"
+/// `fa-desktop`.
+pub const ICON_MONITOR: str = "\u{f108}"
+/// `fa-volume`.
+pub const ICON_SPEAKER: str = "\u{efcf}"
+/// `fa-bluetooth`.
+pub const ICON_BLUETOOTH: str = "\u{f293}"
+/// `fa-computer_mouse`.
+pub const ICON_MOUSE: str = "\u{efba}"
+/// `fa-gamepad`.
+pub const ICON_GAMEPAD: str = "\u{f11b}"
+pub const ICON_COFFEE: str = "\u{ec15}"
+pub const ICON_BELL: str = "\u{eaa2}"
+pub const ICON_BELL_SLASH: str = "\u{ec08}"
+pub const ICON_LOCK: str = "\u{ea75}"
+pub const ICON_UNLOCK: str = "\u{eb74}"
+pub const ICON_RECORD: str = "\u{eba7}"
+pub const ICON_STOP_CIRCLE: str = "\u{eba5}"
+pub const ICON_SHIELD: str = "\u{eb53}"
+pub const ICON_KEY: str = "\u{eb11}"
+pub const ICON_LINK: str = "\u{eb15}"
+/// `fa-flash`.
+pub const ICON_FLASH: str = "\u{f0e7}"
+/// `fa-scale_balanced`.
+pub const ICON_BALANCE: str = "\u{f24e}"
+/// `fa-leaf`.
+pub const ICON_LEAF: str = "\u{f06c}"
+/// `fa-battery_full`.
+pub const ICON_BATTERY: str = "\u{f240}"
 
 priv fn first_family(mut sh: ui.Window, face: u8, families: [str], weight: u8) -> bool needs { ui.WindowHost } {
     for family in families {

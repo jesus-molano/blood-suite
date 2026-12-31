@@ -64,6 +64,9 @@ priv fn start_of(pid: u64) -> Option<u64> needs { std.sys.Fs } {
     parse_start(stat)
 }
 
+/// Clock-tick start time of `pid` from `/proc/<pid>/stat`, or `.None` if not running.
+pub fn process_start_time(pid: u64) -> Option<u64> needs { std.sys.Fs } { start_of(pid) }
+
 priv fn is_alive(h: Holder) -> bool needs { std.sys.Fs } { start_of(h.pid) == .Some(h.start) }
 
 /// The lock's text, empty when it is not UTF-8, or `.None` when the file is gone.

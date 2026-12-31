@@ -101,7 +101,7 @@ priv fn next_text(s: State) -> (str, u32) {
     if s.run.active { return ("${s.run.title} in progress", p.on_surface) }
     if !s.repo.error.is_empty() { return (s.repo.error.clone(), p.error) }
     match s.next_step() {
-        .Adopt => return ("${s.picked()} of ${plural(s.adoptable(), "change", "changes")} selected to pull into the repository", p.on_surface)
+        .Adopt => return ("${s.picked()} of ${plural(s.adoptable(), "change", "changes")} selected to collect into the repository", p.on_surface)
         .Ship => {
             if s.repo.files.is_empty() { return (plural(s.repo.ahead, "commit to push", "commits to push"), p.on_surface) }
             return (plural(s.repo.files.len(), "file ready to commit and push", "files ready to commit and push"), p.on_surface)
@@ -111,7 +111,7 @@ priv fn next_text(s: State) -> (str, u32) {
     }
     if s.has_conflicts() { return (s.ship_problem(), p.error) }
     if !s.chezmoi_error.is_empty() { return (s.chezmoi_error.clone(), p.error) }
-    if s.adoptable() > 0 { return ("Select the changes you want to pull", p.on_surface) }
+    if s.adoptable() > 0 { return ("Select the changes you want to collect", p.on_surface) }
     if s.drift() > 0 { return ("${plural(s.drift(), "local change", "local changes")} to resolve manually", p.tertiary) }
     ("Nothing pending as of the last fetch", p.on_surface)
 }
@@ -127,9 +127,9 @@ priv fn actions(mut v: ui.View<Msg>, s: State) {
         v.space()
         if next != .Update { button(mut v, p, "update", "Update", .Fixed(104.0), 34.0, .Plain, s.can_ask(.Update), .Ask(.Update), noctalia_ui.ICON_CLOUD_DOWNLOAD) }
         if next != .Ship { button(mut v, p, "ship", "Push", .Fixed(90.0), 34.0, .Plain, s.can_ask(.Ship), .Ask(.Ship), noctalia_ui.ICON_CLOUD_UPLOAD) }
-        if next != .Adopt { button(mut v, p, "adopt", "Pull changes", .Fixed(142.0), 34.0, .Plain, s.can_ask(.Adopt), .Ask(.Adopt), noctalia_ui.ICON_ARROW_LEFT) }
+        if next != .Adopt { button(mut v, p, "adopt", "Collect changes", .Fixed(152.0), 34.0, .Plain, s.can_ask(.Adopt), .Ask(.Adopt), noctalia_ui.ICON_ARROW_LEFT) }
         match next {
-            .Adopt => button(mut v, p, "adopt", "Pull ${plural(n, "change", "changes")}", .Fixed(154.0), 34.0, .Primary, true, .Ask(.Adopt), noctalia_ui.ICON_ARROW_LEFT)
+            .Adopt => button(mut v, p, "adopt", "Collect ${plural(n, "change", "changes")}", .Fixed(168.0), 34.0, .Primary, true, .Ask(.Adopt), noctalia_ui.ICON_ARROW_LEFT)
             .Ship => button(mut v, p, "ship", "Push", .Fixed(106.0), 34.0, .Primary, true, .Ask(.Ship), noctalia_ui.ICON_CLOUD_UPLOAD)
             .Update => button(mut v, p, "update", "Update", .Fixed(116.0), 34.0, .Primary, true, .Ask(.Update), noctalia_ui.ICON_CLOUD_DOWNLOAD)
             .Nothing => {}
@@ -189,7 +189,7 @@ priv fn change_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, c: Change
             v.row("pick", ui.Box { gap: 11.0, align: .Center, h: .Fill, style: pick }) { mut v =>
                 if can {
                     v.on_click(Msg.Pick(ix))
-                    v.describe_label("Pull ${c.title}")
+                    v.describe_label("Collect ${c.title}")
                     v.describe_switch(c.picked)
                     own_press(mut v, .Pick(ix))
                 }
@@ -619,7 +619,7 @@ priv fn update_dialog(mut v: ui.View<Msg>, s: State) {
         dialog_list(mut v, p, rows)
         let local = s.drift()
         if local > 0 {
-            write(mut v, "warn", "${plural(local, "file has", "files have")} changed on this machine. chezmoi will stop instead of overwriting: pull the changes into dotfiles first.", 12.5, noctalia_ui.FACE_BODY, p.tertiary)
+            write(mut v, "warn", "${plural(local, "file has", "files have")} changed on this machine. chezmoi will stop instead of overwriting: collect the changes into dotfiles first.", 12.5, noctalia_ui.FACE_BODY, p.tertiary)
         }
         v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
             v.space()
@@ -632,7 +632,7 @@ priv fn update_dialog(mut v: ui.View<Msg>, s: State) {
 priv fn adopt_dialog(mut v: ui.View<Msg>, s: State) {
     let p = s.palette
     let n = s.picked()
-    dialog(mut v, p, "Pull ${plural(n, "change", "changes")} into ~/.dotfiles?", "Every replaced file is first backed up to ${std.path.join(s.places.state, "dotf-studio/backups")}. No commit is created.", if n > 0 { .Some(.ConfirmAdopt) } else { .None }) { mut v =>
+    dialog(mut v, p, "Collect ${plural(n, "change", "changes")} into ~/.dotfiles?", "Every replaced file is first backed up to ${std.path.join(s.places.state, "dotf-studio/backups")}. No commit is created.", if n > 0 { .Some(.ConfirmAdopt) } else { .None }) { mut v =>
         let rows: Vec<str> = []
         for c in s.changes {
             if c.picked { rows.push("${if c.replaces { "Replace" } else { "Create " }} ${std.path.relative(s.repo.root, c.to)}") }
@@ -641,7 +641,7 @@ priv fn adopt_dialog(mut v: ui.View<Msg>, s: State) {
         v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
             v.space()
             button(mut v, p, "cancel", "Cancel", .Fixed(110.0), 36.0, .Plain, true, .Close)
-            button(mut v, p, "ok", "Back up and pull", .Fixed(160.0), 36.0, .Primary, n > 0, .ConfirmAdopt)
+            button(mut v, p, "ok", "Back up and collect", .Fixed(178.0), 36.0, .Primary, n > 0, .ConfirmAdopt)
         }
     }
 }
@@ -679,7 +679,7 @@ priv fn ship_dialog(mut v: ui.View<Msg>, s: State) {
     }
 }
 
-const REPO_HINTS: [(str, str); 5] = [("a", "update"), ("t", "pull"), ("s", "push"), ("h", "health"), ("c", "simulate")]
+const REPO_HINTS: [(str, str); 5] = [("a", "update"), ("t", "collect"), ("s", "push"), ("h", "health"), ("c", "simulate")]
 const LOOK_HINTS: [(str, str); 9] = [
     ("j/k", "theme"), ("Tab", "channel"), ("h/l", "adjust"), ("x", "hex"), ("y", "copy")
     ("0", "restore"), ("c", "keep bar"), ("e", "adopt"), ("Enter", "apply")

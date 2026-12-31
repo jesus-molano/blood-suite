@@ -538,7 +538,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if s.modal == .Update { s.start("Update", plan_update(s.full_update())) }
         }
         .ConfirmAdopt => {
-            if s.modal == .Adopt { s.start("Pull changes", plan_adopt(s.changes)) }
+            if s.modal == .Adopt { s.start("Collect changes", plan_adopt(s.changes)) }
         }
         .ConfirmShip { push } => {
             if s.modal == .Ship && s.can_ship(push) {

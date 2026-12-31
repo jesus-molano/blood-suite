@@ -274,3 +274,10 @@ test "acquire refuses names that would leave its folder" {
         assert std.sys.Fs.list(dir.path())?.is_empty()
     }
 }
+
+test "process_start_time returns start ticks for self and None for absent pid" {
+    provide { std.sys.Host } {
+        assert process_start_time(std.sys.Process.pid().to_u64()).is_some()
+        assert process_start_time(999_999_999).is_none()
+    }
+}
