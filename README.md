@@ -48,9 +48,11 @@ blood build <package>.main -o apps/<app>/<app>
 ```
 
 `workspace.blood` pins compiler `0.0.28`; `blood` switches to that version automatically when it is
-installed. On Linux `x86_64`, `./scripts/install.sh` fetches Blood packages and provisions a
-user-local `wgpu-native` v29 copy in `~/.local/wgpu-native` (via `scripts/wgpu-clang`) when it is
-not installed system-wide. Compiled binaries and `*.png` captures are ignored by Git.
+installed. On Linux `x86_64`, `./scripts/install.sh` fetches Blood packages and installs
+`wgpu-native` v29 into `/usr/local` (plus `/etc/ld.so.conf.d/wgpu-native.conf` and `ldconfig`,
+via `pkexec` or `sudo`) when it is not already present system-wide, since Blood's C-header sandbox
+only permits system include roots for external packages. Compiled binaries and `*.png` captures are
+ignored by Git.
 
 ## Single instance
 

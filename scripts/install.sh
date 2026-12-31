@@ -7,6 +7,16 @@ wgpu_version="v29.0.1.1"
 wgpu_url="https://github.com/gfx-rs/wgpu-native/releases/download/${wgpu_version}/wgpu-linux-x86_64-release.zip"
 wgpu_sha256="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
 
+wgpu_prefix="/usr/local"
+tmp_dir=""
+
+cleanup() {
+	if [[ -n "$tmp_dir" ]]; then
+		rm -rf -- "$tmp_dir"
+	fi
+}
+trap cleanup EXIT
+
 mkdir -p -- "$bindir"
 
 apps=(
@@ -34,6 +44,25 @@ has_system_wgpu() {
 	return 1
 }
 
+run_privileged() {
+	if ((EUID == 0)); then
+		"$@"
+	elif command -v pkexec >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
+		printf '· Polkit will install wgpu-native %s into %s and /etc/ld.so.conf.d/wgpu-native.conf.\n' "$wgpu_version" "$wgpu_prefix"
+		pkexec "$@"
+	elif command -v sudo >/dev/null 2>&1; then
+		printf '· Graphical Polkit is unavailable; using sudo to install wgpu-native %s into %s.\n' "$wgpu_version" "$wgpu_prefix"
+		if sudo -n true 2>/dev/null; then
+			sudo -n "$@"
+		else
+			sudo "$@"
+		fi
+	else
+		printf 'ERROR: root privileges (pkexec or sudo) are required to install wgpu-native into %s.\n' "$wgpu_prefix" >&2
+		return 1
+	fi
+}
+
 ensure_wgpu() {
 	if [[ -n "${BLOOD_CC:-}" ]]; then
 		return 0
@@ -42,51 +71,58 @@ ensure_wgpu() {
 		return 0
 	fi
 
-	local wgpu_prefix="${WGPU_PREFIX:-$HOME/.local/wgpu-native}"
-	if [[ ! -f "$wgpu_prefix/include/webgpu/webgpu.h" \
-		|| ! -f "$wgpu_prefix/include/webgpu/wgpu.h" \
-		|| ! -f "$wgpu_prefix/lib/libwgpu_native.so" ]]; then
-		if [[ "$(uname -m)" != "x86_64" ]]; then
-			printf 'ERROR: automatic wgpu-native %s install supports x86_64 only (got %s).\n' "$wgpu_version" "$(uname -m)" >&2
-			exit 1
-		fi
-		command -v curl >/dev/null 2>&1 || { printf 'ERROR: curl is required to download wgpu-native.\n' >&2; exit 1; }
-		command -v sha256sum >/dev/null 2>&1 || { printf 'ERROR: sha256sum is required to verify wgpu-native.\n' >&2; exit 1; }
-		command -v unzip >/dev/null 2>&1 || { printf 'ERROR: unzip is required to extract wgpu-native.\n' >&2; exit 1; }
-
-		local tmp_dir zip_path extract_dir webgpu_h wgpu_h lib_so lib_a
-		tmp_dir="$(mktemp -d)"
-		trap 'rm -rf -- "$tmp_dir"' RETURN
-		zip_path="$tmp_dir/wgpu.zip"
-		extract_dir="$tmp_dir/extract"
-		mkdir -p -- "$extract_dir"
-
-		printf '· Downloading wgpu-native %s to %s...\n' "$wgpu_version" "$wgpu_prefix"
-		curl -fsSL "$wgpu_url" -o "$zip_path"
-		printf '%s  %s\n' "$wgpu_sha256" "$zip_path" | sha256sum -c -
-		unzip -oq "$zip_path" -d "$extract_dir"
-
-		webgpu_h="$(find "$extract_dir" -type f -name 'webgpu.h' | head -n1)"
-		wgpu_h="$(find "$extract_dir" -type f -name 'wgpu.h' | head -n1)"
-		lib_so="$(find "$extract_dir" -type f -name 'libwgpu_native.so' | head -n1)"
-		lib_a="$(find "$extract_dir" -type f -name 'libwgpu_native.a' | head -n1)"
-
-		if [[ -z "$webgpu_h" || -z "$wgpu_h" || -z "$lib_so" ]]; then
-			printf 'ERROR: wgpu-native archive is missing expected headers or libwgpu_native.so.\n' >&2
-			exit 1
-		fi
-
-		mkdir -p -- "$wgpu_prefix/include/webgpu" "$wgpu_prefix/lib"
-		install -m 644 -- "$webgpu_h" "$wgpu_prefix/include/webgpu/webgpu.h"
-		install -m 644 -- "$wgpu_h" "$wgpu_prefix/include/webgpu/wgpu.h"
-		install -m 755 -- "$lib_so" "$wgpu_prefix/lib/libwgpu_native.so"
-		if [[ -n "$lib_a" ]]; then
-			install -m 644 -- "$lib_a" "$wgpu_prefix/lib/libwgpu_native.a"
-		fi
+	# Blood's C-header sandbox for external packages (`ui`) only allows headers
+	# inside the package root or system include paths (/usr/include, /usr/local/include).
+	if [[ "$(uname -m)" != "x86_64" ]]; then
+		printf 'ERROR: automatic wgpu-native %s install supports x86_64 only (got %s).\n' "$wgpu_version" "$(uname -m)" >&2
+		exit 1
 	fi
+	command -v curl >/dev/null 2>&1 || { printf 'ERROR: curl is required to download wgpu-native.\n' >&2; exit 1; }
+	command -v sha256sum >/dev/null 2>&1 || { printf 'ERROR: sha256sum is required to verify wgpu-native.\n' >&2; exit 1; }
+	command -v unzip >/dev/null 2>&1 || { printf 'ERROR: unzip is required to extract wgpu-native.\n' >&2; exit 1; }
 
-	export WGPU_PREFIX="$wgpu_prefix"
-	export BLOOD_CC="$repo_root/scripts/wgpu-clang"
+	local zip_path
+	tmp_dir="$(mktemp -d)"
+	zip_path="$tmp_dir/wgpu.zip"
+
+	printf '· Downloading wgpu-native %s for %s...\n' "$wgpu_version" "$wgpu_prefix"
+	curl -fsSL "$wgpu_url" -o "$zip_path"
+	printf '%s  %s\n' "$wgpu_sha256" "$zip_path" | sha256sum -c -
+
+	local install_script
+	IFS='' read -r -d '' install_script <<'EOF' || true
+prefix="$1"
+src_zip="$2"
+expected_sha="$3"
+root_tmp="$(mktemp -d)"
+trap 'rm -rf -- "$root_tmp"' EXIT
+cp -- "$src_zip" "$root_tmp/wgpu.zip"
+printf '%s  %s\n' "$expected_sha" "$root_tmp/wgpu.zip" | sha256sum -c - >/dev/null
+mkdir -p -- "$root_tmp/extract"
+unzip -oq "$root_tmp/wgpu.zip" -d "$root_tmp/extract"
+webgpu_h="$(find "$root_tmp/extract" -type f -name 'webgpu.h' | head -n1)"
+wgpu_h="$(find "$root_tmp/extract" -type f -name 'wgpu.h' | head -n1)"
+lib_so="$(find "$root_tmp/extract" -type f -name 'libwgpu_native.so' | head -n1)"
+lib_a="$(find "$root_tmp/extract" -type f -name 'libwgpu_native.a' | head -n1)"
+if [ -z "$webgpu_h" ] || [ -z "$wgpu_h" ] || [ -z "$lib_so" ]; then
+	printf 'ERROR: wgpu-native archive is missing expected headers or libwgpu_native.so.\n' >&2
+	exit 1
+fi
+install -d -m 755 -- "$prefix/include/webgpu" "$prefix/lib"
+install -m 644 -- "$webgpu_h" "$prefix/include/webgpu/webgpu.h"
+install -m 644 -- "$wgpu_h" "$prefix/include/webgpu/wgpu.h"
+install -m 755 -- "$lib_so" "$prefix/lib/libwgpu_native.so"
+if [ -n "$lib_a" ]; then
+	install -m 644 -- "$lib_a" "$prefix/lib/libwgpu_native.a"
+fi
+if [ -d /etc/ld.so.conf.d ]; then
+	printf '%s/lib\n' "$prefix" >/etc/ld.so.conf.d/wgpu-native.conf
+	chmod 644 /etc/ld.so.conf.d/wgpu-native.conf
+fi
+ldconfig
+EOF
+
+	run_privileged /bin/sh -eu -c "$install_script" _ "$wgpu_prefix" "$zip_path" "$wgpu_sha256"
 }
 
 cd -- "$repo_root"
@@ -98,8 +134,9 @@ for entry in "${apps[@]}"; do
 	out="apps/$bin/$bin"
 	blood build --frozen "$pkg.main" -o "$out"
 	if [[ "$bin" == "hyper-wheel" ]]; then
-		if ! grep -q 'libwgpu_native' < <(ldd "$out"); then
-			printf 'ERROR: %s was built without libwgpu_native (check wgpu-native and BLOOD_CC).\n' "$out" >&2
+		ldd_out="$(ldd "$out" 2>&1 || true)"
+		if ! grep -q 'libwgpu_native' <<<"$ldd_out" || grep -q 'libwgpu_native.*not found' <<<"$ldd_out"; then
+			printf 'ERROR: %s failed libwgpu_native link/resolution check (check wgpu-native and ldconfig).\n' "$out" >&2
 			exit 1
 		fi
 	fi
