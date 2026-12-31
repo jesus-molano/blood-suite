@@ -1,0 +1,13 @@
+Package {
+    name: "desk_pad"
+    version: "0.1.0"
+    entry: "desk_pad.main"
+    deps: [
+        Dep { name: "cachy_kit" }
+        Dep { name: "noctalia_ui" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "decimal", source: .Blood }
+    ]
+}
