@@ -102,13 +102,13 @@ pub struct Session {
 }
 
 /// The one notice that confirms something, so it gets a check mark.
-const COPIED: str = "Respuesta copiada"
+const COPIED: str = "Reply copied"
 const HISTORY_LIMIT: u64 = 24
-const QUICK_LABELS: [str; 3] = ["Estado threads", "Resumen hoy", "Pendientes"]
+const QUICK_LABELS: [str; 3] = ["Thread status", "Today's summary", "Needs attention"]
 const QUICK_ORDERS: [str; 3] = [
-    "¿Cómo van los threads que están trabajando ahora mismo?"
-    "Resume lo que se ha hecho hoy en mis threads."
-    "¿Qué threads esperan una respuesta mía o han fallado?"
+    "How are the threads that are working right now going?"
+    "Summarize what was done in my threads today."
+    "Which threads are waiting for my reply or have failed?"
 ]
 
 pub fn Phase.is_busy(p: Phase) -> bool { p == .Listening || p == .Transcribing || p == .Thinking }
@@ -116,9 +116,9 @@ pub fn Phase.is_busy(p: Phase) -> bool { p == .Listening || p == .Transcribing |
 pub fn Phase.label(p: Phase) -> str {
     match p {
         .Ready | .Answered => ""
-        .Listening => "Grabando"
-        .Transcribing => "Transcribiendo"
-        .Thinking => "Consultando T3 Code"
+        .Listening => "Recording"
+        .Transcribing => "Transcribing"
+        .Thinking => "Checking T3 Code"
         .Failed => "Error"
     }
 }
@@ -159,7 +159,7 @@ pub fn Session.transcribed(mut s: Session, text: Option<str>) {
     if text is .Some(words) {
         s.begin(words)
     } else {
-        s.broke("No te he oído. Acércate al micrófono o comprueba que no está silenciado.")
+        s.broke("I didn't hear you. Move closer to the microphone or check that it isn't muted.")
     }
 }
 
@@ -167,11 +167,11 @@ pub fn Session.replied(mut s: Session, text: str) {
     if s.phase != .Thinking { return }
     let clean = text.trim()
     if clean.is_empty() {
-        s.broke("Claude no devolvió ninguna respuesta.")
+        s.broke("Claude returned an empty reply.")
         return
     }
     if clean.contains(NO_ACCESS) {
-        s.broke("Claude no puede usar el MCP de T3 Code. Autorízalo una vez con los pasos del README.")
+        s.broke("Claude can't use the T3 Code MCP server. Follow the README steps to authorize it once.")
         return
     }
     if s.history.len() >= HISTORY_LIMIT { s.history = s.history.slice(1, s.history.len()) }
@@ -245,7 +245,7 @@ priv fn Session.wish_once(mut s: Session, move wish: Wish) {
 priv fn Session.link_repo(mut s: Session) {
     let .Some(i) = s.trees.current() else { return }
     if !s.trees.repos[i].open_error.is_empty() {
-        s.notice = "No se puede vincular un repositorio con error"
+        s.notice = "Can't link an unreadable repository"
         return
     }
     s.linked = .Some(s.trees.repos[i].context())
@@ -325,12 +325,12 @@ pub fn Session.demo() -> Session {
         phase: .Answered
         history: [
             Turn {
-                user: "¿Cómo van los threads que dejé trabajando?"
-                answer: "Dos han terminado en verde: «Pulir Neon» y «Revisar dotfiles». «Widget de Blood» sigue con la verificación visual. Ninguno espera respuesta tuya."
+                user: "How are the threads I left running?"
+                answer: "Two finished with all checks passing: “Polish Neon” and “Review dotfiles”. “Blood widget” is still on its visual check. None of them is waiting for you."
             }
             Turn {
-                user: "Archiva los que ya han terminado."
-                answer: "Voy a archivar «Pulir Neon» y «Revisar dotfiles». «Widget de Blood» se queda abierto porque sigue trabajando. ¿Confirmas?"
+                user: "Archive the finished ones."
+                answer: "I'll archive “Polish Neon” and “Review dotfiles”. “Blood widget” stays open because it's still working. Confirm?"
             }
         ]
     }

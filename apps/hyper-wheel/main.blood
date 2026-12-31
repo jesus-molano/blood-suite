@@ -7,13 +7,13 @@ const FRAME_MS: u64 = 8
 const IDLE_MS: u64 = 250
 const PALETTE_CHECK_NS: u64 = 1_500_000_000
 const USAGE: str = """
-Uso: hyper-wheel [--window] [--toggle]
-     hyper-wheel --screenshot RUTA.png [FILTRO]
+Usage: hyper-wheel [--window] [--toggle]
+       hyper-wheel --screenshot PATH.png [FILTER]
 
-  --window      ventana normal en lugar de panel flotante
-  --toggle      cierra la rueda abierta; si no hay ninguna, abre una
-  --screenshot  guarda una captura sin abrir ventana ni lanzar nada
-  --help        muestra esta ayuda
+  --window      open a regular window instead of a floating panel
+  --toggle      close the wheel if it is open; otherwise open it
+  --screenshot  save a screenshot without opening a window or launching anything
+  --help        show this help
 """
 
 @derive(Eq, Show)
@@ -49,8 +49,8 @@ priv fn exe_path() -> str needs { std.sys.Fs } { std.sys.Fs.read_link("/proc/sel
 
 priv fn load_actions(path: str) -> Vec<Action> needs { std.sys.Fs } fails { BadConfig } {
     let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => fail BadConfig { reason: "no se puede leer" }
-        std.Malformed { .. } => fail BadConfig { reason: "no es UTF-8" }
+        std.sys.IoError { .. } => fail BadConfig { reason: "cannot read the file" }
+        std.Malformed { .. } => fail BadConfig { reason: "not valid UTF-8" }
     }
     parse_actions(text)?
 }
@@ -108,7 +108,7 @@ priv fn run_wheel(standard: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, s
     let theme = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
     let s = load(theme.poll() ?? cachy_kit.Palette {}) catch { BadConfig { reason } => return fail_with(reason) }
     let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, s.palette, ui.WaylandOptions {}, standard)
-    if !sh.is_open() { return fail_with("no se pudo abrir la ventana (Wayland o Vulkan no disponible)") }
+    if !sh.is_open() { return fail_with("cannot open the window (Wayland or Vulkan unavailable)") }
     defer sh.close()
     s.floating = sh.uses_layer_shell()
     let _ = noctalia_ui.load_fonts(mut sh)
@@ -139,8 +139,8 @@ priv fn run_wheel(standard: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, s
             // Launched before closing: a program that cannot start is reported on the wheel.
             s.notice = ""
             launch(s.actions[i].command) catch {
-                MissingApp { app } => { s.notice = "No se encuentra $app" }
-                std.sys.IoError { .. } => { s.notice = "No se pudo iniciar ${s.actions[i].command[0]}" }
+                MissingApp { app } => { s.notice = "Cannot find $app" }
+                std.sys.IoError { .. } => { s.notice = "Cannot start ${s.actions[i].command[0]}" }
             }
             if s.notice.is_empty() { break }
             w.invalidate()
@@ -154,7 +154,7 @@ priv fn run_wheel(standard: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, s
 priv fn run_single(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_wheel(standard) }
     let got = cachy_kit.acquire(rt_dir, APP, toggle) catch {
-        std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => return fail_with("no se pudo comprobar si ya está abierta")
+        std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => return fail_with("cannot check whether it is already open")
     }
     match got {
         .Owned(lock) => {
@@ -162,7 +162,7 @@ priv fn run_single(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui
             run_wheel(standard)
         }
         .ToggledOff => 0
-        .AlreadyRunning => fail_with("ya está abierta; usa --toggle para cerrarla")
+        .AlreadyRunning => fail_with("already open; use --toggle to close it")
     }
 }
 
@@ -171,11 +171,11 @@ priv fn run_screenshot(path: str, query: str) -> u8 needs { ui.WindowHost, std.s
     let theme = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
     let s = load(theme.poll() ?? cachy_kit.Palette {}) catch { BadConfig { reason } => return fail_with(reason) }
     let sh = noctalia_ui.open_headless(PANEL_W, PANEL_H, TITLE, s.palette)
-    if !sh.is_open() { return fail_with("no se pudo abrir la superficie GPU sin ventana") }
+    if !sh.is_open() { return fail_with("cannot open an offscreen GPU surface") }
     defer sh.close()
-    if !noctalia_ui.load_fonts(mut sh) { return fail_with("no se encontraron las fuentes del sistema") }
+    if !noctalia_ui.load_fonts(mut sh) { return fail_with("cannot find the system fonts") }
     s.icons = noctalia_ui.load_icons(mut sh)
-    if !s.icons { return fail_with("no se encontró JetBrainsMono Nerd Font") }
+    if !s.icons { return fail_with("cannot find JetBrainsMono Nerd Font") }
     let w = ui.Scene.open<Msg>(4096, PANEL_W, PANEL_H)
     w.prefer(.Instant)
     let _ = w.step_host_with(s, mut sh, draw)
@@ -185,7 +185,7 @@ priv fn run_screenshot(path: str, query: str) -> u8 needs { ui.WindowHost, std.s
     w.invalidate()
     let kind = w.step_host_with(s, mut sh, draw)
     let _ = sh.present_offscreen(mut w, kind, false)
-    if !sh.screenshot(path) { return fail_with("no se pudo guardar $path") }
+    if !sh.screenshot(path) { return fail_with("cannot save $path") }
     0
 }
 

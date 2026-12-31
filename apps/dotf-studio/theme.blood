@@ -208,7 +208,7 @@ pub fn Grade.label(g: Grade) -> str {
     match g {
         .Aaa => "AAA"
         .Aa => "AA"
-        .Low => "Bajo"
+        .Low => "Low"
     }
 }
 

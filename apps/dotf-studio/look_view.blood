@@ -61,11 +61,11 @@ priv fn theme_row(mut v: ui.View<Msg>, p: cachy_kit.Palette, ix: u64, item: Item
             if item.theme is .Some(t) {
                 if t.roles.is_light {
                     icon(mut v, "mode", noctalia_ui.ICON_SUN, 11.0, p.on_surface_variant)
-                    v.describe_label("Tema claro")
+                    v.describe_label("Light theme")
                 }
             }
             v.space()
-            if active { write(mut v, "active", "activa", 11.0, noctalia_ui.FACE_STRONG, p.on_surface) }
+            if active { write(mut v, "active", "active", 11.0, noctalia_ui.FACE_STRONG, p.on_surface) }
         }
         v.row("bottom", ui.Box { h: pt(14.0), gap: 8.0, align: .Center }) { mut v =>
             if item.theme is .Some(t) {
@@ -147,7 +147,7 @@ priv fn desktop_bar(mut v: ui.View<Msg>, clock: str, p: cachy_kit.Palette, look:
                 for i in 0..look.center.len() {
                     let text = match look.center[i] {
                         "clock" => clock.clone()
-                        "media" => "En pausa 1:42"
+                        "media" => "Paused 1:42"
                         "active_window" => "~/noctalia"
                         _ => continue
                     }
@@ -155,8 +155,8 @@ priv fn desktop_bar(mut v: ui.View<Msg>, clock: str, p: cachy_kit.Palette, look:
                 }
             }
             bar_group(mut v, look, p, "right", .End) { mut v =>
-                write(mut v, "cpu", "CPU 12 %", 10.5, face, p.secondary)
-                write(mut v, "vol", "Vol 64 %", 10.5, face, p.tertiary)
+                write(mut v, "cpu", "CPU 12%", 10.5, face, p.secondary)
+                write(mut v, "vol", "Vol 64%", 10.5, face, p.tertiary)
                 if look.end_clock { write(mut v, "clock", clock, 11.0, face, p.on_surface) }
             }
         }
@@ -186,15 +186,15 @@ priv fn mock_window(mut v: ui.View<Msg>, p: cachy_kit.Palette, look: BarLook) {
             write(mut v, "file", "bar-styles/catalog.tsv", 10.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
         }
         v.col("group", ui.Box {}) { mut v =>
-            setting(mut v, p, "in", "Separación interior", "${look.gaps_in} px")
-            setting(mut v, p, "out", "Separación exterior", "${look.gaps_out} px")
-            setting(mut v, p, "border", "Grosor del borde", "${look.border} px")
-            setting(mut v, p, "round", "Redondeo de esquinas", "${look.rounding} px")
-            setting(mut v, p, "blur", "Desenfoque de fondo", if look.blur { "Activado" } else { "Desactivado" })
+            setting(mut v, p, "in", "Inner gaps", "${look.gaps_in} px")
+            setting(mut v, p, "out", "Outer gaps", "${look.gaps_out} px")
+            setting(mut v, p, "border", "Border width", "${look.border} px")
+            setting(mut v, p, "round", "Corner rounding", "${look.rounding} px")
+            setting(mut v, p, "blur", "Background blur", if look.blur { "On" } else { "Off" })
         }
         v.spacer("push", .Fill, .Fill)
         v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-            let samples = [("on", "Acento", p.primary, p.on_primary, p.primary), ("off", "Variante", p.surface_variant, p.on_surface, p.outline), ("bad", "Error", p.surface, p.error, p.error)]
+            let samples = [("on", "Accent", p.primary, p.on_primary, p.primary), ("off", "Variant", p.surface_variant, p.on_surface, p.outline), ("bad", "Error", p.surface, p.error, p.error)]
             for one in samples {
                 let chip = v.style(paint(one.2, std.num.clamp(radius - 6.0, 2.0, 8.0)).with_border(1.0, ink(one.4)).with_pad_xy(12.0, 5.0))
                 v.row(one.0, ui.Box { w: .Hug, style: chip }) { mut v => write(mut v, "label", one.1, 11.5, noctalia_ui.FACE_STRONG, one.3) }
@@ -278,9 +278,9 @@ priv fn audit(mut v: ui.View<Msg>, chrome: cachy_kit.Palette, p: cachy_kit.Palet
     let line = wash(chrome.surface, chrome.outline, 0.7)
     let st = v.style(ui.Style { clip_children: true, ..ui.Style.plain().with_radius(6.0).with_border(1.0, line) })
     v.row("audit", ui.Box { h: pt(46.0), style: st }) { mut v =>
-        audit_patch(mut v, "text", "Texto sobre fondo", p.on_surface, p.surface)
-        audit_patch(mut v, "primary", "Texto sobre acento", p.on_primary, p.primary)
-        audit_patch(mut v, "muted", "Secundario sobre variante", p.on_surface_variant, p.surface_variant)
+        audit_patch(mut v, "text", "Text on background", p.on_surface, p.surface)
+        audit_patch(mut v, "primary", "Text on accent", p.on_primary, p.primary)
+        audit_patch(mut v, "muted", "Muted text on variant", p.on_surface_variant, p.surface_variant)
     }
 }
 
@@ -303,7 +303,7 @@ priv fn channel_slider(mut v: ui.View<Msg>, p: cachy_kit.Palette, name: str, val
     v.stack("slider", ui.Box { w: pt(width), h: pt(24.0) }) { mut v =>
         let owner = v.scope_id().child("action")
         v.button_box("action", "", .Fill, .Fill, clear_st, Msg.Look(.UseChannel(ch)))
-        v.describe_label("Canal $name del acento")
+        v.describe_label("Accent $name channel")
         v.describe_range(value, 0.0, 255.0, true, true)
         v.on_drag { ev =>
             if ev.kind is .Cancel { return .None }
@@ -358,7 +358,7 @@ priv fn hex_field(mut v: ui.View<Msg>, s: State) {
         focus_for: v.scope_id().child("hex")
     })
     v.field("hex", "#rrggbb", s.look.hex_text, ui.FieldSpec { w: pt(86.0), h: pt(26.0), style: st }) { move text => Msg.Look(.Hex(text)) }
-    v.describe_label("Acento en hexadecimal")
+    v.describe_label("Accent hex value")
     // The window binds the arrows to the theme list; typing must not switch it.
     v.on_key(.Up, ui.Mods {}, .Ignore)
     v.on_key(.Down, ui.Mods {}, .Ignore)
@@ -376,14 +376,14 @@ priv fn accent_panel(mut v: ui.View<Msg>, s: State, t: Theme, w: f32) {
     let term = t.terminal_or_fallback()
     v.col("accent", ui.Box { w: pt(w), gap: 5.0 }) { mut v =>
         v.row("head", ui.Box { gap: 8.0, align: .Center, h: pt(28.0) }) { mut v =>
-            write(mut v, "title", "Acento", 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            write(mut v, "title", "Accent", 13.5, noctalia_ui.FACE_TITLE, p.on_surface)
             let now_st = v.style(paint(s.look.accent, 6.0).with_border(1.0, ink(p.outline)))
             v.rect("now", ui.Box { w: pt(26.0), h: pt(26.0), style: now_st })
             hex_field(mut v, s)
-            button(mut v, p, "copy", "Copiar", .Fixed(82.0), 26.0, .Plain, s.look.is_hex_valid(), .Do(.CopyAccent), noctalia_ui.ICON_COPY)
-            if s.look.has_hex_error() { write(mut v, "error", "Usa #rrggbb", 11.5, noctalia_ui.FACE_BODY, p.error) }
+            button(mut v, p, "copy", "Copy", .Fixed(82.0), 26.0, .Plain, s.look.is_hex_valid(), .Do(.CopyAccent), noctalia_ui.ICON_COPY)
+            if s.look.has_hex_error() { write(mut v, "error", "Use #rrggbb", 11.5, noctalia_ui.FACE_BODY, p.error) }
             v.space()
-            button(mut v, p, "reset", "Restaurar", .Fixed(100.0), 26.0, .Plain, s.look.is_tuned() || !s.look.is_hex_valid(), .Look(.Reset), noctalia_ui.ICON_DISCARD)
+            button(mut v, p, "reset", "Restore accent", .Fixed(128.0), 26.0, .Plain, s.look.is_tuned() || !s.look.is_hex_valid(), .Look(.Reset), noctalia_ui.ICON_DISCARD)
         }
         channel_row(mut v, s, "R", .Red, term.normal[1], track_w)
         channel_row(mut v, s, "G", .Green, term.normal[2], track_w)
@@ -396,18 +396,18 @@ priv fn action_panel(mut v: ui.View<Msg>, s: State) {
     let p = s.palette
     let adopts = s.look.can_adopt()
     let applies = s.look.can_apply() && !s.run.active
-    let label = if s.look.busy { "Aplicando…" } else if s.look.is_selected_active() { "Ya activa" } else { "Aplicar tema" }
+    let label = if s.look.busy { "Applying…" } else if s.look.is_selected_active() { "Already active" } else { "Apply appearance" }
     v.col("actions", ui.Box { w: pt(ACTIONS_W), gap: 7.0 }) { mut v =>
-        button(mut v, p, "adopt", "Adoptar en dotfiles", .Fill, 34.0, if adopts { .Primary } else { .Plain }, adopts && !s.run.active, .Do(.AdoptAccent), noctalia_ui.ICON_ARROW_LEFT)
+        button(mut v, p, "adopt", "Adopt to dotfiles", .Fill, 34.0, if adopts { .Primary } else { .Plain }, adopts && !s.run.active, .Do(.AdoptAccent), noctalia_ui.ICON_ARROW_LEFT)
         button(mut v, p, "apply", label, .Fill, 34.0, if applies && !adopts { .Primary } else { .Plain }, applies, .Do(.Apply), noctalia_ui.ICON_CHECK)
         let st = v.style(ui.Style { radius: 4.0, focus_for: v.scope_id().child("keep_bar") })
         v.row("keep_bar", ui.Box { h: pt(24.0), gap: 9.0, align: .Center, style: st }) { mut v =>
             v.on_click(Msg.Look(.KeepBar))
             own_press(mut v, .Look(.KeepBar))
-            v.describe_label("Conservar la barra al aplicar")
+            v.describe_label("Keep current bar")
             v.describe_switch(s.look.keep_bar)
             tick_box(mut v, p, "tick", if s.look.keep_bar { .On } else { .Off })
-            write(mut v, "label", "Conservar la barra al aplicar", 12.0, noctalia_ui.FACE_BODY, p.on_surface)
+            write(mut v, "label", "Keep current bar", 12.0, noctalia_ui.FACE_BODY, p.on_surface)
         }
     }
 }
@@ -424,16 +424,16 @@ fn look_tab(mut v: ui.View<Msg>, s: State) {
         divider(mut v, p, "split")
         v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
             let .Some(item) = s.look.current() else {
-                write(mut v, "empty", "No se pudo leer ninguna apariencia de ~/.config/noctalia/appearances/catalog.tsv.", 13.0, noctalia_ui.FACE_BODY, p.error)
+                write(mut v, "empty", "No appearances could be read from ~/.config/noctalia/appearances/catalog.tsv.", 13.0, noctalia_ui.FACE_BODY, p.error)
                 return
             }
             let .Some(t) = s.look.live_theme() else {
-                write(mut v, "broken", "${item.info.palette_name}.json falta o no es válida para el modo ${item.info.mode}.", 13.0, noctalia_ui.FACE_BODY, p.error)
+                write(mut v, "broken", "${item.info.palette_name}.json is missing or not valid for ${item.info.mode} mode.", 13.0, noctalia_ui.FACE_BODY, p.error)
                 return
             }
             v.row("head", ui.Box { h: pt(24.0), gap: 10.0, align: .Center }) { mut v =>
                 write(mut v, "title", item.info.label, 17.0, noctalia_ui.FACE_TITLE, p.on_surface)
-                write(mut v, "sub", if item.bar.is_some() { "Vista previa con la barra ${item.info.bar_style}" } else { "La barra ${item.info.bar_style} no se puede leer" }, 12.0, noctalia_ui.FACE_BODY, if item.bar.is_some() { p.on_surface_variant } else { p.error })
+                write(mut v, "sub", if item.bar.is_some() { "Preview with the ${item.info.bar_style} bar" } else { "The ${item.info.bar_style} bar could not be read" }, 12.0, noctalia_ui.FACE_BODY, if item.bar.is_some() { p.on_surface_variant } else { p.error })
                 v.space()
                 let r = t.roles
                 proof_strip(mut v, "roles", [r.primary, r.secondary, r.tertiary, r.error, r.surface, r.surface_variant, r.hover, r.outline, r.on_surface_variant, r.on_surface], 18.0, 14.0, wash(p.surface, p.outline, 0.7))

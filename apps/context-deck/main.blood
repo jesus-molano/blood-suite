@@ -7,17 +7,17 @@ const IDLE_MS: u64 = 100
 /// How often `active-palette.json` is polled for live Noctalia theme changes.
 const PALETTE_POLL_NS: u64 = 1_500_000_000
 const HELP_TEXT: str = """
-    context-deck — mesa flotante de contexto (capturas, recortes y nota) para clientes de IA
+    context-deck — floating context deck (screenshots, snippets, and note) for AI clients
 
-    Uso:
-      context-deck [OPCIONES]
+    Usage:
+      context-deck [OPTIONS]
 
-    Opciones:
-      --window                   Abrir como ventana estándar en lugar de layer-shell
-      --toggle                   Cerrar la instancia en ejecución si ya hay una abierta
-      --screenshot RUTA.png      Renderizar el panel con datos de muestra (Retina 2x) y salir
-      --screenshot-empty RUTA    Renderizar el panel vacío (Retina 2x) y salir
-      -h, --help                 Mostrar esta ayuda y salir
+    Options:
+      --window                   Open as a standard window instead of layer-shell
+      --toggle                   Close the running instance if one is already open
+      --screenshot PATH.png      Render the panel with sample data (Retina 2x) and exit
+      --screenshot-empty PATH    Render the empty panel (Retina 2x) and exit
+      -h, --help                 Show this help and exit
     """
 
 @derive(Eq, Show)
@@ -54,10 +54,10 @@ pub fn parse_cli(args: [str]) -> CliArgs fails { BadCliArg } {
             }
             "--screenshot" => {
                 if out.screenshot_path.is_some() {
-                    fail BadCliArg { msg: "Solo se puede indicar una opción de captura de pantalla" }
+                    fail BadCliArg { msg: "Only one screenshot option may be specified" }
                 }
                 if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    fail BadCliArg { msg: "Falta la ruta PNG tras --screenshot" }
+                    fail BadCliArg { msg: "Missing PNG path after --screenshot" }
                 }
                 out.screenshot_path = .Some(args[i + 1].clone())
                 out.screenshot_empty = false
@@ -65,16 +65,16 @@ pub fn parse_cli(args: [str]) -> CliArgs fails { BadCliArg } {
             }
             "--screenshot-empty" => {
                 if out.screenshot_path.is_some() {
-                    fail BadCliArg { msg: "Solo se puede indicar una opción de captura de pantalla" }
+                    fail BadCliArg { msg: "Only one screenshot option may be specified" }
                 }
                 if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    fail BadCliArg { msg: "Falta la ruta PNG tras --screenshot-empty" }
+                    fail BadCliArg { msg: "Missing PNG path after --screenshot-empty" }
                 }
                 out.screenshot_path = .Some(args[i + 1].clone())
                 out.screenshot_empty = true
                 i += 2
             }
-            _ => fail BadCliArg { msg: "Opción desconocida: $a" }
+            _ => fail BadCliArg { msg: "Unknown option: $a" }
         }
     }
     out
@@ -168,7 +168,7 @@ priv fn handle_wish(
                 s.say(s.shot_warning, true)
             } else {
                 let count = s.shots.len()
-                s.say(if count == 1 { "1 captura lista" } else { "$count capturas listas" }, false)
+                s.say(if count == 1 { "1 screenshot ready" } else { "$count screenshots ready" }, false)
             }
         }
         .PasteClipboard => {
@@ -178,19 +178,19 @@ priv fn handle_wish(
                         if !s.editing_note && s.nav_target is .None {
                             s.nav_target = .Some(.Snippet(0))
                         }
-                        s.say("Recorte añadido desde el portapapeles", false)
+                        s.say("Snippet added from clipboard", false)
                     } else {
-                        s.say("El portapapeles está vacío", true)
+                        s.say("Clipboard is empty", true)
                     }
                 }
                 .ImagePng => {
-                    s.say("El portapapeles contiene una imagen PNG; usa «Capturar región» o guárdala en Capturas", true)
+                    s.say("Clipboard contains a PNG image; use Capture region or save it to Screenshots", true)
                 }
                 .Empty => {
-                    s.say("El portapapeles está vacío", true)
+                    s.say("Clipboard is empty", true)
                 }
                 .Error => {
-                    s.say("No se pudo leer el portapapeles (wl-paste no respondió)", true)
+                    s.say("Could not read clipboard (wl-paste did not respond)", true)
                 }
             }
         }
@@ -199,15 +199,15 @@ priv fn handle_wish(
                 .Some(existing) => return (true, .Some(move existing))
                 .None => {
                     let .Some(bin) = s.capture_context_bin else {
-                        s.say("capture-context no está instalado", true)
+                        s.say("capture-context is not installed", true)
                         return (true, .None)
                     }
                     if spawn_capture_context(bin) is .Some(child) {
                         s.capturing = true
-                        s.say("Selecciona una región para capturar…", false)
+                        s.say("Select a region to capture…", false)
                         return (true, .Some(move child))
                     } else {
-                        s.say("No se pudo iniciar capture-context", true)
+                        s.say("Could not launch capture-context", true)
                         return (true, .None)
                     }
                 }
@@ -215,26 +215,26 @@ priv fn handle_wish(
         }
         .ClearDraft => {
             delete_draft_file(draft_file) catch {
-                std.sys.IoError { .. } => s.say("No se pudo borrar el borrador guardado", true)
+                std.sys.IoError { .. } => s.say("Could not delete saved draft", true)
             }
         }
         .SendTo(ix) => {
             if ix >= CLIENT_IDS.len() { return (true, move capture_child) }
             let md = build_markdown(s)
             if md.is_empty() {
-                s.say("Selecciona al menos una pieza o escribe una nota", true)
+                s.say("Select at least one item or write a note", true)
                 return (true, move capture_child)
             }
             let copied = write_clipboard(sh, md)
             if !copied {
-                s.say("No se pudo copiar al portapapeles", true)
+                s.say("Could not copy to clipboard", true)
                 return (true, move capture_child)
             }
             s.last_sent_client = .Some(ix)
             match focus_ai_client(home, CLIENT_IDS[ix]) {
-                .Focused => s.say("Copiado y abierto en ${CLIENT_LABELS[ix]}", false)
-                .Focusing => s.say("Copiado; intentando enfocar ${CLIENT_LABELS[ix]}…", false)
-                .Failed(reason) => s.say("Copiado, pero ${CLIENT_LABELS[ix]} falló ($reason)", true)
+                .Focused => s.say("Copied and opened in ${CLIENT_LABELS[ix]}", false)
+                .Focusing => s.say("Copied; focusing ${CLIENT_LABELS[ix]}…", false)
+                .Failed(reason) => s.say("Copied, but ${CLIENT_LABELS[ix]} failed ($reason)", true)
             }
         }
     }
@@ -252,7 +252,7 @@ priv fn poll_capture_child(
         std.sys.IoError { .. } => {
             child.abort()
             s.capturing = false
-            s.say("Error esperando a capture-context", true)
+            s.say("Error waiting for capture-context", true)
             return (true, .None)
         }
     }
@@ -264,28 +264,28 @@ priv fn poll_capture_child(
             let now_ns = std.time.wall_ns()
             let added = reload_screenshots(mut sh, mut s, dir, now_ns, .None, true, true)
             if added > 0 {
-                s.say("Captura añadida y seleccionada", false)
+                s.say("Screenshot added and selected", false)
             } else {
-                s.say("Captura cancelada", false)
+                s.say("Capture canceled", false)
             }
             (true, .None)
         }
         .Some(std.sys.Exit.Code { code }) => {
             let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Code { code } }
             s.capturing = false
-            s.say("capture-context falló (código $code)", true)
+            s.say("capture-context failed (exit code $code)", true)
             (true, .None)
         }
         .Some(std.sys.Exit.Signal { number }) => {
             let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Signal { number } }
             s.capturing = false
-            s.say("capture-context terminó por señal $number", true)
+            s.say("capture-context terminated by signal $number", true)
             (true, .None)
         }
         .Some(std.sys.Exit.Unknown) => {
             let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
             s.capturing = false
-            s.say("capture-context terminó con estado desconocido", true)
+            s.say("capture-context exited with unknown status", true)
             (true, .None)
         }
     }
@@ -304,7 +304,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
     if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let acq = cachy_kit.acquire(rt_dir, "context-deck", toggle) catch {
             std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
-                return fail_with("no se pudo adquirir el bloqueo de instancia")
+                return fail_with("could not acquire instance lock")
             }
         }
         match acq {
@@ -329,7 +329,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
         ui.WaylandOptions { layer: .Some(.Top), top: .Some(48), right: .Some(18), keyboard: .Exclusive },
         standard,
     )
-    if !sh.is_open() { return fail_with("no se pudo abrir la ventana (Wayland o Vulkan no disponible)") }
+    if !sh.is_open() { return fail_with("could not open window (Wayland or Vulkan unavailable)") }
     defer sh.close()
     let _ = noctalia_ui.load_fonts(mut sh)
     let _ = noctalia_ui.load_icons(mut sh)
@@ -346,7 +346,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
 
     if load_draft_file(draft_file) is .Some(draft) {
         if s.apply_draft(draft) {
-            s.say("Borrador restaurado", false)
+            s.say("Draft restored", false)
         }
     }
 
@@ -405,7 +405,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
 
     // Persist non-empty draft on close (`Esc` or WM close) with `0600` permissions so work is never lost.
     save_draft_file(draft_file, s.to_draft()) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("context-deck: no se pudo guardar el borrador")
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("context-deck: could not save draft")
     }
     cleanup_capture_child(move capture_child)
     release_shots(mut sh, std.mem.take(mut s.shots))
@@ -418,9 +418,9 @@ priv fn run_screenshot(path: str, empty_demo: bool) -> u8 needs { ui.WindowHost,
     let home = env_or_empty("HOME")
     let (palette, _, _) = load_initial_palette()
     let sh = noctalia_ui.open_headless(PANEL_W, PANEL_H, TITLE, palette)
-    if !sh.is_open() { return fail_with("no se pudo abrir la superficie GPU sin ventana") }
+    if !sh.is_open() { return fail_with("could not open headless GPU surface") }
     defer sh.close()
-    if !noctalia_ui.load_fonts(mut sh) { return fail_with("no se encontró ninguna fuente del sistema") }
+    if !noctalia_ui.load_fonts(mut sh) { return fail_with("no system font found") }
     let _ = noctalia_ui.load_icons(mut sh)
 
     let now_ns = std.time.wall_ns()
@@ -433,8 +433,8 @@ priv fn run_screenshot(path: str, empty_demo: bool) -> u8 needs { ui.WindowHost,
     let demo_select: Option<u64> = if empty_demo { .None } else { .Some(1) }
     let _ = reload_screenshots(mut sh, mut s, screenshots_dir(home), now_ns, demo_select, false, false)
     if !empty_demo {
-        s.note = "Revisa el contraste en modo claro y el foco inicial de la nota."
-        let _ = s.add_snippet("hyprctl clients -j | jq '.[] | {class, workspace: .workspace.name}'\n# T3 Code en special:ai · Noctalia sincronizado")
+        s.note = "Check light-mode contrast and initial focus on the note field."
+        let _ = s.add_snippet("hyprctl clients -j | jq '.[] | {class, workspace: .workspace.name}'\n# T3 Code in special:ai · Noctalia synced")
     }
 
     let w = ui.Scene.new<Msg>(PANEL_W, PANEL_H)
@@ -445,7 +445,7 @@ priv fn run_screenshot(path: str, empty_demo: bool) -> u8 needs { ui.WindowHost,
     let _ = sh.present_offscreen(mut w, kind, false)
     let ok = sh.screenshot(path)
     release_shots(mut sh, std.mem.take(mut s.shots))
-    if !ok { return fail_with("no se pudo guardar $path") }
+    if !ok { return fail_with("could not save $path") }
     0
 }
 

@@ -16,7 +16,7 @@ pub struct CliError {
     pub message: str
 }
 
-/// Parses CLI arguments (`--window`, `--toggle`, `--screenshot PATH [snippets|transformar]`, `--help`).
+/// Parses CLI arguments (`--window`, `--toggle`, `--screenshot PATH [snippets|transform]`, `--help`).
 pub fn parse_cli(args: [str]) -> CliMode fails { CliError } {
     let standard = false
     let toggle = false
@@ -29,30 +29,31 @@ pub fn parse_cli(args: [str]) -> CliMode fails { CliError } {
             "--toggle" => toggle = true
             "--screenshot" => {
                 if i + 1 >= args.len {
-                    fail CliError { message: "Falta la ruta PNG tras --screenshot" }
+                    fail CliError { message: "Missing PNG path after --screenshot" }
                 }
                 let path = args[i + 1].clone()
                 if path.is_empty() || path.starts_with("-") {
-                    fail CliError { message: "Ruta PNG inválida tras --screenshot" }
+                    fail CliError { message: "Invalid PNG path after --screenshot" }
                 }
                 let tab: Tab = .Transform
                 if i + 2 < args.len {
                     let which = args[i + 2]
                     match which {
                         "snippets" => tab = .Snippets
-                        "transformar" | "transform" => tab = .Transform
-                        _ => fail CliError { message: "Pestaña desconocida para --screenshot: $which (usa snippets o transformar)" }
+                        // `transformar` stays accepted so existing scripts keep working.
+                        "transform" | "transformar" => tab = .Transform
+                        _ => fail CliError { message: "Unknown tab for --screenshot: $which (use snippets or transform)" }
                     }
                     i += 3
                 } else {
                     i += 2
                 }
                 if i < args.len {
-                    fail CliError { message: "Argumento inesperado: ${args[i]}" }
+                    fail CliError { message: "Unexpected argument: ${args[i]}" }
                 }
                 return .Screenshot { path, tab }
             }
-            _ => fail CliError { message: "Opción desconocida: $a" }
+            _ => fail CliError { message: "Unknown option: $a" }
         }
         i += 1
     }
@@ -60,7 +61,7 @@ pub fn parse_cli(args: [str]) -> CliMode fails { CliError } {
 }
 
 priv fn help_text() -> str {
-    "clip-vault — snippets permanentes y transformador en vivo del portapapeles\n\nUso:\n  clip-vault [--window] [--toggle]\n  clip-vault --screenshot RUTA.png [snippets|transformar]\n  clip-vault --help\n\nOpciones:\n  --window      Abre ventana normal en lugar de panel layer-shell\n  --toggle      Cierra la instancia activa si ya está abierta\n  --screenshot  Renderiza una captura sin ventana usando datos simulados\n  --help, -h    Muestra esta ayuda\n\nAtajos:\n  1 / 2         Cambiar entre Snippets y Transformar\n  /             Enfocar búsqueda de snippets (Ctrl+J/K o Ctrl+N/P mueven)\n  j / k         Mover selección (d/u salto, g/G inicio/fin)\n  Enter         Copiar resultado con wl-copy --sensitive y cerrar\n  y             Copiar sin cerrar\n  x             Compartir vía local-share clipboard (sin bloquear)\n  r             Releer portapapeles en Transformar\n  Esc / q       Limpiar filtro, salir de búsqueda o cerrar\n"
+    "clip-vault — permanent snippets and live clipboard transforms\n\nUsage:\n  clip-vault [--window] [--toggle]\n  clip-vault --screenshot PATH.png [snippets|transform]\n  clip-vault --help\n\nOptions:\n  --window      Open a regular window instead of a layer-shell panel\n  --toggle      Close the running instance if one is already open\n  --screenshot  Render a windowless screenshot using sample data\n  --help, -h    Show this help\n\nShortcuts:\n  1 / 2         Switch between Snippets and Transform\n  /             Focus snippet search (Ctrl+J/K or Ctrl+N/P to move)\n  j / k         Move selection (d/u to jump, g/G for first/last)\n  Enter         Copy the result with wl-copy --sensitive and close\n  y             Copy without closing\n  x             Share via local-share clipboard (non-blocking)\n  r             Reload the clipboard in Transform\n  Esc           Clear the filter, leave search, or close\n  q             Close (outside search)\n"
 }
 
 priv fn load_initial_palette() -> (cachy_kit.Palette, Option<cachy_kit.ThemeWatch>) needs { std.sys.Env, std.sys.Fs } {
@@ -74,7 +75,7 @@ priv fn run_screenshot(path: str, tab: Tab) -> u8 needs { std.sys.Env, std.sys.F
     let (palette, _) = load_initial_palette()
     let sh = noctalia_ui.open_headless(WIN_W, WIN_H, APP_TITLE, palette)
     if !sh.is_open() {
-        std.sys.Stdio.eprintln("clip-vault: no se pudo abrir superficie headless")
+        std.sys.Stdio.eprintln("clip-vault: could not open a headless surface")
         return 2
     }
     defer sh.close()
@@ -85,7 +86,7 @@ priv fn run_screenshot(path: str, tab: Tab) -> u8 needs { std.sys.Env, std.sys.F
     let kind = w.step_host_with(state, mut sh, draw)
     let _ = sh.present_offscreen(mut w, kind, false)
     if !sh.screenshot(path) {
-        std.sys.Stdio.eprintln("clip-vault: no se pudo guardar la captura en $path")
+        std.sys.Stdio.eprintln("clip-vault: could not save the screenshot to $path")
         return 1
     }
     0
@@ -102,9 +103,9 @@ priv fn drain_actions(mut state: AppState, mut sh: ui.Window, mut w: ui.Scene<Ms
             }
             .CopyStay { text, label } => {
                 if copy_clipboard_live(text, true, sh) {
-                    let _ = state.show_toast("Copiado: ${truncate_chars(label, 28)}", false)
+                    let _ = state.show_toast("Copied: ${truncate_chars(label, 28)}", false)
                 } else {
-                    let _ = state.show_toast("No se pudo copiar al portapapeles", true)
+                    let _ = state.show_toast("Could not copy to clipboard", true)
                 }
                 w.invalidate()
             }
@@ -113,7 +114,7 @@ priv fn drain_actions(mut state: AppState, mut sh: ui.Window, mut w: ui.Scene<Ms
                 if shared is .Err(SysError { message }) {
                     let _ = state.show_toast(message, true)
                 } else {
-                    let _ = state.show_toast("Enviado vía local-share", false)
+                    let _ = state.show_toast("Sent to local-share", false)
                 }
                 w.invalidate()
             }
@@ -138,7 +139,7 @@ priv fn run_live(standard: bool, toggle: bool) -> u8
     if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let acq = cachy_kit.acquire(rt_dir, APP_NAME, toggle) catch {
             std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
-                std.sys.Stdio.eprintln("clip-vault: aviso, no se pudo crear bloqueo de instancia única")
+                std.sys.Stdio.eprintln("clip-vault: warning: could not create the single-instance lock")
                 cachy_kit.Acquire.AlreadyRunning
             }
         }
@@ -159,7 +160,7 @@ priv fn run_live(standard: bool, toggle: bool) -> u8
     }
     let sh = noctalia_ui.open_overlay(WIN_W, WIN_H, APP_TITLE, palette, opts, standard)
     if !sh.is_open() {
-        std.sys.Stdio.eprintln("clip-vault: no se pudo abrir la ventana")
+        std.sys.Stdio.eprintln("clip-vault: could not open the window")
         return 2
     }
     defer sh.close()

@@ -28,7 +28,7 @@ test "a theme reads only its own mode and its terminal" {
     let light = parse_theme(doc, "light")?
     assert light.roles.is_light && light.roles.primary == 0x5ed3e6
     assert light.terminal.is_none() && light.terminal_or_fallback().cursor == 0x5ed3e6
-    for bad in ["no es json", "{}", doc.replace("#ff4f00", "naranja")] {
+    for bad in ["not json", "{}", doc.replace("#ff4f00", "orange")] {
         let got: Option<Theme> = try parse_theme(bad, "dark")
         assert got.is_none()
     }
@@ -80,7 +80,7 @@ test "adopting keeps other edits waiting in the checkout, and going back restore
 
 test "a failed script is reported by its last line, kept short" {
     assert failure_reason("ruido\nappearance-switch: invalid appearance ID: x\n\n", "f") == "invalid appearance ID: x"
-    assert failure_reason(" \n", "terminó con código 3") == "terminó con código 3"
+    assert failure_reason(" \n", "exited with code 3") == "exited with code 3"
     assert failure_reason(std.text.join(Vec.filled(100, "ñu"), ""), "f").len() <= 143
 }
 
@@ -209,7 +209,7 @@ test "y, e, c and Enter act on the theme and never start a dotfiles plan" {
     d.hit('e')
     assert d.s.errand.is_none()
     d.hit('c')
-    assert d.s.run.active && d.s.run.title == "Comprobación" && d.s.look.keep_bar
+    assert d.s.run.active && d.s.run.title == "Simulation" && d.s.look.keep_bar
 }
 
 test "chords of Hyprland and Zellij do nothing" {
@@ -245,7 +245,7 @@ priv fn seed_home(home: str) -> Places needs { std.sys.Fs, std.sys.Process } fai
     at
 }
 
-test "adopting an accent shows it at once in Centro and Diff, ready to publish" {
+test "adopting an accent shows it at once in Home and Diff, ready to publish" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("dotf-studio-adopt")?
         defer tmp.close_quiet()
@@ -276,7 +276,7 @@ test "adopting an accent shows it at once in Centro and Diff, ready to publish" 
         // Only the checkout is written: the desktop keeps its palette until chezmoi applies it.
         assert std.sys.Fs.read_text(std.path.join(at.config, "noctalia/palettes/ProjectAtlas.json"))? == document("#5ed3e6")
         assert !std.sys.Fs.exists(at.state)?
-        assert !d.s.look.failed && !d.s.look.can_adopt() && edit_state(d.s.look.items[0]) == "en dotfiles"
+        assert !d.s.look.failed && !d.s.look.can_adopt() && edit_state(d.s.look.items[0]) == "in dotfiles"
 
         // No new snapshot was read: the same window already has the file, its diff and its commit.
         assert d.s.repo.files.len() == 1 && d.s.repo.files[0].path == rel
@@ -318,9 +318,9 @@ test "adopting refuses a broken palette, an unfinished color and a running plan"
         assert s.look.failed && s.writes == 0
         assert std.sys.Fs.read_text(path)? == document("#5ed3e6")
         s.run.active = false
-        std.sys.write_text(path, "a medio escribir")?
+        std.sys.write_text(path, "half written")?
         adopt_accent(mut s)
-        assert s.look.failed && std.sys.Fs.read_text(path)? == "a medio escribir"
+        assert s.look.failed && std.sys.Fs.read_text(path)? == "half written"
     }
 }
 
@@ -353,7 +353,7 @@ test "items read again keep the edit, and a pending export is still announced" {
         assert look_stamp(at) != before
         look.refresh(load_items(at))
         assert look.selected == 2 && look.accent == 0x102030 && look.is_tuned()
-        assert edit_state(look.items[0]) == "pendiente"
+        assert edit_state(look.items[0]) == "pending"
         assert scan_palettes(at.pending, at.root).len() == 1
         // Deployed by an update: the edit is done.
         std.sys.write_text(std.path.join(at.config, "noctalia/palettes/Jade.json"), document("#102030"))?
@@ -373,7 +373,7 @@ test "only another theme can be applied, one at a time" {
     d.s.look.begin_apply()
     assert !d.s.look.can_apply() && !d.s.can_ask(.Update)
     d.s.look.finish_apply("invalid appearance ID")
-    assert d.s.look.failed && d.s.look.note == "No se aplicó atlas: invalid appearance ID"
+    assert d.s.look.failed && d.s.look.note == "Could not apply atlas: invalid appearance ID"
     assert apply_command("x", "atlas", false).args == ["apply", "atlas"]
     assert apply_command("x", "atlas", true).args == ["--keep-bar-style", "apply", "atlas"]
 }
@@ -402,7 +402,7 @@ test "a script is polled without blocking and reports its stderr" {
         let (polls, reason) = run_job("sleep 0.2")?
         assert reason == "" && polls > 2
         assert run_job("echo 'appearance-switch: could not apply' >&2; exit 3")?.1 == "could not apply"
-        assert run_job("exit 7")?.1 == "terminó con código 7"
+        assert run_job("exit 7")?.1 == "exited with code 7"
     }
 }
 

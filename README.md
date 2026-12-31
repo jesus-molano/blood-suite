@@ -1,47 +1,59 @@
 # blood-suite
 
-Programas de escritorio escritos en [Blood](https://github.com/anomalyco/blood) para CachyOS,
-Hyprland y Noctalia, en un único workspace con dos paquetes compartidos.
+Desktop programs written in [Blood](https://github.com/anomalyco/blood) for CachyOS, Hyprland, and
+Noctalia, organized in a single workspace with two shared packages.
 
 ```text
 blood-suite/
 ├── workspace.blood      toolchain: "0.0.28", members: ["pkg/*", "apps/*"]
 ├── package.lock
 ├── pkg/
-│   ├── cachy_kit/       sin interfaz: vale para GUI, TUI y CLI
-│   └── noctalia_ui/     lo común de las ventanas
-└── apps/                Etapa 2
+│   ├── cachy_kit/       headless helpers for GUI, TUI, and CLI
+│   └── noctalia_ui/     shared window, font, icon, and keybinding helpers
+└── apps/
+    ├── agent-hub/       voice, T3 threads, and Git worktrees/diffs
+    ├── dotf-studio/     dotfiles hub and Noctalia appearance studio
+    ├── cachy-cockpit/   AI quotas, desktop mode, scanout, audio, and local ports
+    ├── keybind-hud/     searchable and runnable keybind HUD
+    ├── context-deck/    screenshot and snippet light table for AI prompts
+    ├── blood-type/      ANSI US, code, Vim, and Spanish typing trainer
+    ├── clip-vault/      permanent snippets and live clipboard transforms
+    ├── desk-pad/        persistent floating scratchpad and exact calculator
+    └── hyper-wheel/     transparent Wayland radial launcher for the 8 apps above
 ```
 
-## Paquetes
+## Shared packages
 
-**`cachy_kit`** (depende de `color`)
+**`cachy_kit`** (depends on `color`)
 
-- `palette.blood`: `Palette`, `parse_active_palette`, `is_light_surface`, `blend_rgb` y `ThemeWatch`,
-  que sigue `active-palette.json` y conserva la última paleta válida. La reserva es Meridian Islands.
+- `palette.blood`: `Palette`, `parse_active_palette`, `is_light_surface`, `blend_rgb`, and
+  `ThemeWatch`, which tracks `active-palette.json` and keeps the last valid palette. Fallback is
+  `MeridianIslands`.
 - `paths.blood`: `state_dir`, `config_dir`, `runtime_dir`, `active_palette_path`,
-  `pending_palettes_dir`, `is_executable`, `find_app` y `resolve_helper`.
-- `single.blood`: `acquire` e `InstanceLock.release`, para una sola instancia y `--toggle`.
+  `pending_palettes_dir`, `is_executable`, `find_app`, and `resolve_helper`.
+- `single.blood`: `acquire` and `InstanceLock.release`, for single-instance locking and `--toggle`.
 
-**`noctalia_ui`** (depende de `cachy_kit`, `ui`, `ui.tokens` y `color`)
+**`noctalia_ui`** (depends on `cachy_kit`, `ui`, `ui.tokens`, and `color`)
 
-- `fonts.blood`: ranuras `FACE_*`, `load_fonts`, `load_icons` y los iconos `ICON_*`.
-- `keys.blood`: `bind_ctrl`, `bind_ctrl_shift` y `bind_slash`.
-- `panel.blood`: `window_theme`, `open_overlay` y `open_headless`.
+- `fonts.blood`: `FACE_*` slots, `load_fonts`, `load_icons`, and `ICON_*` constants.
+- `keys.blood`: `bind_ctrl`, `bind_ctrl_shift`, and `bind_slash`.
+- `panel.blood`: `window_theme`, `open_overlay`, and `open_headless`.
 
-## Comprobar
+## Check and build
 
 ```sh
 blood check && blood test && blood lint
+blood build <package>.main -o apps/<app>/<app>
 ```
 
-`workspace.blood` fija el compilador `0.0.28`; `blood` cambia solo a esa versión si está instalada.
+`workspace.blood` pins compiler `0.0.28`; `blood` switches to that version automatically when it is
+installed. Compiled binaries and `*.png` captures are ignored by Git.
 
-## Instancia única
+## Single instance
 
 ```blood
 let .Some(base) = cachy_kit.runtime_dir() else { return 1 }
-match cachy_kit.acquire(base, "mi-app", toggle)? {
+match cachy_kit.acquire(base, "my-app", toggle)? {
     .Owned(lock) => {
         defer lock.release()
         run()
@@ -50,22 +62,22 @@ match cachy_kit.acquire(base, "mi-app", toggle)? {
 }
 ```
 
-El bloqueo es `blood-suite-<app>.pid`, con el PID y su hora de inicio. Al retirar uno caducado se crea
-además `blood-suite-<app>.pid.guard`, un archivo vacío que se queda ahí a propósito: evita que dos
-lanzamientos simultáneos se borren el bloqueo entre sí.
+The lock file is `blood-suite-<app>.pid`, containing the PID and its start time. When reclaiming a
+stale lock, `acquire` also creates `blood-suite-<app>.pid.guard`, an empty file left in place on
+purpose so two concurrent launches cannot delete each other's lock.
 
-## Añadir una app (Etapa 2)
+## Adding an app
 
-`members` ya incluye `"apps/*"`, y Blood 0.0.28 admite que no haya ninguna, así que basta con crear la
-carpeta:
+`members` already includes `"apps/*"`, so creating a folder is enough:
 
-1. `apps/<app>/package.blood`, sin `toolchain` ni `grants`, que solo valen en `workspace.blood`:
+1. Create `apps/<app>/package.blood`, without `toolchain` or `grants` (those belong only in
+   `workspace.blood`):
 
    ```blood
    Package {
-       name: "mi_app"
+       name: "my_app"
        version: "0.1.0"
-       entry: "mi_app.main"
+       entry: "my_app.main"
        deps: [
            Dep { name: "cachy_kit" }
            Dep { name: "noctalia_ui" }
@@ -74,8 +86,8 @@ carpeta:
    }
    ```
 
-2. Si una dependencia trae permisos transitivos (`git`, por ejemplo), `blood pkg lock` muestra los
-   `Grant` exactos. Van en `workspace.blood`, y solo cuando un miembro los use: Blood rechaza los
-   sobrantes.
-3. `blood pkg lock`, `blood check`, `blood test`, `blood lint` y
-   `blood build mi_app.main -o apps/mi-app/mi-app`. El binario queda ignorado por Git.
+2. If a dependency requires transitive permissions (such as `git`), `blood pkg lock` prints the
+   exact `Grant` entries. Place them in `workspace.blood` only while a member uses them: Blood
+   rejects unused grants.
+3. Run `blood pkg lock`, `blood check`, `blood test`, `blood lint`, and
+   `blood build my_app.main -o apps/my-app/my-app`.

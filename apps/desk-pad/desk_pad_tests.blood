@@ -39,11 +39,19 @@ test "division by zero and unsafe exponents return clean errors without panic" {
 
     let rexp = eval_one("2 ^ 999")
     assert rexp.kind == .Error
-    assert rexp.display == "exponente"
+    assert rexp.display == "invalid exponent"
 
     let rfrac = eval_one("2 ^ 0.5")
     assert rfrac.kind == .Error
-    assert rfrac.display == "exponente"
+    assert rfrac.display == "invalid exponent"
+
+    let huge = eval_one("0x11112222333344445")
+    assert huge.kind == .Error
+    assert huge.display == "overflow"
+
+    let frac_hex = eval_one("hex(1.5)")
+    assert frac_hex.kind == .Error
+    assert frac_hex.display == "integer required"
 }
 
 // --- Percentages (ES & EN) ---
@@ -59,8 +67,8 @@ test "percentages work in Spanish and English forms" {
 
 test "variables, ans/prev, and sum/suma thread across lines accurately" {
     let sheet = eval_sheet([
-        "precio = 49.90"
-        "total = precio * 3"
+        "price = 49.90"
+        "total = price * 3"
         "total + 21%"
         "ans + 0.863"
         "prev * 2"
@@ -76,6 +84,30 @@ test "variables, ans/prev, and sum/suma thread across lines accurately" {
     assert sheet.rows[5].display == "926.737"
     assert sheet.rows[6].display == "926.737"
     assert sheet.total_text == "926.737"
+}
+
+test "English and Spanish formula keywords evaluate identically in any case" {
+    let pairs: Vec<(str, str)> = [
+        ("20% of 1450", "20% de 1450")
+        ("20% OF 1450", "20% DE 1450")
+        ("1024 MiB in GiB", "1024 MiB en GiB")
+        ("1024 MiB to GiB", "1024 MiB a GiB")
+        ("1920 px in rem", "1920 px en rem")
+        ("1.5 rem to px", "1.5 rem a px")
+        ("90m in h", "90m en h")
+        ("2h 30m to m", "2h 30m a m")
+        ("90m TO h", "90m A h")
+    ]
+    for (english, spanish) in pairs {
+        let en = eval_one(english)
+        assert en.kind == .Value
+        assert en == eval_one(spanish)
+    }
+
+    let sums = eval_sheet(["40", "2", "sum * 2", "suma"])
+    assert sums.rows[2].display == "84"
+    assert sums.rows[3].display == "126"
+    assert eval_sheet(["40", "2", "suma * 2", "sum"]) == sums
 }
 
 // --- Programming Bases & RGB Swatch ---
@@ -125,15 +157,15 @@ test "unix timestamp conversion outputs ISO UTC without overflow" {
 
     let oob = eval_one("ts 99999999999999")
     assert oob.kind == .Error
-    assert oob.display == "fuera de rango"
+    assert oob.display == "out of range"
 }
 
 // --- Notes & Comments ---
 
 test "comments and free-form notes stay calm without noisy errors" {
     let sheet = eval_sheet([
-        "# Notas de despliegue"
-        "Revisar certificados antes del lunes"
+        "# Deployment notes"
+        "Check the certificates before Monday"
         ""
         "0.1 + 0.2"
     ])
@@ -151,7 +183,7 @@ test "save_pad writes atomically with 0600 permissions and lossless round-trip" 
         defer dir.close_quiet()
 
         let path = dir.join("desk-pad/pad.txt")?
-        let lines: Vec<str> = ["# Notas", "precio = 49.90", "precio * 3", ""]
+        let lines: Vec<str> = ["# Notes · año", "price = 49.90", "price * 3", ""]
         save_pad(path, lines.view_of())?
 
         let st = std.sys.Fs.lstat(path)?
@@ -164,6 +196,11 @@ test "save_pad writes atomically with 0600 permissions and lossless round-trip" 
 
 // --- CLI Parsing ---
 
+priv fn cli_error(args: [str]) -> str {
+    let _ = parse_cli(args) catch { BadCliArg { msg } => return msg }
+    ""
+}
+
 test "parse_cli handles window, toggle, screenshot, help, and rejects unknown flags" {
     let a = parse_cli(["--window", "--toggle"])?
     assert a.standard_window && a.toggle && !a.show_help && a.screenshot_path is .None
@@ -174,8 +211,58 @@ test "parse_cli handles window, toggle, screenshot, help, and rejects unknown fl
     let c = parse_cli(["--help"])?
     assert c.show_help
 
-    let bad = try parse_cli(["--unknown"])
-    assert bad.is_err()
+    assert cli_error(["--unknown"]) == "Unknown option: --unknown"
+    assert cli_error(["--screenshot"]) == "Missing PNG path after --screenshot"
+
+    assert HELP_TEXT.contains("Usage:") && HELP_TEXT.contains("--screenshot PATH")
+}
+
+// --- Visible Copy & Accessible Labels ---
+
+test "demo sheet evaluates every line after its title" {
+    let sheet = eval_sheet(demo_lines().view_of())
+    assert sheet.rows[0].kind == .Note
+    for i in 1..sheet.rows.len() { assert sheet.rows[i].kind == .Value }
+    assert sheet.rows[7].display == "120 rem"
+}
+
+test "header, hints, placeholder, and field label read in English" {
+    let s = State.from_lines([""], cachy_kit.Palette {}, false)
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let desk = ui.key("desk")
+    let mode = desk.child("hdr").child("hl").child("mode")
+    let hints = desk.child("ftr").child("hints")
+
+    step_scene(mut w, mut sh, s)
+    assert w.a11y.speak(mode).contains("Edit")
+    assert w.a11y.speak(desk.child("hdr").child("count")).contains("1 line")
+    assert w.a11y.speak(hints).contains("Ctrl+Shift+C copy sheet")
+    assert w.a11y.speak(line_field_id(s.active_id())).contains("Line 1")
+
+    send_key(mut w, mut sh, mut s, .Escape, ui.Mods {})
+    assert w.a11y.speak(mode).contains("Navigate")
+    assert w.a11y.speak(hints).contains("d delete")
+    let placeholder = desk.child("sheet").index(s.active_id()).child("txt")
+    assert w.a11y.speak(placeholder).contains("Type an expression or note")
+}
+
+test "copy and undo actions report English notices" {
+    let s = State.from_lines(["10 + 5", "# note"], cachy_kit.Palette {}, false)
+    s.editing = false
+    let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+
+    send_key(mut w, mut sh, mut s, .Char { ch: 'y' }, ui.Mods {})
+    assert s.notice == "Result copied"
+    send_key(mut w, mut sh, mut s, .Char { ch: 'c' }, ui.Mods {})
+    assert s.notice == "Sheet copied"
+    send_key(mut w, mut sh, mut s, .Char { ch: 'j' }, ui.Mods {})
+    send_key(mut w, mut sh, mut s, .Char { ch: 'y' }, ui.Mods {})
+    assert s.notice == "No result to copy"
+    send_key(mut w, mut sh, mut s, .Char { ch: 'd' }, ui.Mods {})
+    send_key(mut w, mut sh, mut s, .Char { ch: 'u' }, ui.Mods {})
+    assert s.notice == "Line restored"
 }
 
 // --- Keyboard-First Scene Interaction ---

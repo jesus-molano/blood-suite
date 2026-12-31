@@ -24,10 +24,10 @@ const HYPER: u64 = 77
 
 pub fn Category.label(c: Category) -> str {
     match c {
-        .Windows => "Ventanas"
+        .Windows => "Windows"
         .Workspaces => "Workspaces"
-        .Apps => "Apps & IA"
-        .Desktop => "Escritorio & Audio"
+        .Apps => "Apps & AI"
+        .Desktop => "Desktop & Audio"
         .Keyboard => "Kanata & Zellij"
     }
 }
@@ -73,21 +73,21 @@ priv fn key_label(key: str) -> str {
         "escape" | "esc" => "Esc"
         "space" => "Space"
         "tab" => "Tab"
-        "print" => "Impr Pant"
+        "print" => "PrtSc"
         "caps" => "Caps Lock"
-        "mouse:272" => "Clic izq."
-        "mouse:273" => "Clic der."
+        "mouse:272" => "Left Click"
+        "mouse:273" => "Right Click"
         "code:82" => "Num −"
         "code:86" => "Num +"
-        "xf86calculator" => "Calculadora"
-        "xf86audioraisevolume" => "Volumen +"
-        "xf86audiolowervolume" => "Volumen −"
-        "xf86audiomute" => "Silencio"
-        "xf86audiomicmute" => "Micro"
+        "xf86calculator" => "Calculator"
+        "xf86audioraisevolume" => "Volume +"
+        "xf86audiolowervolume" => "Volume −"
+        "xf86audiomute" => "Mute"
+        "xf86audiomicmute" => "Mic Mute"
         "xf86audioplay" => "Play"
-        "xf86audiopause" => "Pausa"
-        "xf86audionext" => "Siguiente"
-        "xf86audioprev" => "Anterior"
+        "xf86audiopause" => "Pause"
+        "xf86audionext" => "Next"
+        "xf86audioprev" => "Previous"
         _ => std.text.ascii_upper_str(key)
     }
 }
@@ -234,8 +234,8 @@ priv fn kanata_mod(name: str) -> u64 {
 priv fn kanata_action(t: Vec<str>) -> str {
     if t.len() >= 3 && t[0] == "(" {
         match t[1] {
-            "layer-while-held" | "layer-toggle" => return "capa ${t[2]}"
-            "layer-switch" | "layer-next" => return "cambiar a capa ${t[2]}"
+            "layer-while-held" | "layer-toggle" => return "layer ${t[2]}"
+            "layer-switch" | "layer-next" => return "switch to layer ${t[2]}"
             "one-shot" | "one-shot-press" | "one-shot-release" if t.len() >= 4 => {
                 return "one-shot ${kanata_action(t.slice(3, t.len() - 1))}"
             }
@@ -265,34 +265,34 @@ priv fn push_kanata_form(mut out: Vec<Entry>, key: str, prefix: str, form: Vec<s
                 let hold_end = past_form(form, tap_end)
                 let tap = kanata_action(form.slice(4, tap_end))
                 let hold = kanata_action(form.slice(tap_end, hold_end))
-                out.push(Entry { chips: [key.clone()], description: "${prefix}Pulsar: envía $tap", category: .Keyboard, action: "" })
-                out.push(Entry { chips: [key.clone()], description: "${prefix}Mantener ${form[3]} ms: $hold", category: .Keyboard, action: "" })
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Tap: sends $tap", category: .Keyboard, action: "" })
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Hold ${form[3]} ms: $hold", category: .Keyboard, action: "" })
             }
             return
         }
         if head == "layer-while-held" || head == "layer-toggle" {
             if form.len() >= 3 {
-                out.push(Entry { chips: [key.clone()], description: "${prefix}Mantener: capa ${form[2]}", category: .Keyboard, action: "" })
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Hold: layer ${form[2]}", category: .Keyboard, action: "" })
             }
             return
         }
         if head == "layer-switch" || head == "layer-next" {
             if form.len() >= 3 {
-                out.push(Entry { chips: [key.clone()], description: "${prefix}Cambiar a capa ${form[2]}", category: .Keyboard, action: "" })
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Switch to layer ${form[2]}", category: .Keyboard, action: "" })
             }
             return
         }
         if head == "multi" || head.starts_with("one-shot") {
             let act = kanata_action(form)
             if !act.is_empty() {
-                out.push(Entry { chips: [key.clone()], description: "${prefix}Envía $act", category: .Keyboard, action: "" })
+                out.push(Entry { chips: [key.clone()], description: "${prefix}Sends $act", category: .Keyboard, action: "" })
             }
         }
         return
     }
     let atom = form[0]
     if atom != "_" && atom != "XX" && atom != "lrld" {
-        out.push(Entry { chips: [key.clone()], description: "${prefix}Envía ${kanata_action(form)}", category: .Keyboard, action: "" })
+        out.push(Entry { chips: [key.clone()], description: "${prefix}Sends ${kanata_action(form)}", category: .Keyboard, action: "" })
     }
 }
 
@@ -318,7 +318,7 @@ pub fn parse_kanata(text: str) -> Vec<Entry> {
         let layer = layers[layer_ix]
         if layer.len() < 2 { continue }
         let layer_name = layer[0]
-        let prefix = if layer_ix == 0 { "" } else { "Capa $layer_name · " }
+        let prefix = if layer_ix == 0 { "" } else { "Layer $layer_name · " }
         let pos: u64 = 1
         let k: u64 = 0
         while pos < layer.len() && k < source.len() {
@@ -454,31 +454,31 @@ priv fn update_kdl_stack(mut stack: Vec<str>, line: str) {
 
 priv fn zellij_does(action: str) -> Option<str> {
     let text = match action {
-        "SwitchToMode \"normal\"" => "abrir el hub de comandos"
-        "SwitchToMode \"pane\"" => "modo paneles"
-        "SwitchToMode \"tab\"" => "modo pestañas"
-        "SwitchToMode \"resize\"" => "modo redimensionar"
-        "SwitchToMode \"move\"" => "modo mover panel"
-        "SwitchToMode \"scroll\"" => "modo scroll"
-        "SwitchToMode \"session\"" => "modo sesión"
-        "ToggleFloatingPanes" => "alternar paneles flotantes"
-        "PreviousSwapLayout" => "distribución anterior"
-        "NextSwapLayout" => "distribución siguiente"
-        "Quit" => "salir"
-        "MoveFocus \"left\"" => "foco al panel izquierdo"
-        "MoveFocus \"down\"" => "foco al panel inferior"
-        "MoveFocus \"up\"" => "foco al panel superior"
-        "MoveFocus \"right\"" => "foco al panel derecho"
-        "NewPane" => "panel nuevo"
-        "NewPane \"right\"" => "panel nuevo a la derecha"
-        "NewPane \"down\"" => "panel nuevo abajo"
-        "CloseFocus" => "cerrar panel"
-        "ToggleFocusFullscreen" => "panel a pantalla completa"
-        "GoToPreviousTab" => "pestaña anterior"
-        "GoToNextTab" => "pestaña siguiente"
-        "NewTab" => "pestaña nueva"
-        "CloseTab" => "cerrar pestaña"
-        "Detach" => "desacoplar la sesión"
+        "SwitchToMode \"normal\"" => "open command hub"
+        "SwitchToMode \"pane\"" => "pane mode"
+        "SwitchToMode \"tab\"" => "tab mode"
+        "SwitchToMode \"resize\"" => "resize mode"
+        "SwitchToMode \"move\"" => "move pane mode"
+        "SwitchToMode \"scroll\"" => "scroll mode"
+        "SwitchToMode \"session\"" => "session mode"
+        "ToggleFloatingPanes" => "toggle floating panes"
+        "PreviousSwapLayout" => "previous layout"
+        "NextSwapLayout" => "next layout"
+        "Quit" => "quit"
+        "MoveFocus \"left\"" => "focus left pane"
+        "MoveFocus \"down\"" => "focus lower pane"
+        "MoveFocus \"up\"" => "focus upper pane"
+        "MoveFocus \"right\"" => "focus right pane"
+        "NewPane" => "new pane"
+        "NewPane \"right\"" => "new pane right"
+        "NewPane \"down\"" => "new pane below"
+        "CloseFocus" => "close pane"
+        "ToggleFocusFullscreen" => "toggle fullscreen pane"
+        "GoToPreviousTab" => "previous tab"
+        "GoToNextTab" => "next tab"
+        "NewTab" => "new tab"
+        "CloseTab" => "close tab"
+        "Detach" => "detach session"
         _ => return .None
     }
     .Some(text)

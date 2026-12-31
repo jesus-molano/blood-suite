@@ -29,11 +29,11 @@ priv fn repo_row(mut v: ui.View<Msg>, s: Session, i: u64) {
     let st = row_style(mut v, "repo", p, on)
     v.row_at("repo", i, ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
         v.on_click(.PickRepo(i))
-        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if e.reviewed { "Revisado" } else { "" })
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if e.reviewed { "Reviewed" } else { "" })
         v.describe_label("${e.project}, ${e.branch}, ${e.breakdown()}")
         v.col("name", ui.Box { gap: 2.0 }) { mut v =>
             write_line(mut v, "project", e.project, 13.0, noctalia_ui.FACE_STRONG, if broken || e.needs_attention() { p.on_surface } else { p.on_surface_variant })
-            write_line(mut v, "branch", if broken { "No se puede leer" } else { e.branch }, 11.5, noctalia_ui.FACE_BODY, if broken { p.error } else { p.on_surface_variant })
+            write_line(mut v, "branch", if broken { "Unreadable" } else { e.branch }, 11.5, noctalia_ui.FACE_BODY, if broken { p.error } else { p.on_surface_variant })
         }
         let count = e.counter()
         if !count.is_empty() {
@@ -46,7 +46,7 @@ priv fn repo_row(mut v: ui.View<Msg>, s: Session, i: u64) {
     }
 }
 
-fn group_title(worktrees: bool) -> str { if worktrees { "Worktrees de T3" } else { "Repositorios locales" } }
+fn group_title(worktrees: bool) -> str { if worktrees { "T3 worktrees" } else { "Local repositories" } }
 
 /// One group of the list with its heading and, folded or not, its clean repositories.
 priv fn repo_group(mut v: ui.View<Msg>, s: Session, worktrees: bool) {
@@ -73,7 +73,7 @@ priv fn repo_group(mut v: ui.View<Msg>, s: Session, worktrees: bool) {
         }
         if folds {
             let open = s.trees.show_clean
-            button(mut v, "fold", "$clean sin cambios", Look {
+            button(mut v, "fold", "$clean unchanged", Look {
                 h: 26.0, size: 11.5, pad_x: 8.0, radius: 6.0, fg: p.on_surface_variant, under: p.surface
                 icon: s.glyph(if open { noctalia_ui.ICON_CHEVRON_DOWN } else { noctalia_ui.ICON_CHEVRON_RIGHT })
             }, .FoldClean)
@@ -119,10 +119,10 @@ priv fn file_strip(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
     let from = std.num.min(s.trees.file.saturating_sub(1), n - rows)
     v.col("files", ui.Box {}) { mut v =>
         v.row("head", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
-            write(mut v, "title", "Archivo ${s.trees.file + 1} de $n", 12.0, noctalia_ui.FACE_STRONG, p.on_surface)
-            if e.files_truncated { write(mut v, "cut", "La lista se corta en $n: hay más cambios", 12.0, noctalia_ui.FACE_BODY, p.tertiary) }
+            write(mut v, "title", "File ${s.trees.file + 1} of $n", 12.0, noctalia_ui.FACE_STRONG, p.on_surface)
+            if e.files_truncated { write(mut v, "cut", "List capped at $n; there are more changes", 12.0, noctalia_ui.FACE_BODY, p.tertiary) }
             v.space()
-            if n > 1 { hints(mut v, [Hint { chord: "[ ]", does: "archivo" }], p) }
+            if n > 1 { hints(mut v, [Hint { chord: "[ ]", does: "file" }], p) }
         }
         for i in from..from + rows {
             let f = e.files[i]
@@ -131,7 +131,7 @@ priv fn file_strip(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
             let st = row_style(mut v, "file", p, on)
             v.row_at("file", i, ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
                 v.on_click(.PickFile(i))
-                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if shown { "" } else { "Sin diff" })
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if shown { "" } else { "No diff" })
                 v.describe_label("${f.xy} ${f.path}")
                 v.row("mark", ui.Box { w: .Fixed(20.0) }) { mut v => write(mut v, "xy", f.xy.trim(), MONO, noctalia_ui.FACE_DIGITS, file_tint(f, p)) }
                 write(mut v, "path", ui.tokens.fit(one_line(f.path), PATH_COLS, .Middle), MONO, noctalia_ui.FACE_DIGITS, if shown { p.on_surface } else { p.on_surface_variant })
@@ -188,16 +188,16 @@ priv fn detail(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
         repo_head(mut v, s, e)
         hairline(mut v, "rule", p)
         if !e.open_error.is_empty() {
-            warning(mut v, s, "broken", "No se pudo leer el repositorio", noctalia_ui.ICON_ERROR, p.error)
+            warning(mut v, s, "broken", "Could not read the repository", noctalia_ui.ICON_ERROR, p.error)
             remark(mut v, "why", e.open_error, p)
-            remark(mut v, "next", "Pulsa Enter para abrir una terminal en su carpeta y revisar .git.", p)
+            remark(mut v, "next", "Press Enter to open a terminal in its folder and check .git.", p)
             return
         }
         if e.files.is_empty() {
             remark(mut v, "clean", if e.behind_count > 0 {
-                "No hay cambios locales. La rama va ${rev_count(e.behind_count)} commits por detrás de ${e.base_ref}."
+                "No local changes. The branch is ${rev_count(e.behind_count)} ${if e.behind_count == 1 { "commit" } else { "commits" }} behind ${e.base_ref}."
             } else {
-                "No hay cambios locales ni commits sin publicar."
+                "No local changes or unpushed commits."
             }, p)
             return
         }
@@ -213,13 +213,13 @@ priv fn actions(mut v: ui.View<Msg>, s: Session, e: RepoEntry) {
     let fg = p.on_surface_variant
     let under = p.surface
     v.row("footer", ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
-        button(mut v, "link", "Usar en Voz", Look { chord: "Espacio", fg: p.on_primary, bg: .Some(p.primary), under, enabled: e.open_error.is_empty() }, .LinkRepo)
+        button(mut v, "link", "Use in Voice", Look { chord: "Space", fg: p.on_primary, bg: .Some(p.primary), under, enabled: e.open_error.is_empty() }, .LinkRepo)
         button(mut v, "terminal", "Terminal", Look { chord: "Enter", fg, under }, .OpenTerminal)
         button(mut v, "editor", "Neovim", Look { chord: "n", fg, under }, .OpenEditor)
-        button(mut v, "review", if e.reviewed { "Quitar revisado" } else { "Revisado" }, Look { chord: "r", fg, under, enabled: e.open_error.is_empty() && e.needs_attention() }, .MarkReviewed)
-        button(mut v, "reload", "Recargar", Look { chord: "R", fg, under }, .Reload)
+        button(mut v, "review", if e.reviewed { "Unmark reviewed" } else { "Mark reviewed" }, Look { chord: "r", fg, under, enabled: e.open_error.is_empty() && e.needs_attention() }, .MarkReviewed)
+        button(mut v, "reload", "Reload", Look { chord: "R", fg, under }, .Reload)
         v.space()
-        hints(mut v, [Hint { chord: "j k", does: "repo" }, Hint { chord: "J K", does: "diff" }, Hint { chord: "c", does: "limpios" }, Hint { chord: "Esc", does: "cierra" }], p)
+        hints(mut v, [Hint { chord: "j k", does: "repo" }, Hint { chord: "J K", does: "diff" }, Hint { chord: "c", does: "unchanged" }, Hint { chord: "Esc", does: "close" }], p)
     }
 }
 
@@ -227,9 +227,9 @@ fn draw_trees(mut v: ui.View<Msg>, s: Session) {
     let p = s.palette
     let .Some(i) = s.trees.current() else {
         remark(mut v, "none", if s.trees.loaded {
-            "No hay repositorios en ~/dev ni worktrees en ~/.t3/worktrees."
+            "No repositories in ~/dev and no worktrees in ~/.t3/worktrees."
         } else {
-            "Leyendo los repositorios…"
+            "Reading repositories…"
         }, p)
         return
     }

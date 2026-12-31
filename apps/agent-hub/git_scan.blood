@@ -501,14 +501,14 @@ priv fn append_file_diff(
     let .Some(old_data) = old_opt else {
         dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/${fd.path} b/${fd.path}" })
         if dc.lines.len() < MAX_DIFF_LINES {
-            dc.lines.push(DiffLine { kind: .Meta, text: "Binary files a/${fd.path} and b/${fd.path} differ (archivo grande)" })
+            dc.lines.push(DiffLine { kind: .Meta, text: "Binary files a/${fd.path} and b/${fd.path} differ (file too large)" })
         }
         return
     }
     let .Some(new_data) = new_opt else {
         dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/${fd.path} b/${fd.path}" })
         if dc.lines.len() < MAX_DIFF_LINES {
-            dc.lines.push(DiffLine { kind: .Meta, text: "Binary files a/${fd.path} and b/${fd.path} differ (archivo grande)" })
+            dc.lines.push(DiffLine { kind: .Meta, text: "Binary files a/${fd.path} and b/${fd.path} differ (file too large)" })
         }
         return
     }
@@ -566,7 +566,7 @@ priv fn collect_untracked_preview(
             added_any = true
             dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/$path b/$path" })
             if dc.lines.len() < MAX_DIFF_LINES {
-                dc.lines.push(DiffLine { kind: .Meta, text: "Untracked file $path (omitido: archivo grande o no legible)" })
+                dc.lines.push(DiffLine { kind: .Meta, text: "Untracked file $path (skipped: too large or unreadable)" })
             }
             continue
         }
@@ -584,7 +584,7 @@ priv fn collect_untracked_preview(
             std.Malformed { .. } => {
                 dc.lines.push(DiffLine { kind: .FileHeader, text: "diff --git a/$path b/$path" })
                 if dc.lines.len() < MAX_DIFF_LINES {
-                    dc.lines.push(DiffLine { kind: .Meta, text: "Untracked file $path (no UTF-8)" })
+                    dc.lines.push(DiffLine { kind: .Meta, text: "Untracked file $path (not UTF-8)" })
                 }
                 continue
             },
@@ -612,7 +612,7 @@ priv fn collect_untracked_preview(
             dc.lines.push(DiffLine { kind: .Added, text: "+${strip_trailing_cr(lines[j])}" })
         }
         if lines.len() > lim && dc.lines.len() < MAX_DIFF_LINES {
-            dc.lines.push(DiffLine { kind: .Meta, text: "... (${lines.len() - lim} líneas adicionales en archivo untracked)" })
+            dc.lines.push(DiffLine { kind: .Meta, text: "... (untracked file, lines not shown: ${lines.len() - lim})" })
         }
     }
     added_any
@@ -681,7 +681,7 @@ priv fn collect_ahead_diffs(
     if dc.lines.len() < MAX_DIFF_LINES {
         dc.lines.push(DiffLine {
             kind: .Meta,
-            text: "Commits adelantados respecto a $base_ref (${ahead_commits.len()}):",
+            text: "Commits ahead of $base_ref (${ahead_commits.len()}):",
         })
     }
     let show_c = if ahead_commits.len() > 6 { 6 } else { ahead_commits.len() }
@@ -693,7 +693,7 @@ priv fn collect_ahead_diffs(
         dc.lines.push(DiffLine { kind: .Meta, text: "  ↑ ${ahead_commits[i]}" })
     }
     if ahead_commits.len() > show_c && dc.lines.len() < MAX_DIFF_LINES {
-        dc.lines.push(DiffLine { kind: .Meta, text: "  … y ${ahead_commits.len() - show_c} commits más" })
+        dc.lines.push(DiffLine { kind: .Meta, text: "  … and ${ahead_commits.len() - show_c} more" })
     }
 
     let tree_diffs_opt: Option<Vec<git.diff.FileDiff>> = try git.diff.diff_trees(
@@ -761,21 +761,21 @@ priv fn join_sources(parts: Vec<str>) -> str {
     std.text.join(parts, " + ")
 }
 
-/// Formats a `git.Error` into a concise human-readable Spanish diagnostic.
+/// Formats a `git.Error` into a concise human-readable diagnostic.
 priv fn describe_git_error(err: git.Error) -> str {
     match err {
-        .NotARepo => "No es un repositorio Git válido (.git vacío o incompleto)",
-        .BadGitFile => "Archivo .git inválido o corrupto",
-        .UnsupportedFormat => "Formato de repositorio Git no soportado",
-        .RefNotFound => "Repositorio Git incompleto (falta HEAD o referencia)",
-        .BadRef => "Referencia Git corrupta (HEAD inválido)",
-        .RefLoop => "Referencia simbólica Git cíclica",
-        .ObjectNotFound => "Objeto Git faltante en la base de objetos",
-        .BadObject { .. } => "Objeto Git corrupto",
-        .BadPack { .. } | .BadPackIndex { .. } | .BadDelta { .. } => "Packfile Git corrupto",
-        .ChecksumMismatch | .DecompressFailed => "Error de integridad en objetos Git",
-        .Index { error } => "Índice Git corrupto ($error)",
-        _ => "Error Git ($err)",
+        .NotARepo => "Not a valid Git repository (.git is empty or incomplete)",
+        .BadGitFile => "The .git file is invalid or corrupt",
+        .UnsupportedFormat => "Unsupported Git repository format",
+        .RefNotFound => "Incomplete Git repository (missing HEAD or ref)",
+        .BadRef => "Corrupt Git ref (invalid HEAD)",
+        .RefLoop => "Circular Git symbolic ref",
+        .ObjectNotFound => "A Git object is missing from the object database",
+        .BadObject { .. } => "Corrupt Git object",
+        .BadPack { .. } | .BadPackIndex { .. } | .BadDelta { .. } => "Corrupt Git packfile",
+        .ChecksumMismatch | .DecompressFailed => "Git objects failed the integrity check",
+        .Index { error } => "Corrupt Git index ($error)",
+        _ => "Git error ($err)",
     }
 }
 
@@ -971,7 +971,7 @@ pub fn inspect_repo_with_ignore(
     try {
         inspect_repo_inner(target, global_ig)?
     } catch {
-        std.sys.IoError { kind, .. } => make_error_entry(target, "Error de E/S al leer repositorio ($kind)"),
+        std.sys.IoError { kind, .. } => make_error_entry(target, "I/O error while reading the repository ($kind)"),
         err => make_error_entry(target, describe_git_error(err)),
     }
 }

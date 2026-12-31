@@ -107,13 +107,13 @@ pub fn Engine.open(tools: Tools, base: str) -> Engine needs { std.sys.Fs, std.sy
         // Without chimes the program still works, so a failure here is not reported.
         for rising in [true, false] {
             let wav = chime(rising) catch { audio.Error { .. } => continue }
-            std.sys.Fs.write(if rising { "$dir/on.wav" } else { "$dir/off.wav" }, wav) catch { std.sys.IoError { .. } => warn("sin tonos de aviso") }
+            std.sys.Fs.write(if rising { "$dir/on.wav" } else { "$dir/off.wav" }, wav) catch { std.sys.IoError { .. } => warn("chimes are unavailable") }
         }
     }
     Engine { tools: tools.clone(), dir, jobs: Vec.new_linear<Job>() }
 }
 
-priv fn voice_path(q: Engine) -> str { "${q.dir}/voz.wav" }
+priv fn voice_path(q: Engine) -> str { "${q.dir}/voice.wav" }
 priv fn config_path(q: Engine) -> str { "${q.dir}/mcp.json" }
 
 /// Reports a step that has no effect on the conversation. `what` never includes command output.
@@ -122,11 +122,11 @@ priv fn warn(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("agent-
 /// Deletes `path` if it exists. A leftover may be a recording or the MCP address, so it is reported.
 priv fn forget(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     let left = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
-    if left { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => warn("no se pudo borrar $path") } }
+    if left { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => warn("could not delete $path") } }
 }
 
 priv fn forget_dir(path: str) needs { std.sys.Fs, std.sys.Stdio } {
-    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => warn("no se pudo borrar $path") }
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => warn("could not delete $path") }
 }
 
 /// Starts `argv` with `input` on its stdin. What it writes may name the MCP address, so only
@@ -172,7 +172,7 @@ pub fn Engine.run(mut q: Engine, mut s: Session, wish: Wish) needs { std.sys.Pro
             if start(mut q, .Record, argv, "") {
                 play(mut q, "on")
             } else {
-                s.broke("No se pudo abrir el micrófono con pw-record.")
+                s.broke("Could not open the microphone with pw-record.")
             }
         }
         .StopRecording => {
@@ -180,14 +180,14 @@ pub fn Engine.run(mut q: Engine, mut s: Session, wish: Wish) needs { std.sys.Pro
             for i in 0..q.jobs.len() {
                 if q.jobs[i].step != .Record { continue }
                 // An interrupt lets pw-record write the WAV header; killing it would not.
-                std.sys.Process.kill(q.jobs[i].child.pid().to_u64(), SIGINT) catch { std.os.Errno { .. } => warn("la grabación ya había terminado") }
+                std.sys.Process.kill(q.jobs[i].child.pid().to_u64(), SIGINT) catch { std.os.Errno { .. } => warn("the recording had already ended") }
             }
         }
         .Ask { text, linked } => {
             q.question = text.clone()
             q.linked = linked.clone()
             let argv: Vec<str> = [q.tools.t3.clone(), "mcp", "url", "--json"]
-            if !start(mut q, .FindServer, argv, "") { s.broke("No se encontró el comando t3.") }
+            if !start(mut q, .FindServer, argv, "") { s.broke("The t3 command was not found.") }
         }
         .Cancel => q.cancel()
         .Copy { text } => {
@@ -197,15 +197,15 @@ pub fn Engine.run(mut q: Engine, mut s: Session, wish: Wish) needs { std.sys.Pro
         }
         .Scan => s.scan(q.tools)
         .SaveReviewed => {
-            s.notice = if save_reviewed(q.tools.reviewed, s.trees.reviewed) { "" } else { "No se pudo guardar reviewed.json" }
+            s.notice = if save_reviewed(q.tools.reviewed, s.trees.reviewed) { "" } else { "Could not save reviewed.json" }
         }
         .Launch { mode, path } => {
             if q.tools.opener.is_empty() {
-                s.notice = "No se encontró project-session"
+                s.notice = "project-session not found"
             } else {
                 let opened = try launch([q.tools.opener.clone(), mode.clone(), path.clone()], path)
                 // The window's exclusive keyboard would leave the new terminal deaf.
-                if opened.is_ok() { s.closing = true } else { s.notice = "No se pudo ejecutar project-session" }
+                if opened.is_ok() { s.closing = true } else { s.notice = "Could not run project-session" }
             }
         }
     }
@@ -263,8 +263,8 @@ priv fn write_config(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } f
 priv fn explain(what: str, exit: std.sys.Exit, why: str) -> str {
     if !why.is_empty() { return "$what: $why" }
     match exit {
-        .Code(code) => "$what (código $code)."
-        .Signal(number) => "$what (señal $number)."
+        .Code(code) => "$what (exit code $code)."
+        .Signal(number) => "$what (signal $number)."
         .Unknown => "$what."
     }
 }
@@ -279,7 +279,7 @@ priv fn transcribe(mut q: Engine, mut s: Session, exit: std.sys.Exit, why: str) 
     let voice = voice_path(q)
     if !stopped && !(exit is std.sys.Exit.Code(0)) {
         forget(voice)
-        s.broke(explain("pw-record no pudo grabar", exit, why))
+        s.broke(explain("pw-record could not record", exit, why))
         return
     }
     s.recorded()
@@ -287,7 +287,7 @@ priv fn transcribe(mut q: Engine, mut s: Session, exit: std.sys.Exit, why: str) 
     let wav: Vec<u8> = std.sys.Fs.read(voice) catch { std.sys.IoError { .. } => [] }
     if wav.len() <= WAV_HEADER || !has_sound(wav) {
         forget(voice)
-        if why.is_empty() { s.transcribed(.None) } else { s.broke(explain("pw-record no pudo grabar", exit, why)) }
+        if why.is_empty() { s.transcribed(.None) } else { s.broke(explain("pw-record could not record", exit, why)) }
         return
     }
     let argv: Vec<str> = [
@@ -296,26 +296,26 @@ priv fn transcribe(mut q: Engine, mut s: Session, exit: std.sys.Exit, why: str) 
     ]
     if !start(mut q, .Transcribe, argv, "") {
         forget(voice)
-        s.broke("No se pudo ejecutar whisper-cli.")
+        s.broke("Could not run whisper-cli.")
     }
 }
 
 priv fn ask(mut q: Engine, mut s: Session, reply: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     q.address = mcp_url(reply) catch { NoAddress { .. } => {
-        s.broke("T3 Code no dio la dirección de su servidor MCP.")
+        s.broke("T3 Code did not provide its MCP server address.")
         return
     } }
     let path = config_path(q)
     write_config(path, mcp_config(q.address)) catch { std.sys.IoError { .. } => {
         forget(path)
-        s.broke("No se pudo preparar la conexión con T3 Code.")
+        s.broke("Could not set up the connection to T3 Code.")
         return
     } }
     let argv = claude_argv(q.tools.claude, path, s.model, confirms(q.question, s.history))
     let prompt = prompt_with(s.history, q.question, q.linked)
     if !start(mut q, .Ask, argv, prompt) {
         forget(path)
-        s.broke("No se pudo ejecutar claude.")
+        s.broke("Could not run claude.")
     }
 }
 
@@ -330,10 +330,10 @@ priv fn finish(mut q: Engine, mut s: Session, step: Step, exit: std.sys.Exit, te
         .Record => transcribe(mut q, mut s, exit, reason(errors, ""))
         .Transcribe => {
             forget(voice_path(q))
-            if ok { s.transcribed(clean_transcript(text)) } else { s.broke(explain("whisper-cli falló", exit, reason(errors, ""))) }
+            if ok { s.transcribed(clean_transcript(text)) } else { s.broke(explain("whisper-cli failed", exit, reason(errors, ""))) }
         }
         .FindServer => {
-            if ok { ask(mut q, mut s, text) } else { s.broke("T3 Code no responde. Comprueba que está abierto.") }
+            if ok { ask(mut q, mut s, text) } else { s.broke("T3 Code is not responding. Make sure it is running.") }
         }
         .Ask => {
             forget(config_path(q))
@@ -342,7 +342,7 @@ priv fn finish(mut q: Engine, mut s: Session, step: Step, exit: std.sys.Exit, te
             } else {
                 // `claude -p` prints some failures, such as an unknown model, on stdout.
                 let why = reason(if errors.trim().is_empty() { text } else { errors }, q.address)
-                s.broke(explain("Claude falló", exit, why))
+                s.broke(explain("Claude failed", exit, why))
             }
         }
     }
@@ -384,7 +384,7 @@ pub fn Engine.poll(mut q: Engine, mut s: Session) needs { std.sys.Process, std.s
             if step == .Copy { s.uncopied = .Some(std.mem.take(mut q.copying)) }
             if !step.is_side() {
                 q.cancel()
-                s.broke("El paso tardó demasiado y se canceló.")
+                s.broke("This step took too long and was canceled.")
             }
         }
     }

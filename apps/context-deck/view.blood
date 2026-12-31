@@ -16,7 +16,7 @@ pub fn shot_card_id(ix: u64) -> ui.Id {
     ui.key("root").child("body").child("shots").child("grid").child("shot").index(ix)
 }
 
-/// Stable `ui.Id` of a snippet's selectable row inside `Recortes`.
+/// Stable `ui.Id` of a snippet's selectable row inside `Snippets`.
 pub fn snippet_pick_id(snippet_id: u64) -> ui.Id {
     ui.key("root").child("body").child("snippets").child("snip").index(snippet_id).child("pick")
 }
@@ -204,10 +204,10 @@ priv fn header(mut v: ui.View<Msg>, s: DeckState) {
         write(mut v, "title", "Context Deck", 16.5, noctalia_ui.FACE_TITLE, p.on_surface)
         v.space()
         if s.has_content() {
-            ghost_icon_button(mut v, p, "clear", noctalia_ui.ICON_TRASH, "Vaciar", .Hug, 26.0, 11.5, p.on_surface_variant, .ClearAll)
+            ghost_icon_button(mut v, p, "clear", noctalia_ui.ICON_TRASH, "Clear", .Hug, 26.0, 11.5, p.on_surface_variant, .ClearAll)
         }
         if s.capture_context_bin.is_some() {
-            let cap_label = if s.capturing { "Capturando…" } else { "Capturar región" }
+            let cap_label = if s.capturing { "Capturing…" } else { "Capture region" }
             quiet_icon_button(
                 mut v,
                 p,
@@ -280,18 +280,18 @@ priv fn shots_section(mut v: ui.View<Msg>, s: DeckState) {
     v.col("shots", ui.Box { gap: 8.0 }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             icon_glyph(mut v, "ico", noctalia_ui.ICON_FILE_MEDIA, 13.5, p.on_surface_variant)
-            write(mut v, "title", "Capturas", 12.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            write(mut v, "title", "Screenshots", 12.5, noctalia_ui.FACE_TITLE, p.on_surface)
             v.space()
-            write(mut v, "hint", "Se enlazan por ruta absoluta", 10.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            write(mut v, "hint", "Linked by absolute path", 10.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
         }
         if !(s.shot_status is .Ok) {
-            let msg = if s.shot_warning.is_empty() { "Error al leer ~/Pictures/Screenshots." } else { s.shot_warning }
+            let msg = if s.shot_warning.is_empty() { "Failed to read ~/Pictures/Screenshots." } else { s.shot_warning }
             write(mut v, "err", msg, 11.5, noctalia_ui.FACE_BODY, p.error)
         } else if s.shots.is_empty() {
             if s.total_pngs > 0 && !s.shot_warning.is_empty() {
                 write(mut v, "decode_err", s.shot_warning, 11.5, noctalia_ui.FACE_BODY, p.error)
             } else {
-                write(mut v, "empty", "Sin capturas PNG en ~/Pictures/Screenshots.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+                write(mut v, "empty", "No PNG screenshots in ~/Pictures/Screenshots.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
             }
         } else {
             let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
@@ -301,7 +301,7 @@ priv fn shots_section(mut v: ui.View<Msg>, s: DeckState) {
                 }
             }
             if !s.shot_warning.is_empty() {
-                write(mut v, "warn", "Aviso: ${s.shot_warning}", 11.0, noctalia_ui.FACE_BODY, p.error)
+                write(mut v, "warn", "Warning: ${s.shot_warning}", 11.0, noctalia_ui.FACE_BODY, p.error)
             }
         }
     }
@@ -350,15 +350,15 @@ priv fn snippets_section(mut v: ui.View<Msg>, s: DeckState) {
     v.col("snippets", ui.Box { gap: 7.0 }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             icon_glyph(mut v, "ico", noctalia_ui.ICON_FILE_CODE, 13.5, p.on_surface_variant)
-            write(mut v, "title", "Recortes", 12.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            write(mut v, "title", "Snippets", 12.5, noctalia_ui.FACE_TITLE, p.on_surface)
             if s.last_removed_snippet.is_some() {
-                ghost_icon_button(mut v, p, "undo", noctalia_ui.ICON_DISCARD, "Deshacer", .Hug, 24.0, 11.0, p.primary, .UndoRemoveSnippet)
+                ghost_icon_button(mut v, p, "undo", noctalia_ui.ICON_DISCARD, "Undo", .Hug, 24.0, 11.0, p.primary, .UndoRemoveSnippet)
             }
             v.space()
-            ghost_icon_button(mut v, p, "paste", noctalia_ui.ICON_CLIPPY, "Pegar portapapeles", .Hug, 24.0, 11.0, p.primary, .PasteClipboard)
+            ghost_icon_button(mut v, p, "paste", noctalia_ui.ICON_CLIPPY, "Paste clipboard", .Hug, 24.0, 11.0, p.primary, .PasteClipboard)
         }
         if s.snippets.is_empty() {
-            write(mut v, "empty", "Pulsa Ctrl+Shift+V o «Pegar portapapeles» para añadir texto o logs.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            write(mut v, "empty", "Press Ctrl+Shift+V or Paste clipboard to add text or logs.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
         } else {
             for i in 0..s.snippets.len() {
                 snippet_row(mut v, s, i, s.snippets[i])
@@ -373,7 +373,7 @@ priv fn note_section(mut v: ui.View<Msg>, s: DeckState) {
     v.col("note", ui.Box { gap: 6.0 }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             icon_glyph(mut v, "ico", noctalia_ui.ICON_EDIT, 13.5, p.on_surface_variant)
-            write(mut v, "title", "Nota", 12.5, noctalia_ui.FACE_TITLE, p.on_surface)
+            write(mut v, "title", "Note", 12.5, noctalia_ui.FACE_TITLE, p.on_surface)
         }
         let field_st = v.style(ui.Style {
             bg: .Some(ink(p.surface_variant))
@@ -392,7 +392,7 @@ priv fn note_section(mut v: ui.View<Msg>, s: DeckState) {
             style: field_st
             follow_caret: true
         }
-        v.field("note_input", "Escribe qué pedirle a la IA con este contexto…", s.note, spec) { move text => Msg.SetNote(text) }
+        v.field("note_input", "Describe what you want the AI to do with this context…", s.note, spec) { move text => Msg.SetNote(text) }
         // First Esc exits Note into keyboard navigation; Up/Down/Enter do not leak to nav bindings on Linux.
         v.on_key(.Escape, ui.Mods {}, .ExitNote)
         v.on_key(.Up, ui.Mods {}, .Noop)
@@ -430,11 +430,11 @@ priv fn markdown_section(mut v: ui.View<Msg>, s: DeckState, md: str, pieces: u64
             let chevron = if s.show_markdown { noctalia_ui.ICON_CHEVRON_DOWN } else { noctalia_ui.ICON_CHEVRON_RIGHT }
             icon_glyph(mut v, "chev", chevron, 12.5, p.on_surface_variant)
             icon_glyph(mut v, "ico", noctalia_ui.ICON_FILE_CODE, 12.5, p.on_surface_variant)
-            let label = if s.show_markdown { "Ocultar Markdown" } else { "Ver Markdown" }
+            let label = if s.show_markdown { "Hide Markdown" } else { "Preview Markdown" }
             write(mut v, "label", label, 11.5, noctalia_ui.FACE_STRONG, p.on_surface_variant)
             v.space()
             if pieces > 0 {
-                write(mut v, "pieces", format_piece_count(pieces), 11.0, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
+                write(mut v, "pieces", format_item_count(pieces), 11.0, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
             }
         }
         if s.show_markdown {
@@ -445,7 +445,7 @@ priv fn markdown_section(mut v: ui.View<Msg>, s: DeckState, md: str, pieces: u64
             })
             v.col("code", ui.Box { gap: 2.0, style: well_st }) { mut v =>
                 if md.is_empty() {
-                    write(mut v, "empty", "Selecciona capturas, añade recortes o escribe una nota para generar el Markdown.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+                    write(mut v, "empty", "Select screenshots, add snippets, or write a note to generate Markdown.", 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
                 } else {
                     let pv = preview_lines(md, 8, 72)
                     for i in 0..pv.lines.len() {
@@ -456,9 +456,9 @@ priv fn markdown_section(mut v: ui.View<Msg>, s: DeckState, md: str, pieces: u64
                     }
                     if pv.hidden_lines > 0 {
                         let more = if pv.hidden_lines == 1 {
-                            "+1 línea más en el paquete completo"
+                            "+1 more line in full bundle"
                         } else {
-                            "+${pv.hidden_lines} líneas más en el paquete completo"
+                            "+${pv.hidden_lines} more lines in full bundle"
                         }
                         write(mut v, "more", more, 10.0, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
                     }
@@ -481,7 +481,7 @@ priv fn action_dock(mut v: ui.View<Msg>, s: DeckState) {
             let rgb = if s.notice_error { p.error } else { p.ok }
             write(mut v, "notice", s.notice, 11.5, noctalia_ui.FACE_BODY, rgb)
         }
-        let primary_label = "Copiar y abrir en ${CLIENT_LABELS[default_ix]}"
+        let primary_label = "Copy & open in ${CLIENT_LABELS[default_ix]}"
         primary_action_button(
             mut v,
             p,
@@ -523,9 +523,9 @@ priv fn action_dock(mut v: ui.View<Msg>, s: DeckState) {
         }
 
         let footer_hints = if s.editing_note {
-            "Ctrl+Enter abrir · Ctrl+Shift+V recorte · Ctrl+R refrescar · Esc navegar"
+            "Ctrl+Enter open · Ctrl+Shift+V snippet · Ctrl+R refresh · Esc navigate"
         } else {
-            "hjkl mover · Esp marcar · x/u · c cap · p pegar · m md · 1-4 IA · / nota · q/Esc salir"
+            "hjkl move · Space pick · x/u · c cap · p paste · m md · 1-4 AI · / note · q/Esc quit"
         }
         write(mut v, "keys", footer_hints, 9.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
     }

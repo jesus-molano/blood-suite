@@ -8,7 +8,7 @@ const FRAME_MS: u64 = 16
 const IDLE_MS: u64 = 100
 /// How often `active-palette.json` is polled for atomic theme updates.
 const PALETTE_POLL_NS: u64 = 1_500_000_000
-const USAGE: str = "Uso: cachy-cockpit [--window] [--toggle] | --screenshot RUTA.png | --help"
+const USAGE: str = "Usage: cachy-cockpit [--window] [--toggle] | --screenshot PATH.png | --help"
 
 @derive(Eq, Show)
 pub enum Cli {
@@ -50,11 +50,11 @@ fn run_wish(mut s: Snapshot, mut q: Jobs, wish: Msg) needs { std.sys.Process, st
     match wish {
         .Quit => {}
         .Refresh => q.refresh(mut s)
-        .SetProvider(i) => q.act(mut s, ["ai-provider", "set", PROVIDER_IDS[i].clone()], "Cambiar a ${PROVIDER_LABELS[i]}", .Some(.Provider))
-        .SetFocus(i) => q.act(mut s, ["desktop-focus-mode", FOCUS_IDS[i].clone()], "Modo ${FOCUS_LABELS[i]}", .Some(.Focus))
-        .ToggleScanout => q.act(mut s, ["direct-scanout-toggle"], "Alternar direct scanout", .Some(.Scanout))
-        .CycleAudio => q.act(mut s, [resolve_audio_cycle_helper()], "Rotar salida", .Some(.Audio))
-        .OpenPort(n) => q.launch_detached(mut s, ["xdg-open", "http://127.0.0.1:$n"], "Abrir puerto $n")
+        .SetProvider(i) => q.act(mut s, ["ai-provider", "set", PROVIDER_IDS[i].clone()], "Switch to ${PROVIDER_LABELS[i]}", .Some(.Provider))
+        .SetFocus(i) => q.act(mut s, ["desktop-focus-mode", FOCUS_IDS[i].clone()], "${FOCUS_LABELS[i]} mode", .Some(.Focus))
+        .ToggleScanout => q.act(mut s, ["direct-scanout-toggle"], "Toggle direct scanout", .Some(.Scanout))
+        .CycleAudio => q.act(mut s, [resolve_audio_cycle_helper()], "Cycle output", .Some(.Audio))
+        .OpenPort(n) => q.launch_detached(mut s, ["xdg-open", "http://127.0.0.1:$n"], "Open port $n")
         .SelectPortNext | .SelectPortPrev | .OpenSelectedPort => {}
     }
 }
@@ -74,7 +74,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
     let lock: Option<cachy_kit.InstanceLock> = if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let acquired = cachy_kit.acquire(rt_dir, APP_NAME, toggle) catch {
             std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
-                return fail_with("no se pudo adquirir el bloqueo de instancia única")
+                return fail_with("could not acquire single-instance lock")
             }
         }
         match acquired {
@@ -92,7 +92,7 @@ priv fn run_panel(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.
     let initial_palette = watch.current
     let opts = ui.WaylandOptions { layer: .Some(.Top), top: .Some(56), right: .Some(18) }
     let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, initial_palette, opts, standard)
-    if !sh.is_open() { return fail_with("no se pudo abrir la ventana (Wayland o Vulkan no disponible)") }
+    if !sh.is_open() { return fail_with("could not open window (Wayland or Vulkan unavailable)") }
     defer sh.close()
     let _ = noctalia_ui.load_fonts(mut sh)
     let _ = noctalia_ui.load_icons(mut sh)
@@ -135,10 +135,10 @@ priv fn run_screenshot(path: str) -> u8 needs { ui.WindowHost, std.sys.Process, 
     let watch = start_theme_watch()
     let palette = watch.current
     let sh = noctalia_ui.open_headless(PANEL_W, PANEL_H, TITLE, palette)
-    if !sh.is_open() { return fail_with("no se pudo abrir la superficie GPU sin ventana") }
+    if !sh.is_open() { return fail_with("could not open headless GPU surface") }
     defer sh.close()
-    if !noctalia_ui.load_fonts(mut sh) { return fail_with("no se encontró ninguna fuente del sistema") }
-    if !noctalia_ui.load_icons(mut sh) { return fail_with("no se encontró ninguna fuente de iconos") }
+    if !noctalia_ui.load_fonts(mut sh) { return fail_with("no system font found") }
+    if !noctalia_ui.load_icons(mut sh) { return fail_with("no icon font found") }
     let s = Snapshot { palette }
     let q = Jobs.new()
     q.refresh(mut s)
@@ -148,7 +148,7 @@ priv fn run_screenshot(path: str) -> u8 needs { ui.WindowHost, std.sys.Process, 
     w.input_with(mut s, .Tick { now_ns: std.sys.Clock.now() }, draw, on)
     let kind = w.step_host_with(s, mut sh, draw)
     let _ = sh.present_offscreen(mut w, kind, false)
-    if !sh.screenshot(path) { return fail_with("no se pudo guardar $path") }
+    if !sh.screenshot(path) { return fail_with("could not save $path") }
     0
 }
 

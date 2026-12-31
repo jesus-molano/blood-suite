@@ -36,10 +36,10 @@ pub enum StepState { Waiting, Running, Ok, Warn, Error }
 
 pub fn StepState.label(s: StepState) -> str {
     match s {
-        .Waiting => "En espera"
-        .Running => "En curso"
+        .Waiting => "Waiting"
+        .Running => "Running"
         .Ok => "OK"
-        .Warn => "Aviso"
+        .Warn => "Warning"
         .Error => "Error"
     }
 }
@@ -315,10 +315,10 @@ pub fn State.has_conflicts(s: State) -> bool {
 
 /// Why there is nothing to publish, or "" when the button can open its dialog.
 pub fn State.ship_problem(s: State) -> str {
-    if !s.repo.error.is_empty() { return "No se pudo leer el repositorio" }
-    if s.has_conflicts() { return "Hay conflictos de Git sin resolver" }
-    if s.repo.branch.is_empty() { return "HEAD separado: cambia a una rama" }
-    if s.repo.files.is_empty() && s.repo.ahead == 0 { return "Nada que subir todavía" }
+    if !s.repo.error.is_empty() { return "Could not read the repository" }
+    if s.has_conflicts() { return "There are unresolved Git conflicts" }
+    if s.repo.branch.is_empty() { return "Detached HEAD: switch to a branch" }
+    if s.repo.files.is_empty() && s.repo.ahead == 0 { return "Nothing to push yet" }
     ""
 }
 
@@ -345,7 +345,7 @@ pub fn State.ahead_notice(s: State) -> str {
     if s.repo.ahead == 0 || !is_protected(s.repo.branch) { return "" }
     let b = s.repo.branch
     let n = if s.repo.ahead == 1 { "1 commit" } else { "${s.repo.ahead} commits" }
-    "La rama nueva incluirá $n de $b sin publicar. Tu $b local seguirá $n por delante de origin/$b hasta que se fusione el pull request."
+    "The new branch will include $n not yet pushed from $b. Your local $b will stay $n ahead of origin/$b until the pull request is merged."
 }
 
 @derive(Copy, Eq, Show)
@@ -383,13 +383,13 @@ priv fn check(label: str, argv: Vec<str>) -> Step { Step { soft: true, ..exec(la
 pub fn plan_update(full: bool) -> Vec<Step> {
     let steps: Vec<Step> = []
     if full {
-        steps.push(exec("Traer novedades de origin", ["git", "fetch", "--prune", "origin"]))
-        steps.push(exec("Avanzar main sin mezclar", ["git", "pull", "--ff-only"]))
+        steps.push(exec("Fetch updates from origin", ["git", "fetch", "--prune", "origin"]))
+        steps.push(exec("Fast-forward main", ["git", "pull", "--ff-only"]))
     }
     // Without a terminal chezmoi cannot ask, so a file edited on this machine must stop it.
-    steps.push(exec("Aplicar con chezmoi", ["chezmoi", "apply", "--no-tty", "--error-on-conflict"]))
-    steps.push(check("Verificar capa IA", ["just", "ai-check"]))
-    steps.push(check("Salud del sistema", ["dotf", "doctor"]))
+    steps.push(exec("Apply with chezmoi", ["chezmoi", "apply", "--no-tty", "--error-on-conflict"]))
+    steps.push(check("Verify the AI layer", ["just", "ai-check"]))
+    steps.push(check("Check system health", ["dotf", "doctor"]))
     steps
 }
 
@@ -403,24 +403,24 @@ pub fn plan_adopt(changes: Vec<Change>) -> Vec<Step> {
         seen.push(Reviewed { path: c.from.clone(), bytes: c.seen.clone() })
         if c.replaces { saved.push(c.to.clone()) }
         if c.origin == .Palette {
-            writes.push(Step { label: "Guardar ${base_name(c.to)}", task: .Save { file: Reviewed { path: c.to.clone(), bytes: c.seen.clone() } } })
+            writes.push(Step { label: "Save ${base_name(c.to)}", task: .Save { file: Reviewed { path: c.to.clone(), bytes: c.seen.clone() } } })
             // Left there, it would look pending again as soon as Git's copy is edited.
-            writes.push(Step { label: "Archivar ${base_name(c.from)}", soft: true, task: .Archive { file: Reviewed { path: c.from.clone(), bytes: c.seen.clone() }, saved: c.to.clone() } })
+            writes.push(Step { label: "Archive ${base_name(c.from)}", soft: true, task: .Archive { file: Reviewed { path: c.from.clone(), bytes: c.seen.clone() }, saved: c.to.clone() } })
         } else {
-            writes.push(exec("Adoptar ${c.title}", ["chezmoi", "re-add", "--no-tty", "--", c.from.clone()]))
+            writes.push(exec("Adopt ${c.title}", ["chezmoi", "re-add", "--no-tty", "--", c.from.clone()]))
         }
     }
     if writes.is_empty() { return [] }
-    let steps: Vec<Step> = [Step { label: "Comprobar que nada ha cambiado", task: .Unchanged { files: seen } }]
-    if !saved.is_empty() { steps.push(Step { label: "Copia de seguridad", task: .Backup { paths: saved } }) }
+    let steps: Vec<Step> = [Step { label: "Check that nothing changed", task: .Unchanged { files: seen } }]
+    if !saved.is_empty() { steps.push(Step { label: "Back up replaced files", task: .Backup { paths: saved } }) }
     steps.append_move(move writes)
     steps
 }
 
 /// Commits exactly the reviewed files, and never on a protected branch.
 pub fn plan_ship(repo: Repo, subject: str, branch: str, push: bool) -> Vec<Step> {
-    let steps: Vec<Step> = [Step { label: "Comprobar que nada ha cambiado", task: .SameRepo { head: repo.head.clone(), files: repo.files.clone() } }]
-    if branch != repo.branch { steps.push(exec("Crear rama $branch", ["git", "switch", "-c", branch.clone()])) }
+    let steps: Vec<Step> = [Step { label: "Check that nothing changed", task: .SameRepo { head: repo.head.clone(), files: repo.files.clone() } }]
+    if branch != repo.branch { steps.push(exec("Create branch $branch", ["git", "switch", "-c", branch.clone()])) }
     if !repo.files.is_empty() {
         let add: Vec<str> = ["git", "--literal-pathspecs", "add", "-A", "--"]
         let pending = false
@@ -430,10 +430,10 @@ pub fn plan_ship(repo: Repo, subject: str, branch: str, push: bool) -> Vec<Step>
                 pending = true
             }
         }
-        if pending { steps.push(exec("Preparar ${repo.files.len()} archivos", add)) }
-        steps.push(exec("Crear commit", ["git", "commit", "-m", subject.clone()]))
+        if pending { steps.push(exec("Stage files (${repo.files.len()})", add)) }
+        steps.push(exec("Create commit", ["git", "commit", "-m", subject.clone()]))
     }
-    if push { steps.push(exec("Subir a origin", ["git", "push", "-u", "origin", "HEAD:refs/heads/$branch"])) }
+    if push { steps.push(exec("Push to origin", ["git", "push", "-u", "origin", "HEAD:refs/heads/$branch"])) }
     steps
 }
 
@@ -535,18 +535,18 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Close => if s.modal == .None { s.log_step = .None } else { s.modal = .None }
         .ConfirmUpdate => {
-            if s.modal == .Update { s.start("Actualizar y aplicar", plan_update(s.full_update())) }
+            if s.modal == .Update { s.start("Update", plan_update(s.full_update())) }
         }
         .ConfirmAdopt => {
-            if s.modal == .Adopt { s.start("Traer cambios a dotfiles", plan_adopt(s.changes)) }
+            if s.modal == .Adopt { s.start("Pull changes", plan_adopt(s.changes)) }
         }
         .ConfirmShip { push } => {
             if s.modal == .Ship && s.can_ship(push) {
-                s.start(if push { "Revisar y subir" } else { "Guardar en un commit" }, plan_ship(s.repo, s.subject(), s.ship_branch(), push))
+                s.start(if push { "Push" } else { "Commit" }, plan_ship(s.repo, s.subject(), s.ship_branch(), push))
             }
         }
-        .RunCheck => s.start("Comprobación", [check("Simulación completa", ["just", "check"])])
-        .RunDoctor => s.start("Salud", [check("dotf doctor", ["dotf", "doctor"])])
+        .RunCheck => s.start("Simulation", [check("Full simulation", ["just", "check"])])
+        .RunDoctor => s.start("Health check", [check("dotf doctor", ["dotf", "doctor"])])
         .Move(to) => {
             s.jump(to)
             cmds.focus(ui.Id.none())

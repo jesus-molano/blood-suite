@@ -11,15 +11,15 @@ test "a voice order goes through every phase" {
     send(mut s, .Talk)
     s.recorded()
     assert s.phase == .Transcribing
-    s.transcribed(.Some("Estado de los threads"))
+    s.transcribed(.Some("Thread status"))
     assert s.phase == .Thinking
-    assert s.heard == "Estado de los threads"
-    s.replied(" Todo en verde.\n")
+    assert s.heard == "Thread status"
+    s.replied(" All green.\n")
     assert s.phase == .Answered
     assert s.history.len() == 1
-    assert s.history[0].answer == "Todo en verde."
+    assert s.history[0].answer == "All green."
     assert s.heard.is_empty()
-    assert s.wishes == [Wish.Record, .StopRecording, .Ask { text: "Estado de los threads", linked: .None }]
+    assert s.wishes == [Wish.Record, .StopRecording, .Ask { text: "Thread status", linked: .None }]
 }
 
 test "silence, missing access and empty replies end in Failed" {
@@ -28,7 +28,7 @@ test "silence, missing access and empty replies end in Failed" {
     assert s.phase == .Failed
     assert !s.error.is_empty()
     s = Session { phase: .Thinking }
-    s.replied("SIN_ACCESO_T3")
+    s.replied("NO_T3_ACCESS")
     assert s.phase == .Failed
     assert s.error.contains("MCP")
     s = Session { phase: .Thinking }
@@ -41,14 +41,14 @@ test "typing sends once, and a busy session keeps the draft" {
     let s = Session {}
     send(mut s, .Submit)
     assert s.phase == .Ready
-    send(mut s, .Draft("Resume hoy"))
+    send(mut s, .Draft("Summarize today"))
     send(mut s, .Submit)
     assert s.phase == .Thinking
     assert s.draft.is_empty()
-    send(mut s, .Draft("Otra"))
+    send(mut s, .Draft("Another"))
     send(mut s, .Submit)
     send(mut s, .Quick(0))
-    assert s.draft == "Otra"
+    assert s.draft == "Another"
     assert s.wishes.len() == 1
 }
 
@@ -57,8 +57,8 @@ test "cancelling returns to Ready and late results are ignored" {
     send(mut s, .Talk)
     assert s.phase == .Ready
     assert s.wishes == [Wish.Cancel]
-    s.replied("tarde")
-    s.transcribed(.Some("tarde"))
+    s.replied("late")
+    s.transcribed(.Some("late"))
     assert s.phase == .Ready
     assert s.is_blank()
 }
@@ -66,11 +66,11 @@ test "cancelling returns to Ready and late results are ignored" {
 test "history keeps the last turns" {
     let s = Session {}
     for i in 0..HISTORY_LIMIT + 3 {
-        s.ask("orden $i")
-        s.replied("respuesta $i")
+        s.ask("order $i")
+        s.replied("reply $i")
     }
     assert s.history.len() == HISTORY_LIMIT
-    assert s.history[0].user == "orden 3"
+    assert s.history[0].user == "order 3"
 }
 
 test "linking goes back to the conversation and every question carries the context until it is dropped" {
@@ -82,15 +82,15 @@ test "linking goes back to the conversation and every question carries the conte
     send(mut s, .LinkRepo)
     assert s.tab == .Voice
     let c = s.trees.repos[0].context()
-    assert c.title() == "Contexto: demo (main)"
-    s.ask("uno")
+    assert c.title() == "Context: demo (main)"
+    s.ask("one")
     // Dropping the context does not change a question already sent.
     send(mut s, .Unlink)
-    assert s.wishes == [Wish.Ask { text: "uno", linked: .Some(c) }]
-    s.replied("hecho")
+    assert s.wishes == [Wish.Ask { text: "one", linked: .Some(c) }]
+    s.replied("done")
     s.wishes = []
-    s.ask("dos")
-    assert s.wishes == [Wish.Ask { text: "dos", linked: .None }]
+    s.ask("two")
+    assert s.wishes == [Wish.Ask { text: "two", linked: .None }]
 }
 
 test "the linked context follows new readings of its repository" {
@@ -101,19 +101,19 @@ test "the linked context follows new readings of its repository" {
     assert s.linked is .Some(c) && c.changed == 5
     // One that can no longer be read keeps the last good details.
     let broken = sample_repo("demo", 0)
-    broken.open_error = "falta HEAD"
+    broken.open_error = "missing HEAD"
     s.scanned([broken], ReviewedStore {})
     assert s.linked is .Some(c) && c.changed == 5
 }
 
 test "a broken repository cannot be linked" {
-    let broken = sample_repo("roto", 0)
-    broken.open_error = "falta HEAD"
+    let broken = sample_repo("broken", 0)
+    broken.open_error = "missing HEAD"
     let s = Session { tab: .Trees, trees: Trees { loaded: true, repos: [broken] } }
     send(mut s, .LinkRepo)
     assert s.tab == .Trees
     assert s.linked.is_none()
-    assert s.notice.contains("error")
+    assert s.notice == "Can't link an unreadable repository"
 }
 
 test "repositories are read again only when old, needed and nothing is running" {
@@ -135,7 +135,7 @@ test "chimes, the normal window and the tabs are options, off by default" {
     assert parse_args([]) == .Some(Launch {})
     assert parse_args(["--chimes"]) == .Some(Launch { chimes: true })
     assert parse_args(["--worktrees", "--window", "--toggle"]) == .Some(Launch { tab: .Trees, standard: true, toggle: true })
-    assert parse_args(["--otra"]).is_none()
+    assert parse_args(["--other"]).is_none()
     assert !Tools { whisper_model: "", t3: "" }.chimes
 }
 

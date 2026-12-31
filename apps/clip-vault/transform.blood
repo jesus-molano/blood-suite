@@ -55,13 +55,13 @@ pub struct TransformError {
 
 pub fn ClipKind.label(k: ClipKind) -> str {
     match k {
-        .Empty => "Vacío"
+        .Empty => "Empty"
         .Json => "JSON"
         .Jwt => "JWT"
         .Color => "Color"
         .Url => "URL"
         .Base64 => "Base64"
-        .Text => "Texto"
+        .Text => "Text"
     }
 }
 
@@ -107,9 +107,9 @@ priv fn wcag_grade(ratio: f64) -> str {
     } else if ratio >= 4.5 {
         "AA"
     } else if ratio >= 3.0 {
-        "AA grande"
+        "AA large"
     } else {
-        "Bajo"
+        "Fail"
     }
 }
 
@@ -153,9 +153,9 @@ pub fn parse_color_info(raw: str) -> Option<ColorInfo> {
 /// Formats valid JSON with 2-space indentation using `std.json.format_pretty`.
 pub fn json_pretty(raw: str) -> str fails { TransformError } {
     let trimmed = raw.trim()
-    if trimmed.is_empty() { fail TransformError { message: "JSON vacío" } }
+    if trimmed.is_empty() { fail TransformError { message: "Empty JSON" } }
     std.json.format_pretty(trimmed) catch {
-        std.json.Bad { .. } => fail TransformError { message: "JSON inválido" }
+        std.json.Bad { .. } => fail TransformError { message: "Invalid JSON" }
     }
 }
 
@@ -183,7 +183,7 @@ pub fn json_minify(raw: str) -> str fails { TransformError } {
             out.push_byte(c)
         }
     }
-    out.to_str() catch { std.Malformed { .. } => fail TransformError { message: "UTF-8 inválido" } }
+    out.to_str() catch { std.Malformed { .. } => fail TransformError { message: "Invalid UTF-8" } }
 }
 
 /// Encodes UTF-8 text as standard Base64.
@@ -194,7 +194,7 @@ pub fn base64_encode(raw: str) -> str {
 /// Decodes standard or URL-safe Base64 (with or without padding) into clean UTF-8 text.
 pub fn base64_decode(raw: str) -> str fails { TransformError } {
     let trimmed = raw.trim()
-    if trimmed.is_empty() { fail TransformError { message: "Base64 vacío" } }
+    if trimmed.is_empty() { fail TransformError { message: "Empty Base64" } }
     // Allow line-wrapped Base64 by removing ASCII CR/LF only.
     let clean = std.bytes.Bytes.with_capacity(trimmed.len())
     let url_safe = false
@@ -204,13 +204,13 @@ pub fn base64_decode(raw: str) -> str fails { TransformError } {
         if c == '-' || c == '_' { url_safe = true }
         clean.push_byte(c)
     }
-    if clean.is_empty() { fail TransformError { message: "Base64 vacío" } }
+    if clean.is_empty() { fail TransformError { message: "Empty Base64" } }
     let alphabet: std.enc.Base64 = if url_safe { .UrlNoPad } else { .Standard }
     let decoded = std.enc.base64_decode_vec_with(clean.view_of(), alphabet, .Lenient) catch {
-        std.Malformed { .. } => fail TransformError { message: "Base64 inválido" }
+        std.Malformed { .. } => fail TransformError { message: "Invalid Base64" }
     }
     std.text.from_utf8(decoded) catch {
-        std.Malformed { .. } => fail TransformError { message: "Los bytes decodificados no son UTF-8 válido" }
+        std.Malformed { .. } => fail TransformError { message: "Decoded bytes are not valid UTF-8" }
     }
 }
 
@@ -227,7 +227,7 @@ pub fn url_decode(raw: str) -> str fails { TransformError } {
     let with_spaces = raw.replace("+", " ")
     let out = ""
     std.url.decode_component(with_spaces, mut out) catch {
-        std.Malformed { .. } => fail TransformError { message: "Secuencia %XX inválida" }
+        std.Malformed { .. } => fail TransformError { message: "Invalid %XX escape" }
     }
     out
 }
@@ -236,32 +236,32 @@ pub fn url_decode(raw: str) -> str fails { TransformError } {
 pub fn jwt_decode(raw: str) -> JwtDecoded fails { TransformError } {
     let trimmed = raw.trim()
     let parts = trimmed.split(".")
-    if parts.len() != 3 { fail TransformError { message: "Un JWT requiere 3 segmentos separados por punto" } }
+    if parts.len() != 3 { fail TransformError { message: "A JWT needs 3 dot-separated segments" } }
     if parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() {
-        fail TransformError { message: "Segmento JWT vacío" }
+        fail TransformError { message: "Empty JWT segment" }
     }
     let h_bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(parts[0]), .UrlNoPad, .Lenient) catch {
-        std.Malformed { .. } => fail TransformError { message: "Cabecera JWT Base64URL inválida" }
+        std.Malformed { .. } => fail TransformError { message: "Invalid Base64URL in JWT header" }
     }
     let p_bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(parts[1]), .UrlNoPad, .Lenient) catch {
-        std.Malformed { .. } => fail TransformError { message: "Payload JWT Base64URL inválido" }
+        std.Malformed { .. } => fail TransformError { message: "Invalid Base64URL in JWT payload" }
     }
     let h_raw = std.text.from_utf8(h_bytes) catch {
-        std.Malformed { .. } => fail TransformError { message: "Cabecera JWT no es UTF-8" }
+        std.Malformed { .. } => fail TransformError { message: "JWT header is not UTF-8" }
     }
     let p_raw = std.text.from_utf8(p_bytes) catch {
-        std.Malformed { .. } => fail TransformError { message: "Payload JWT no es UTF-8" }
+        std.Malformed { .. } => fail TransformError { message: "JWT payload is not UTF-8" }
     }
     let h_trim = h_raw.trim()
     let p_trim = p_raw.trim()
     if !h_trim.starts_with("{") || !p_trim.starts_with("{") {
-        fail TransformError { message: "Cabecera o payload JWT no son objetos JSON" }
+        fail TransformError { message: "JWT header or payload is not a JSON object" }
     }
     let header = json_pretty(h_trim)?
     let payload = json_pretty(p_trim)?
     let sig_len = parts[2].len()
-    let notice = "Solo lectura: firma sin verificación criptográfica ($sig_len caracteres)"
-    let combined = "// Cabecera (header)\n$header\n\n// Carga útil (payload)\n$payload"
+    let notice = "Read-only: signature not verified ($sig_len chars)"
+    let combined = "// Header\n$header\n\n// Payload\n$payload"
     JwtDecoded { header, payload, combined, notice }
 }
 
@@ -516,6 +516,10 @@ priv fn count_lines(raw: str) -> u64 {
     n
 }
 
+priv fn lines_label(n: u64) -> str {
+    if n == 1 { "1 line" } else { "$n lines" }
+}
+
 /// Classifies clipboard text and builds ordered pure transformations with live outputs.
 pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
     let trimmed = raw.trim()
@@ -523,7 +527,7 @@ pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
         return TransformAnalysis {
             kind: .Empty
             kind_label: ClipKind.Empty.label()
-            summary: "Portapapeles vacío"
+            summary: "Clipboard is empty"
             color: .None
             items: []
         }
@@ -532,39 +536,39 @@ pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
     let items: Vec<TransformItem> = []
     let kind: ClipKind = .Text
     let color_info: Option<ColorInfo> = .None
-    let summary = "${raw.len()} B · ${count_lines(raw)} lín."
+    let summary = "${raw.len()} B · ${lines_label(count_lines(raw))}"
 
     // 1. Color (#hex / rgb / rgba)
     if parse_color_info(trimmed) is .Some(ci) {
         kind = .Color
-        summary = "${ci.hex} · WCAG blanco ${format_ratio_2(ci.contrast_white)}:1 (${ci.wcag_white}) · negro ${format_ratio_2(ci.contrast_black)}:1 (${ci.wcag_black})"
+        summary = "${ci.hex} · WCAG white ${format_ratio_2(ci.contrast_white)}:1 (${ci.wcag_white}) · black ${format_ratio_2(ci.contrast_black)}:1 (${ci.wcag_black})"
         if ci.input_was_hex {
             items.push(TransformItem {
                 id: "color-rgb"
-                label: "Convertir a rgb(...)"
-                hint: "Formato CSS RGB"
+                label: "Hex → RGB"
+                hint: "CSS rgb() notation"
                 output: ci.rgb_css.clone()
                 recommended: true
             })
             items.push(TransformItem {
                 id: "color-hex"
-                label: "Normalizar #hex"
-                hint: "Hexadecimal minúscula"
+                label: "Normalize Hex"
+                hint: "Lowercase #rrggbb"
                 output: ci.hex.clone()
                 recommended: true
             })
         } else {
             items.push(TransformItem {
                 id: "color-hex"
-                label: "Convertir a #hex"
-                hint: "Formato hexadecimal"
+                label: "RGB → Hex"
+                hint: "Lowercase #rrggbb"
                 output: ci.hex.clone()
                 recommended: true
             })
             items.push(TransformItem {
                 id: "color-rgb"
-                label: "Normalizar rgb(...)"
-                hint: "Formato CSS RGB"
+                label: "Normalize RGB"
+                hint: "CSS rgb() notation"
                 output: ci.rgb_css.clone()
                 recommended: true
             })
@@ -577,27 +581,27 @@ pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
         let jwt_res = try jwt_decode(trimmed)
         if jwt_res is .Ok(jwt) {
             kind = .Jwt
-            summary = "JWT de 3 segmentos · lectura sin verificar firma"
+            summary = "3-segment JWT · signature not verified"
             items.push(TransformItem {
                 id: "jwt-full"
-                label: "Decodificar JWT (header + payload)"
-                hint: "JSON legible · solo lectura"
+                label: "Decode JWT"
+                hint: "Header + payload · read-only"
                 output: jwt.combined
                 warning: jwt.notice.clone()
                 recommended: true
             })
             items.push(TransformItem {
                 id: "jwt-payload"
-                label: "JWT solo payload"
-                hint: "JSON formateado (2 espacios)"
+                label: "JWT payload only"
+                hint: "Pretty JSON (2-space indent)"
                 output: jwt.payload
                 warning: jwt.notice.clone()
                 recommended: true
             })
             items.push(TransformItem {
                 id: "jwt-header"
-                label: "JWT solo cabecera"
-                hint: "JSON formateado (2 espacios)"
+                label: "JWT header only"
+                hint: "Pretty JSON (2-space indent)"
                 output: jwt.header
                 warning: jwt.notice
                 recommended: false
@@ -611,35 +615,35 @@ pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
         if pretty_res is .Ok(pretty) {
             kind = .Json
             let minified = json_minify(trimmed) catch { TransformError { .. } => trimmed.clone() }
-            summary = "JSON válido · ${raw.len()} B → ${count_lines(pretty)} líneas"
+            summary = "Valid JSON · ${raw.len()} B → ${lines_label(count_lines(pretty))}"
             let already_pretty = count_lines(trimmed) > 1
             if already_pretty {
                 items.push(TransformItem {
                     id: "json-minify"
-                    label: "Minificar JSON"
-                    hint: "Compactar en una línea"
+                    label: "Minify JSON"
+                    hint: "Compact to a single line"
                     output: minified
                     recommended: true
                 })
                 items.push(TransformItem {
                     id: "json-pretty"
-                    label: "Formatear JSON (2 espacios)"
-                    hint: "Reindentar limpio"
+                    label: "Pretty JSON"
+                    hint: "Reindent with 2 spaces"
                     output: pretty
                     recommended: true
                 })
             } else {
                 items.push(TransformItem {
                     id: "json-pretty"
-                    label: "Formatear JSON (2 espacios)"
-                    hint: "Indentar legible"
+                    label: "Pretty JSON"
+                    hint: "Indent with 2 spaces"
                     output: pretty
                     recommended: true
                 })
                 items.push(TransformItem {
                     id: "json-minify"
-                    label: "Minificar JSON"
-                    hint: "Compactar en una línea"
+                    label: "Minify JSON"
+                    hint: "Compact to a single line"
                     output: minified
                     recommended: true
                 })
@@ -653,20 +657,20 @@ pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
         if (try url_decode(trimmed)) is .Ok(dec) { url_decoded_opt = .Some(dec) }
         if kind is .Text {
             kind = .Url
-            summary = "URL / texto codificado · ${trimmed.len()} B"
+            summary = "URL / encoded text · ${trimmed.len()} B"
             if url_decoded_opt is .Some(dec) {
                 items.push(TransformItem {
                     id: "url-decode"
-                    label: "Decodificar URL (%XX, +)"
-                    hint: "UTF-8 legible"
+                    label: "URL Decode"
+                    hint: "Resolve %XX escapes and +"
                     output: dec.clone()
                     recommended: true
                 })
             }
             items.push(TransformItem {
                 id: "url-encode"
-                label: "Codificar URL"
-                hint: "Escapar como componente"
+                label: "URL Encode"
+                hint: "Escape as a URL component"
                 output: url_encode(raw)
                 recommended: true
             })
@@ -677,18 +681,18 @@ pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
     let b64_decoded_opt = looks_like_base64(trimmed)
     if kind is .Text && b64_decoded_opt is .Some(dec) {
         kind = .Base64
-        summary = "Base64 válido · decodifica a ${dec.len()} B UTF-8"
+        summary = "Valid Base64 · decodes to ${dec.len()} B UTF-8"
         items.push(TransformItem {
             id: "b64-decode"
-            label: "Decodificar Base64"
-            hint: "UTF-8 limpio"
+            label: "Base64 Decode"
+            hint: "To UTF-8 text"
             output: dec.clone()
             recommended: true
         })
         items.push(TransformItem {
             id: "b64-encode"
-            label: "Codificar Base64"
-            hint: "Estándar RFC 4648"
+            label: "Base64 Encode"
+            hint: "Standard RFC 4648"
             output: base64_encode(raw)
             recommended: false
         })
@@ -699,8 +703,8 @@ pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
     if ansi_present {
         items.push(TransformItem {
             id: "strip-ansi"
-            label: "Limpiar escapes ANSI"
-            hint: "Elimina colores y códigos CSI/OSC"
+            label: "Strip ANSI"
+            hint: "Remove colors and CSI/OSC codes"
             output: strip_ansi(raw)
             recommended: true
         })
@@ -710,65 +714,65 @@ pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
     if !ansi_present {
         items.push(TransformItem {
             id: "strip-ansi"
-            label: "Limpiar escapes ANSI"
-            hint: "Quitar secuencias de terminal"
+            label: "Strip ANSI"
+            hint: "Remove terminal escape codes"
             output: strip_ansi(raw)
         })
     }
     items.push(TransformItem {
         id: "trim-clean"
-        label: "Recortar espacios y vacías"
-        hint: "Limpia márgenes y líneas en blanco"
+        label: "Trim"
+        hint: "Trim lines and drop blank ones"
         output: trim_clean(raw)
     })
     items.push(TransformItem {
         id: "single-line"
-        label: "Una sola línea"
-        hint: "Colapsar saltos y espacios"
+        label: "Single line"
+        hint: "Collapse line breaks and spaces"
         output: to_single_line(raw)
     })
     items.push(TransformItem {
         id: "snake-case"
         label: "snake_case"
-        hint: "Identificador con guión bajo"
+        hint: "Underscore-separated identifier"
         output: to_snake_case(raw)
     })
     items.push(TransformItem {
         id: "camel-case"
         label: "camelCase"
-        hint: "Identificador camelCase"
+        hint: "Capitalized inner words"
         output: to_camel_case(raw)
     })
     items.push(TransformItem {
         id: "kebab-case"
         label: "kebab-case"
-        hint: "Identificador con guión medio"
+        hint: "Hyphen-separated identifier"
         output: to_kebab_case(raw)
     })
     items.push(TransformItem {
         id: "upper"
-        label: "MAYÚSCULAS"
-        hint: "Convertir a mayúsculas"
+        label: "UPPER"
+        hint: "Convert to uppercase"
         output: to_upper(raw)
     })
     items.push(TransformItem {
         id: "lower"
-        label: "minúsculas"
-        hint: "Convertir a minúsculas"
+        label: "lower"
+        hint: "Convert to lowercase"
         output: to_lower(raw)
     })
     if !(kind is .Base64) {
         items.push(TransformItem {
             id: "b64-encode"
-            label: "Codificar Base64"
-            hint: "Estándar RFC 4648"
+            label: "Base64 Encode"
+            hint: "Standard RFC 4648"
             output: base64_encode(raw)
         })
         if b64_decoded_opt is .Some(dec) {
             items.push(TransformItem {
                 id: "b64-decode"
-                label: "Decodificar Base64"
-                hint: "UTF-8 limpio"
+                label: "Base64 Decode"
+                hint: "To UTF-8 text"
                 output: dec.clone()
             })
         }
@@ -776,16 +780,16 @@ pub fn analyze_clipboard(raw: str) -> TransformAnalysis {
     if !(kind is .Url) {
         items.push(TransformItem {
             id: "url-encode"
-            label: "Codificar URL"
-            hint: "Escapar como componente"
+            label: "URL Encode"
+            hint: "Escape as a URL component"
             output: url_encode(raw)
         })
         if raw.contains("%") || raw.contains("+") {
             if (try url_decode(raw)) is .Ok(dec) {
                 items.push(TransformItem {
                     id: "url-decode"
-                    label: "Decodificar URL (%XX, +)"
-                    hint: "UTF-8 legible"
+                    label: "URL Decode"
+                    hint: "Resolve %XX escapes and +"
                     output: dec
                 })
             }

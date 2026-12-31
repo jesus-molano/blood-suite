@@ -45,7 +45,7 @@ priv fn read_window(c: std.json.Cursor) -> QuotaWindow fails { std.json.Bad } {
     QuotaWindow {
         name: c.opt_str("window")? ?? ""
         remaining: c.opt_u64("remaining")?
-        reset: spanish_reset(c.opt_str("reset")? ?? "")
+        reset: c.opt_str("reset")? ?? ""
     }
 }
 
@@ -80,14 +80,6 @@ pub fn parse_hub(text: str) -> Hub fails { std.json.Bad } {
         providers.push(read_quota(p)?)
     }
     Hub { active: root.opt_str("active")? ?? "", providers }
-}
-
-fn spanish_reset(reset: str) -> str {
-    if reset.starts_with("in ") {
-        let tail: view str = reset[3..reset.len()]
-        return "en $tail"
-    }
-    reset.clone()
 }
 
 pub fn parse_focus(text: str) -> Option<FocusMode> {

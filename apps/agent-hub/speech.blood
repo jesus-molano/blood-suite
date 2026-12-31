@@ -16,7 +16,7 @@ const CHIME_RATE: u32 = 48000
 /// Lowercases `text` and keeps only its words, separated by single spaces.
 fn plain_words(text: str) -> str {
     let out = std.text.lower(text)
-    for mark in [".", ",", ";", ":", "¿", "?", "¡", "!", "«", "»", "\"", "…", "♪", "(", ")", "[", "]", "*", "\n", "\t"] {
+    for mark in [".", ",", ";", ":", "¿", "?", "¡", "!", "«", "»", "“", "”", "—", "\"", "…", "♪", "(", ")", "[", "]", "*", "\n", "\t"] {
         out = out.replace(mark, " ")
     }
     std.text.join(std.text.split_whitespace(out), " ")

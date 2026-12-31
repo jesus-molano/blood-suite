@@ -67,17 +67,17 @@ pub fn clock_text() -> str needs { std.sys.Clock } {
 
 /// Writes the accent into the checkout's palette and reads it back. Returns why it did not, or "".
 priv fn write_accent(path: str, item: Item, rgb: u32) -> str needs { std.sys.Fs } {
-    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return "No se pudo comprobar $path" }
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return "Could not check $path" }
     let old = read_bounded(path)
     // Taking an unreadable file for a missing one would overwrite it.
-    if there && old.is_none() { return "No se pudo leer $path" }
-    let text = std.text.from_utf8_slice(old ?? []) catch { std.Malformed { .. } => return "$path no es texto" }
+    if there && old.is_none() { return "Could not read $path" }
+    let text = std.text.from_utf8_slice(old ?? []) catch { std.Malformed { .. } => return "$path is not a text file" }
     let doc = adopted_document(item.source, text, item.info.mode, rgb) catch {
-        std.json.Bad { .. } | cachy_kit.BadColor { .. } => return "${item.info.palette_name}.json no es una paleta válida"
+        std.json.Bad { .. } | cachy_kit.BadColor { .. } => return "${item.info.palette_name}.json is not a valid palette"
     }
     let bytes = std.bytes.of_str(doc)
-    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => return "No se pudo escribir $path" }
-    if read_bounded(path) == .Some(bytes) { "" } else { "$path no coincide con lo escrito" }
+    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => return "Could not write $path" }
+    if read_bounded(path) == .Some(bytes) { "" } else { "$path does not match what was written" }
 }
 
 /// Brings the edited accent into the dotfiles and shows it at once in the other tabs. It creates no
@@ -86,21 +86,21 @@ pub fn adopt_accent(mut s: State) needs { std.sys.Fs, std.sys.Process } {
     let .Some(item) = s.look.current() else { return }
     if item.theme.is_none() { return }
     if s.run.active {
-        s.look.say("Espera a que termine «${s.run.title}».", true)
+        s.look.say("Wait for “${s.run.title}” to finish.", true)
         return
     }
     if !s.look.is_hex_valid() {
-        s.look.say("Escribe un color completo: #rrggbb.", true)
+        s.look.say("Enter a full color: #rrggbb.", true)
         return
     }
     let rgb = s.look.accent
     if !s.look.can_adopt() {
-        s.look.say("~/.dotfiles ya tiene ${hex(rgb)}.", false)
+        s.look.say("~/.dotfiles already has ${hex(rgb)}.", false)
         return
     }
     let dir = std.path.join(s.places.root, PALETTES)
     if !(std.sys.Fs.exists(dir) ?? false) {
-        s.look.say("No existe $dir", true)
+        s.look.say("$dir does not exist", true)
         return
     }
     let file = "${item.info.palette_name}.json"
@@ -108,7 +108,7 @@ pub fn adopt_accent(mut s: State) needs { std.sys.Fs, std.sys.Process } {
     // Even a failed write may have changed the file, so both views are read again.
     s.show_write(read_repo(s.places.root), std.path.join(PALETTES, file))
     s.look.refresh(load_items(s.places))
-    if problem.is_empty() { s.look.say("${hex(rgb)} guardado en $file. Pulsa 2 para revisar el diff.", false) } else { s.look.say(problem, true) }
+    if problem.is_empty() { s.look.say("${hex(rgb)} saved to $file. Press 2 to review the diff.", false) } else { s.look.say(problem, true) }
 }
 
 // ---- Applying ----
@@ -142,11 +142,11 @@ priv fn hold(mut job: Option<std.sys.IoChild>, move child: std.sys.IoChild) need
 /// Checks the job without blocking. Returns `.None` while it runs, `.Some("")` on success and the
 /// reason otherwise; any `.Some` also consumes the job.
 pub fn poll_job(mut job: Option<std.sys.IoChild>) -> Option<str> needs { std.sys.Process } {
-    let .Some(child) = job.take() else { return .Some("no hay ningún proceso en marcha") }
+    let .Some(child) = job.take() else { return .Some("no process is running") }
     let ended: Option<std.sys.Exit> = child.wait_within(0) catch {
         std.sys.IoError { kind, .. } => {
             child.abort()
-            return .Some(if kind is .TimedOut { "superó el tiempo límite" } else { "se perdió el proceso" })
+            return .Some(if kind is .TimedOut { "timed out" } else { "lost track of the process" })
         }
     }
     let .Some(exit) = ended else {
@@ -165,7 +165,7 @@ pub fn poll_job(mut job: Option<std.sys.IoChild>) -> Option<str> needs { std.sys
         .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
     }
     if exit is .Code(0) { return .Some("") }
-    let fallback = if exit is .Code(code) { "terminó con código $code" } else { "terminó por una señal" }
+    let fallback = if exit is .Code(code) { "exited with code $code" } else { "killed by a signal" }
     .Some(failure_reason(std.sys.decode_utf8_lossy(err.into_vec()), fallback))
 }
 
@@ -175,7 +175,7 @@ fn finish_job(move job: Option<std.sys.IoChild>) needs { std.sys.Process, std.sy
     let .Some(child) = move job else { return }
     let _ = child.wait() catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("$TITLE: appearance-switch no terminó al cerrar la ventana")
+            std.sys.Stdio.eprintln("$TITLE: appearance-switch did not finish when the window closed")
             return
         }
     }
@@ -185,7 +185,7 @@ fn start_apply(mut s: State, mut job: Option<std.sys.IoChild>) needs { std.sys.P
     if !s.look.can_apply() { return }
     // An update may be rewriting the very files the script reads.
     if s.run.active {
-        s.look.say("Espera a que termine «${s.run.title}».", true)
+        s.look.say("Wait for “${s.run.title}” to finish.", true)
         return
     }
     let program = cachy_kit.resolve_helper("appearance-switch", s.places.home) ?? "appearance-switch"
@@ -193,7 +193,7 @@ fn start_apply(mut s: State, mut job: Option<std.sys.IoChild>) needs { std.sys.P
     s.look.begin_apply()
     let child = start_job(cmd) catch {
         std.sys.IoError { kind, .. } => {
-            s.look.finish_apply(if kind is .NotFound { "falta appearance-switch" } else { "no se pudo ejecutar appearance-switch" })
+            s.look.finish_apply(if kind is .NotFound { "appearance-switch is not installed" } else { "appearance-switch could not be started" })
             return
         }
     }

@@ -15,12 +15,12 @@ pub enum Origin { Palette, Local, Template, Special, Removed, Incoming }
 
 pub fn Origin.label(o: Origin) -> str {
     match o {
-        .Palette => "Paleta pendiente"
-        .Local => "Cambio local"
-        .Template => "Plantilla, solo lectura"
-        .Special => "Fuente especial, solo lectura"
-        .Removed => "Borrado en tu equipo"
-        .Incoming => "Se aplicará al actualizar"
+        .Palette => "Pending palette"
+        .Local => "Local change"
+        .Template => "Template, read-only"
+        .Special => "Special source, read-only"
+        .Removed => "Deleted on this machine"
+        .Incoming => "Will be applied on update"
     }
 }
 
@@ -150,8 +150,8 @@ pub fn parse_plugins(repo_toml: str) -> Vec<Plugin> fails { toml.Error } {
             let policy = e.value.get_str("policy") ?? "?"
             let floor = e.value.get_str("minimum") ?? ""
             let version = match policy {
-                "local" => e.value.get_str("version") ?? "sin versión"
-                "review" => "≥ $floor, revisada ${e.value.get_str("reviewed") ?? "?"}"
+                "local" => e.value.get_str("version") ?? "no version"
+                "review" => "≥ $floor, reviewed ${e.value.get_str("reviewed") ?? "?"}"
                 _ => "≥ $floor"
             }
             out.push(Plugin {
@@ -195,11 +195,11 @@ pub fn FileDiff.note(text: str) -> FileDiff {
 fn untab(text: str) -> str { text.replace("\t", "    ") }
 
 pub fn build_diff(old: [u8], new: [u8]) -> FileDiff {
-    let a = std.text.from_utf8_slice(old) catch { std.Malformed { .. } => return FileDiff.note("Archivo binario: sin vista previa.") }
-    let b = std.text.from_utf8_slice(new) catch { std.Malformed { .. } => return FileDiff.note("Archivo binario: sin vista previa.") }
+    let a = std.text.from_utf8_slice(old) catch { std.Malformed { .. } => return FileDiff.note("Binary file: no preview.") }
+    let b = std.text.from_utf8_slice(new) catch { std.Malformed { .. } => return FileDiff.note("Binary file: no preview.") }
     let edits = diff.diff_lines(old, new)
     let stats = diff.stats(edits)
-    if stats.added == 0 && stats.deleted == 0 { return FileDiff.note("Mismo contenido: solo cambian permisos o atributos.") }
+    if stats.added == 0 && stats.deleted == 0 { return FileDiff.note("Same content: only permissions or attributes changed.") }
     let left = a.lines()
     let right = b.lines()
     let out: Vec<DiffLine> = []
@@ -382,18 +382,18 @@ priv fn is_commit_type(kind: str) -> bool {
 
 /// Why a subject is not a valid Conventional Commit, or "" when it is.
 pub fn commit_problem(subject: str) -> str {
-    if subject.trim().is_empty() { return "Escribe un mensaje de commit." }
-    let at = subject.find(": ") catch { NotFound => return "Falta «tipo(ámbito): resumen»." }
-    if subject[at + 2..subject.len()].trim().is_empty() { return "Falta el resumen tras los dos puntos." }
+    if subject.trim().is_empty() { return "Enter a commit message." }
+    let at = subject.find(": ") catch { NotFound => return "Use the format “type(scope): summary”." }
+    if subject[at + 2..subject.len()].trim().is_empty() { return "Add a summary after the colon." }
     let head = subject[0..at].clone()
     if head.ends_with("!") { head = head[0..head.len() - 1].clone() }
     let kind = head.clone()
     if head.ends_with(")") {
-        let open = head.find("(") catch { NotFound => return "Ámbito mal formado." }
-        if open + 2 >= head.len() { return "El ámbito está vacío." }
+        let open = head.find("(") catch { NotFound => return "The scope is malformed." }
+        if open + 2 >= head.len() { return "The scope is empty." }
         kind = head[0..open].clone()
     }
-    if !is_commit_type(kind) { return "«$kind» no es un tipo válido." }
+    if !is_commit_type(kind) { return "“$kind” is not a valid type." }
     ""
 }
 

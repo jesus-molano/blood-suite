@@ -194,11 +194,11 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
     let p = s.palette
     let div_st = v.style(ui.Style { bg: .Some(rgb(p.outline).with_alpha(0.28)) })
     v.row("header", ui.Box { h: .Fixed(24.0), gap: 10.0, align: .Center }) { mut v =>
-        write(mut v, "title", "Atajos de teclado", 17.0, noctalia_ui.FACE_TITLE, p.on_surface)
+        write(mut v, "title", TITLE, 17.0, noctalia_ui.FACE_TITLE, p.on_surface)
         v.space()
-        write(mut v, "source", if s.source == .Live { "Hyprland en vivo" } else { "Archivos .lua" }, 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
+        write(mut v, "source", if s.source == .Live { "Live Hyprland" } else { "Lua fallback" }, 11.5, noctalia_ui.FACE_BODY, p.on_surface_variant)
         v.rect("div", ui.Box { w: .Fixed(1.0), h: .Fixed(12.0), style: div_st })
-        write(mut v, "count", "${s.shown.len()} de ${s.entries.len()}", 11.5, noctalia_ui.FACE_DIGITS, p.on_surface)
+        write(mut v, "count", "${s.shown.len()} of ${s.entries.len()}", 11.5, noctalia_ui.FACE_DIGITS, p.on_surface)
     }
 }
 
@@ -220,11 +220,11 @@ priv fn search(mut v: ui.View<Msg>, s: State) {
         pressed_bg: .Some(rgb(p.surface_variant))
         pad: ui.Insets.xy(0.0, 7.0)
     })
-    let mode_label = if s.searching { "Buscar" } else { "Navegar · /" }
+    let mode_label = if s.searching { "Search" } else { "Navigate · /" }
     let mode_color = if s.searching { p.on_surface_variant } else { p.primary }
     v.row("search_bar", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center, style: bar_st }) { mut v =>
         write(mut v, "icon", noctalia_ui.ICON_SEARCH, 14.0, noctalia_ui.FACE_ICON, if s.searching { p.primary } else { p.on_surface_variant })
-        v.field("search", "Buscar atajo, acción o categoría", s.query, ui.FieldSpec { h: .Fixed(34.0), style: field_st }) { move text => Msg.Search(text) }
+        v.field("search", "Search keybinds, actions, or categories", s.query, ui.FieldSpec { h: .Fixed(34.0), style: field_st }) { move text => Msg.Search(text) }
         write(mut v, "mode", mode_label, 11.0, noctalia_ui.FACE_DIGITS, mode_color)
     }
 }
@@ -276,17 +276,17 @@ priv fn footer(mut v: ui.View<Msg>, s: State) {
         if !s.notice.is_empty() {
             write(mut v, "notice", s.notice, 11.5, noctalia_ui.FACE_STRONG, p.on_surface)
         } else if s.searching {
-            hint(mut v, 0, "^J ^K", "mover", p)
-            hint(mut v, 1, "^D ^U", "pág.", p)
-            hint(mut v, 2, "^H ^L / Tab", "pestaña", p)
-            hint(mut v, 3, "Enter", "ejecutar", p)
-            hint(mut v, 4, "Esc", if s.query.is_empty() { "navegar" } else { "limpiar" }, p)
+            hint(mut v, 0, "^J ^K", "move", p)
+            hint(mut v, 1, "^D ^U", "page", p)
+            hint(mut v, 2, "^H ^L / Tab", "tab", p)
+            hint(mut v, 3, "Enter", "run", p)
+            hint(mut v, 4, "Esc", if s.query.is_empty() { "navigate" } else { "clear" }, p)
         } else {
-            hint(mut v, 0, "j k / d u / g G", "mover", p)
-            hint(mut v, 1, "h l / 1-6", "pestaña", p)
-            hint(mut v, 2, "/", "buscar", p)
-            hint(mut v, 3, "Enter", "ejecutar", p)
-            hint(mut v, 4, "q / Esc", "cerrar", p)
+            hint(mut v, 0, "j k / d u / g G", "move", p)
+            hint(mut v, 1, "h l / 1-6", "tab", p)
+            hint(mut v, 2, "/", "search", p)
+            hint(mut v, 3, "Enter", "run", p)
+            hint(mut v, 4, "q / Esc", "close", p)
         }
     }
 }
@@ -314,7 +314,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 entry_row(mut v, i, s.entries[s.shown[i]], selected, show_category, show_hairline, p)
             }
             if s.shown.is_empty() {
-                write(mut v, "none", "Ningún atajo coincide con «${s.query}»", 13.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+                let empty_msg = if s.query.is_empty() { "No matches" } else { "No matches for \"${s.query}\"" }
+                write(mut v, "none", empty_msg, 13.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
             }
         }
         footer(mut v, s)

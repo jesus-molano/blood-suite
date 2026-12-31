@@ -149,7 +149,7 @@ pub fn focus_ai_client(home: str, provider_id: str) -> FocusResult needs { std.s
     let bin = cachy_kit.resolve_helper("hypr-ai", home) ?? "hypr-ai"
     let cmd = std.sys.argv_command([bin, "--provider", provider_id.clone(), "--focus"])
     let child = std.sys.spawn_io(cmd, options) catch {
-        std.sys.IoError { .. } => return .Failed("hypr-ai no disponible")
+        std.sys.IoError { .. } => return .Failed("hypr-ai unavailable")
     }
     let exited = child.wait_within(FOCUS_CHECK_NS) catch {
         std.sys.IoError { .. } => .None
@@ -165,25 +165,25 @@ pub fn focus_ai_client(home: str, provider_id: str) -> FocusResult needs { std.s
             let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Code { code } }
             let msg = first_non_empty_line(err_buf.to_str() ?? "")
             if msg.is_empty() {
-                .Failed("código $code")
+                .Failed("exit code $code")
             } else {
                 .Failed(msg)
             }
         }
         .Some(std.sys.Exit.Signal { number }) => {
             let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Signal { number } }
-            .Failed("señal $number")
+            .Failed("signal $number")
         }
         .Some(std.sys.Exit.Unknown) => {
             let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
-            .Failed("estado desconocido")
+            .Failed("unknown status")
         }
         .None => {
             match move child.detach() {
                 .Ok(_) => .Focusing
                 .Err(std.sys.IoDetachError { child: kept, .. }) => {
                     kept.abort()
-                    .Failed("no se pudo desvincular hypr-ai")
+                    .Failed("could not detach hypr-ai")
                 }
             }
         }

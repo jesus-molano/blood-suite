@@ -39,7 +39,7 @@ pub struct Snapshot {
 const PROVIDER_IDS: [str; 4] = ["antigravity", "claude", "codex", "t3code"]
 const PROVIDER_LABELS: [str; 4] = ["Antigravity", "Claude", "Codex", "T3 Code"]
 const FOCUS_IDS: [str; 3] = ["on", "demo", "off"]
-const FOCUS_LABELS: [str; 3] = ["Foco", "Demo", "Normal"]
+const FOCUS_LABELS: [str; 3] = ["Focus", "Demo", "Normal"]
 
 pub fn Probe.argv(p: Probe) -> Vec<str> {
     match p {
@@ -177,7 +177,7 @@ pub fn Snapshot.accept(mut s: Snapshot, p: Probe, text: str) -> Option<Probe> {
         }
         .Quotas => {
             let hub = parse_hub(text) catch { std.json.Bad { .. } => {
-                s.miss(p, "ai-hub-status devolvió datos no válidos")
+                s.miss(p, "ai-hub-status returned invalid data")
                 return .None
             } }
             // `ai-provider get` answers in milliseconds and is newer than the hub's copy.
@@ -190,7 +190,7 @@ pub fn Snapshot.accept(mut s: Snapshot, p: Probe, text: str) -> Option<Probe> {
             if s.focus.is_some() {
                 s.focus_load = .Ready
             } else {
-                s.miss(p, "desktop-focus-mode devolvió un estado desconocido")
+                s.miss(p, "desktop-focus-mode returned an unknown status")
             }
         }
         .Scanout => {
@@ -199,7 +199,7 @@ pub fn Snapshot.accept(mut s: Snapshot, p: Probe, text: str) -> Option<Probe> {
                 s.scanout = parsed
                 s.scanout_load = .Ready
             } else {
-                s.miss(p, "direct-scanout-toggle devolvió un estado desconocido")
+                s.miss(p, "direct-scanout-toggle returned an unknown status")
             }
         }
         .Audio => {
@@ -207,7 +207,7 @@ pub fn Snapshot.accept(mut s: Snapshot, p: Probe, text: str) -> Option<Probe> {
             if s.audio.is_some() {
                 s.audio_load = .Ready
             } else {
-                s.miss(p, "No hay salida de audio predeterminada")
+                s.miss(p, "No default audio output")
             }
         }
         .Ports => {

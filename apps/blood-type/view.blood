@@ -138,9 +138,9 @@ priv fn action(mut v: ui.View<Msg>, l: Look, key: str, icon: str, label: str, w:
 priv fn mode_width(m: Mode) -> f32 {
     match m {
         .Spanish => 94.0
-        .Code => 88.0
+        .Code => 76.0
         .Shell => 116.0
-        .Weak => 132.0
+        .Weak => 108.0
     }
 }
 
@@ -157,9 +157,9 @@ priv fn header(mut v: ui.View<Msg>, l: Look, a: App) {
             }
         }
         v.row("goals", ui.Box { w: .Hug, gap: 4.0 * l.k }) { mut v =>
-            for g in goals { tab(mut v, l, g.label(), "", g.label(), if g is .Phrase { 54.0 } else { 46.0 }, a.goal == g, .SetGoal(g)) }
+            for g in goals { tab(mut v, l, g.label(), "", g.label(), if g is .Phrase { 62.0 } else { 46.0 }, a.goal == g, .SetGoal(g)) }
         }
-        action(mut v, l, "restart", noctalia_ui.ICON_DEBUG_RESTART, "Reiniciar (Tab)", l.pt(136.0), .Outlined, .Restart)
+        action(mut v, l, "restart", noctalia_ui.ICON_DEBUG_RESTART, "Restart (Tab)", l.pt(136.0), .Outlined, .Restart)
     }
 }
 
@@ -170,7 +170,7 @@ priv struct Figure {
     /// Fixed, so a figure that gains a digit does not push the next one.
     width: f32
     color: u32
-    /// `racha 14` reads label first; the others read figure first.
+    /// `streak 14` reads label first; the others read figure first.
     leads: bool = false
     icon: str = ""
 }
@@ -192,7 +192,7 @@ priv fn figure(mut v: ui.View<Msg>, l: Look, f: Figure) {
 
 priv fn seconds_text(ns: u64) -> str {
     let tenths = ns / 100_000_000
-    "${tenths / 10},${tenths % 10}"
+    "${tenths / 10}.${tenths % 10}"
 }
 
 /// One line of figures, plus the accent rule in the modes that write Spanish words.
@@ -203,27 +203,27 @@ priv fn strip(mut v: ui.View<Msg>, l: Look, a: App) {
     let label = v.style(l.ink(12.5, noctalia_ui.FACE_BODY, rgb(l.p.on_surface_variant)))
     let rules: [Accents; 2] = [.Base, .Strict]
     v.row("strip", ui.Box { h: l.pt(STRIP_H), align: .Center }) { mut v =>
-        figure(mut v, l, Figure { key: "wpm", value: "${a.wpm()}", unit: "PPM", width: 86.0, color: l.p.on_surface })
+        figure(mut v, l, Figure { key: "wpm", value: "${a.wpm()}", unit: "WPM", width: 86.0, color: l.p.on_surface })
         figure(mut v, l, Figure {
             key: "accuracy"
             value: "$percent%"
-            unit: if a.misses == 1 { "(1 fallo)" } else { "(${a.misses} fallos)" }
+            unit: if a.misses == 1 { "(1 mistake)" } else { "(${a.misses} mistakes)" }
             width: 142.0
             color: if percent < 90 { l.p.error } else { l.p.on_surface }
         })
-        figure(mut v, l, Figure { key: "streak", value: "${a.streak}", unit: "racha", width: 112.0, color: l.p.on_surface, leads: true, icon: noctalia_ui.ICON_FLAME })
+        figure(mut v, l, Figure { key: "streak", value: "${a.streak}", unit: "streak", width: 112.0, color: l.p.on_surface, leads: true, icon: noctalia_ui.ICON_FLAME })
         figure(mut v, l, Figure {
             key: "time"
             value: seconds_text(if limit > 0 { limit - spent } else { spent })
-            unit: if limit > 0 { "s restantes" } else { "s" }
+            unit: if limit > 0 { "s left" } else { "s" }
             width: 130.0
             color: l.p.on_surface
         })
         v.space()
         if a.mode is .Spanish || a.mode is .Weak {
             v.row("accents", ui.Box { w: .Hug, gap: 4.0 * l.k, align: .Center }) { mut v =>
-                v.text("label", "Tildes:", label)
-                for r in rules { tab(mut v, l, r.label(), "", r.label(), if r is .Base { 50.0 } else { 74.0 }, a.accents == r, .SetAccents(r)) }
+                v.text("label", "Accents:", label)
+                for r in rules { tab(mut v, l, r.label(), "", r.label(), if r is .Base { 50.0 } else { 56.0 }, a.accents == r, .SetAccents(r)) }
             }
         }
     }
@@ -280,15 +280,15 @@ priv fn summary(mut v: ui.View<Msg>, l: Look, a: App) {
     let body = v.style(l.ink(13.5, noctalia_ui.FACE_BODY, rgb(l.p.on_surface_variant)))
     let percent = accuracy(a.hits, a.misses)
     let verdict = if !a.notice.is_empty() { a.notice.clone() }
-        else if percent >= 97 { "Muy limpio. Ya puedes subir un poco el ritmo." }
-        else if percent >= 92 { "Buen control. Mantén el ritmo y repasa las teclas débiles." }
-        else { "Baja el ritmo: primero precisión, la velocidad llega sola." }
+        else if percent >= 97 { "Very clean. You can pick up the pace a little." }
+        else if percent >= 92 { "Good control. Hold this pace and practice your weak keys." }
+        else { "Slow down: get accurate first, and speed will follow." }
     v.col("summary", ui.Box { h: l.pt(LINE_H * VISIBLE_LINES.to_f32()), gap: 10.0 * l.k, justify: .Center }) { mut v =>
-        v.text("title", "${net_wpm(a.correct(), a.elapsed_ns())} PPM con $percent% de precisión", title)
+        v.text("title", "${net_wpm(a.correct(), a.elapsed_ns())} WPM at $percent% accuracy", title)
         v.text("verdict", verdict, body)
         v.row("actions", ui.Box { gap: 8.0 * l.k }) { mut v =>
-            action(mut v, l, "next", noctalia_ui.ICON_SKIP, "Siguiente (Enter)", l.pt(154.0), .Outlined, .Next)
-            action(mut v, l, "again", noctalia_ui.ICON_DEBUG_RESTART, "Repetir (Tab)", l.pt(130.0), .Plain, .Restart)
+            action(mut v, l, "next", noctalia_ui.ICON_SKIP, "Next (Enter)", l.pt(154.0), .Outlined, .Next)
+            action(mut v, l, "again", noctalia_ui.ICON_DEBUG_RESTART, "Repeat (Tab)", l.pt(130.0), .Plain, .Restart)
         }
     }
 }
@@ -321,11 +321,11 @@ priv fn scale(mut v: ui.View<Msg>, l: Look, ratio: f32) {
 }
 
 priv fn hint_text(a: App) -> str {
-    if a.mode is .Weak { return "Cada tecla con su dedo, sin prisa" }
-    if a.mode is .Shell { return "Esc está en Bloq Mayús, con el meñique izquierdo" }
-    if a.mode is .Code { return "Abajo tienes el dedo y el Shift de cada símbolo" }
-    if a.accents is .Base { "Se practica sin tildes: á se pulsa con A y ñ con N" }
-        else { "Tildes, ñ y signos de apertura cuentan tal como se leen" }
+    if a.mode is .Weak { return "Match each key to its finger and take your time" }
+    if a.mode is .Shell { return "Esc is on Caps Lock: press it with your left pinky" }
+    if a.mode is .Code { return "The keyboard shows the finger and Shift for each symbol" }
+    if a.accents is .Base { "Base mode ignores accents: type á as a and ñ as n" }
+        else { "Strict mode: accents, ñ, and opening marks must match the text" }
 }
 
 priv fn sheet(mut v: ui.View<Msg>, l: Look, a: App) {
@@ -338,21 +338,22 @@ priv fn sheet(mut v: ui.View<Msg>, l: Look, a: App) {
     let ratio: f32 = if limit > 0 { a.elapsed_ns().to_f32() / limit.to_f32() } else { a.position().to_f32() / total.to_f32() }
     v.col("typing", ui.Box { h: l.pt(SHEET_H), gap: 10.0 * l.k, style: st }) { mut v =>
         v.row("head", ui.Box { h: l.pt(18.0), align: .Center }) { mut v =>
-            note_line(mut v, l, if a.done { "Resultado" } else { a.note() })
+            note_line(mut v, l, if a.done { "Result" } else { a.note() })
             v.space()
-            v.text("count", if limit > 0 { "${a.position()} caracteres" } else { "${a.position()} de $total" }, count_st)
+            let typed = a.position()
+            v.text("count", if limit == 0 { "$typed of $total" } else if typed == 1 { "1 character" } else { "$typed characters" }, count_st)
         }
         scale(mut v, l, ratio)
         if a.done { summary(mut v, l, a) } else { letters(mut v, l, a) }
         v.spacer("push", .Fill, .Fill)
         v.row("foot", ui.Box { h: l.pt(28.0), align: .Center }) { mut v =>
             if !a.done && a.slip() is .Some(ch) {
-                v.text("slip", "Pulsaste ${char_name(ch)} y tocaba ${char_name(a.lesson.text[a.position() - 1])}. Retroceso corrige.", alarm)
+                v.text("slip", "You typed ${char_name(ch)} instead of ${char_name(a.lesson.text[a.position() - 1])}. Press Backspace to fix it.", alarm)
             } else if !a.done {
                 v.text("hint", hint_text(a), muted)
             }
             v.space()
-            if !a.done { action(mut v, l, "skip", noctalia_ui.ICON_SKIP, "Saltar frase (Ctrl+Enter)", l.pt(188.0), .Plain, .Next) }
+            if !a.done { action(mut v, l, "skip", noctalia_ui.ICON_SKIP, "Skip phrase (Ctrl+Enter)", l.pt(188.0), .Plain, .Next) }
         }
     }
 }
@@ -407,7 +408,7 @@ priv fn char_key(mut v: ui.View<Msg>, l: Look, key: u64, units: f32, g: Guide) {
     v.col_ix(key, ui.Box { w: l.pt(w), h: l.pt(KEY_H), align: .Center, style: st }) { mut v =>
         v.col("face", ui.Box { h: l.pt(KEY_H - 8.0), align: .Center, justify: .Center }) { mut v =>
             if key == SPACE_KEY {
-                v.text("base", "Espacio", v.style(l.mid(10.5, noctalia_ui.FACE_STRONG, if on { ink } else { soft })))
+                v.text("base", "Space", v.style(l.mid(10.5, noctalia_ui.FACE_STRONG, if on { ink } else { soft })))
             } else if is_letter(key) {
                 v.text("base", key_label(key), v.style(l.mid(15.0, FACE_CODE, ink)))
             } else {
@@ -434,7 +435,7 @@ priv fn keyboard(mut v: ui.View<Msg>, l: Look, a: App) {
     v.col("keyboard", ui.Box { h: l.pt(KEYBOARD_H), gap: KEY_GAP * l.k }) { mut v =>
         v.row("digits", row) { mut v =>
             for i in 0..13 { char_key(mut v, l, i, 1.0, g) }
-            special_key(mut v, l, "erase", "Retroceso", 2.0, false)
+            special_key(mut v, l, "erase", "Backspace", 2.0, false)
         }
         v.row("upper", row) { mut v =>
             special_key(mut v, l, "tab", "Tab", 1.5, false)
@@ -459,7 +460,7 @@ priv fn keyboard(mut v: ui.View<Msg>, l: Look, a: App) {
             char_key(mut v, l, SPACE_KEY, 6.25, g)
             special_key(mut v, l, "alt_r", if a.accents is .Strict { "AltGr" } else { "Alt" }, 1.25, altgr)
             special_key(mut v, l, "super_r", "Super", 1.25, false)
-            special_key(mut v, l, "menu", "Menú", 1.25, false)
+            special_key(mut v, l, "menu", "Menu", 1.25, false)
             special_key(mut v, l, "ctrl_r", "Ctrl", 1.25, false)
         }
     }
@@ -489,19 +490,19 @@ priv fn hands(mut v: ui.View<Msg>, l: Look, next: Option<Stroke>) {
             }
         }
         v.row("names", ui.Box {}) { mut v =>
-            v.text_box("l", "Izquierda", .Fill, .Hug, label)
-            v.text_box("r", "Derecha", .Fill, .Hug, label)
+            v.text_box("l", "Left", .Fill, .Hug, label)
+            v.text_box("r", "Right", .Fill, .Hug, label)
         }
     }
 }
 
 /// Which modifiers to hold, and with which finger.
 priv fn modifier_text(s: Stroke) -> str {
-    let side = if shift_hand(s.key) is .Left { "izquierdo" } else { "derecho" }
-    if s.altgr && s.shift { "Mantén AltGr con el pulgar derecho y Shift $side con el meñique" }
-        else if s.altgr { "Mantén AltGr con el pulgar derecho" }
-        else if s.shift { "Mantén Shift $side con el meñique $side" }
-        else { "Sin Shift" }
+    let side = if shift_hand(s.key) is .Left { "left" } else { "right" }
+    if s.altgr && s.shift { "Hold AltGr with your right thumb and $side Shift with your $side pinky" }
+        else if s.altgr { "Hold AltGr with your right thumb" }
+        else if s.shift { "Hold $side Shift with your $side pinky" }
+        else { "No Shift needed" }
 }
 
 priv fn coach(mut v: ui.View<Msg>, l: Look, a: App) {
@@ -512,7 +513,7 @@ priv fn coach(mut v: ui.View<Msg>, l: Look, a: App) {
     let cap = v.style(l.fill(rgb(l.p.hover), 8.0).with_border(1.0, rgb(l.p.outline).with_alpha(0.7)))
     let next = a.next_stroke()
     v.col("coach", ui.Box { h: l.pt(STRIP_H + 10.0 + SHEET_H), gap: 12.0 * l.k }) { mut v =>
-        v.row("title", ui.Box { h: l.pt(STRIP_H), align: .Center }) { mut v => v.text("heading", "Consejo del dedo", heading) }
+        v.row("title", ui.Box { h: l.pt(STRIP_H), align: .Center }) { mut v => v.text("heading", "Finger coach", heading) }
         if next is .Some(s) {
             let glyph = char_name(a.lesson.text[a.position()])
             let glyph_st = v.style(l.mid(if s.key == ESC_KEY { 18.0 } else { 26.0 }, FACE_CODE, rgb(l.p.on_surface)))
@@ -522,16 +523,16 @@ priv fn coach(mut v: ui.View<Msg>, l: Look, a: App) {
                 }
                 v.col("who", ui.Box { gap: 3.0 * l.k }) { mut v =>
                     v.text("finger", finger_name(s.key), strong)
-                    v.text("key", "Tecla ${key_label(s.key)}", body)
+                    v.text("key", "Key: ${key_label(s.key)}", body)
                 }
             }
             v.text_box("hold", modifier_text(s), .Fill, .Hug, hold)
             v.text_box("reach", reach_text(s.key), .Fill, .Hug, body)
             if s.altgr {
-                v.text_box("layout", "Necesitas la distribución us(altgr-intl) o una tecla Compose; con us simple no sale.", .Fill, .Hug, body)
+                v.text_box("layout", "Requires the us(altgr-intl) layout or a Compose key; the plain us layout cannot type it.", .Fill, .Hug, body)
             }
         } else {
-            v.text_box("rest", "Suelta las manos y vuelve a la fila base: índices en F y J.", .Fill, .Hug, body)
+            v.text_box("rest", "Relax your hands and return to the home row: index fingers on F and J.", .Fill, .Hug, body)
         }
         v.spacer("push", .Fill, .Fill)
         hands(mut v, l, next)
@@ -547,7 +548,7 @@ priv fn history(mut v: ui.View<Msg>, l: Look, a: App) {
     }
     let items = a.stats.history
     if items.is_empty() {
-        if a.store_notice.is_empty() { v.text_box("none", "Completa una sesión para ver aquí tu progreso.", .Fill, .Hug, muted) }
+        if a.store_notice.is_empty() { v.text_box("none", "Finish a session to see your progress here.", .Fill, .Hug, muted) }
         return
     }
     let first = if items.len() > 12 { items.len() - 12 } else { 0 }
@@ -558,10 +559,10 @@ priv fn history(mut v: ui.View<Msg>, l: Look, a: App) {
         v.row("title", ui.Box { w: .Hug, gap: 5.0 * l.k, align: .Center }) { mut v =>
             v.text("ico", noctalia_ui.ICON_HISTORY, icon_muted)
             v.decorative()
-            v.text("label", "Últimas sesiones", muted)
+            v.text("label", "Last sessions", muted)
         }
         v.space()
-        v.text("last", "${items[last].wpm} PPM, ${items[last].accuracy}%", muted)
+        v.text("last", "${items[last].wpm} WPM, ${items[last].accuracy}%", muted)
     }
     v.row("bars", ui.Box { h: l.pt(22.0), gap: 4.0 * l.k, align: .End }) { mut v =>
         for i in first..items.len() {
@@ -575,11 +576,11 @@ priv fn history(mut v: ui.View<Msg>, l: Look, a: App) {
 priv fn wipe_row(mut v: ui.View<Msg>, l: Look, a: App) {
     if a.confirming_wipe {
         v.row("wipe", ui.Box { gap: 6.0 * l.k }) { mut v =>
-            action(mut v, l, "confirm", noctalia_ui.ICON_TRASH, "Borrar todo", l.pt(112.0), .Outlined, .Wipe)
-            action(mut v, l, "cancel", "", "Cancelar (Esc)", .Fill, .Plain, .CancelWipe)
+            action(mut v, l, "confirm", noctalia_ui.ICON_TRASH, "Clear all", l.pt(112.0), .Outlined, .Wipe)
+            action(mut v, l, "cancel", "", "Cancel (Esc)", .Fill, .Plain, .CancelWipe)
         }
     } else {
-        action(mut v, l, "ask", noctalia_ui.ICON_TRASH, "Borrar historial…", .Fill, .Plain, .AskWipe)
+        action(mut v, l, "ask", noctalia_ui.ICON_TRASH, "Clear history…", .Fill, .Plain, .AskWipe)
     }
 }
 
@@ -596,9 +597,9 @@ priv fn weak_panel(mut v: ui.View<Msg>, l: Look, a: App) {
     let weak = a.weak()
     let recorded = !weak.is_empty() || !a.stats.history.is_empty()
     v.col("weak", ui.Box { h: l.pt(KEYBOARD_H), gap: 7.0 * l.k, style: st }) { mut v =>
-        v.text("heading", "Teclas débiles", heading)
+        v.text("heading", "Weak keys", heading)
         if weak.is_empty() {
-            v.text_box("none", "Aún no hay teclas con fallos. Empieza a escribir y aparecerán aquí.", .Fill, .Hug, muted)
+            v.text_box("none", "No weak keys yet. Start typing and they will show up here.", .Fill, .Hug, muted)
         }
         for slot in weak {
             let stat = keys[slot]
@@ -610,11 +611,11 @@ priv fn weak_panel(mut v: ui.View<Msg>, l: Look, a: App) {
                 }
                 v.text("finger", finger_name(slot_key(slot)), name)
                 v.space()
-                v.text("misses", "${stat.misses} de ${stat.attempts()}", count_st)
+                v.text("misses", "${stat.misses} of ${stat.attempts()}", count_st)
             }
         }
         // Faded controls would still answer to a click, so they leave during a session.
-        if !quiet && !weak.is_empty() { action(mut v, l, "practice", noctalia_ui.ICON_TARGET, "Practicar estas teclas", .Fill, .Outlined, .SetMode(.Weak)) }
+        if !quiet && !weak.is_empty() { action(mut v, l, "practice", noctalia_ui.ICON_TARGET, "Practice weak keys", .Fill, .Outlined, .SetMode(.Weak)) }
         v.spacer("push", .Fill, .Fill)
         history(mut v, l, a)
         if !quiet && recorded { wipe_row(mut v, l, a) }
@@ -665,12 +666,12 @@ priv fn bind_keys(mut v: ui.View<Msg>, a: App) {
 
 priv fn shortcut_footer(mut v: ui.View<Msg>, l: Look, a: App) {
     let quiet = v.style(l.ink(11.0, noctalia_ui.FACE_BODY, rgb(l.p.on_surface_variant).with_alpha(0.78)))
-    let esc_help = if a.confirming_wipe { "Esc cancelar" }
-        else if a.expects_escape() { "Esc puntúa" }
-        else if a.is_running() { "Esc reiniciar" }
-        else { "Esc salir" }
+    let esc_help = if a.confirming_wipe { "Esc cancel" }
+        else if a.expects_escape() { "Esc next keystroke" }
+        else if a.is_running() { "Esc restart" }
+        else { "Esc quit" }
     v.row("shortcuts", ui.Box { h: l.pt(FOOT_H), align: .Center, justify: .Center }) { mut v =>
-        v.text("legend", "Ctrl+1–4 modos · Ctrl+5–7 duración · Ctrl+T tildes · Tab / Ctrl+R reiniciar · Ctrl+Enter saltar · $esc_help · Ctrl+Q salir", quiet)
+        v.text("legend", "Ctrl+1–4 mode · Ctrl+5–7 length · Ctrl+T accents · Tab / Ctrl+R restart · Ctrl+Enter skip · $esc_help · Ctrl+Q quit", quiet)
     }
 }
 

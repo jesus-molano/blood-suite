@@ -1,32 +1,39 @@
 # blood-type
 
-Entrenador de mecanografía de 1020×700 para teclado ANSI US: español, código, Vim & Shell y refuerzo de las teclas que más fallas. Resalta con el color primario de Noctalia la tecla, el modificador y los dedos de la siguiente pulsación.
+A 1020×700 typing trainer for ANSI US keyboards: Spanish, code, Vim & Shell, and extra practice for the keys you miss most. It highlights the key, modifier, and fingers for your next keystroke in Noctalia's primary color.
 
 ```sh
-blood build blood_type.main -o apps/blood-type/blood-type   # desde la raíz del workspace
-blood-type                       # ventana normal
-blood-type --toggle              # cierra la instancia abierta o abre una
-blood-type --screenshot captura.png
+blood build blood_type.main -o apps/blood-type/blood-type   # from the workspace root
+blood-type                       # regular window
+blood-type --toggle              # close the running instance, or open one
+blood-type --screenshot capture.png
 ```
 
-`--window` se acepta por coherencia con la suite; no cambia nada, porque ya es el modo habitual.
+`--window` is accepted for consistency with the suite; it changes nothing, since a regular window is already the default.
 
-## Teclado
+## Keyboard
 
-Todas las letras y cifras sueltas son texto del ejercicio; los atajos llevan `Ctrl`.
+Plain letters and digits are always exercise text; mode, length, and accent shortcuts use `Ctrl`.
 
-| Tecla | Acción |
+| Key | Action |
 |---|---|
-| `Ctrl+1` … `Ctrl+4` | Español, Código, Vim & Shell, Teclas débiles |
-| `Ctrl+5` `Ctrl+6` `Ctrl+7` | 15 s, 30 s, frase |
-| `Ctrl+T` | alternar tildes base / estrictas |
-| `Tab`, `Ctrl+R` | reiniciar |
-| `Ctrl+Enter` | saltar a la siguiente frase (al terminar, también `Enter`) |
-| `Esc` | puntúa si la lección lo pide; si no, reinicia el ejercicio en curso o cierra |
-| `Ctrl+Q` | cerrar |
+| `Ctrl+1` … `Ctrl+4` | Spanish, Code, Vim & Shell, Weak keys |
+| `Ctrl+5` `Ctrl+6` `Ctrl+7` | 15 s, 30 s, phrase |
+| `Ctrl+T` | toggle Base / Strict accents |
+| `Tab`, `Ctrl+R` | restart |
+| `Ctrl+Enter` | skip to the next phrase (`Enter` also works once you finish) |
+| `Esc` | counts as a keystroke when the lesson asks for it; otherwise restarts the current exercise or quits |
+| `Ctrl+Q` | quit |
 
-## Datos
+## Accents
 
-- El historial vive en `$XDG_STATE_HOME/blood-type/stats.json` (`~/.local/state` por defecto) y se escribe al terminar cada sesión. Si se cierra a medias, también con `--toggle`, esa sesión no cuenta.
-- Si el archivo no se puede leer, la sesión queda en memoria y no lo sobrescribe. Si está dañado, se aparta como `stats.json.bak`.
-- `--screenshot` usa datos de ejemplo, nunca los tuyos.
+- **Base**: type accented letters without their accents (`á` as `a`, `ñ` as `n`).
+- **Strict**: accents, `ñ`, and opening marks (`¿`, `¡`) must match the text. This requires the `us(altgr-intl)` layout or a Compose key.
+
+Weak keys drills use English words and code tokens. Strict accents add Spanish words, since those are what train the AltGr layer.
+
+## Data
+
+- History is stored in `$XDG_STATE_HOME/blood-type/stats.json` (`~/.local/state` by default) and written when each session ends. Closing the app mid-session, including with `--toggle`, discards that session.
+- If the file cannot be read, the session stays in memory and the file is not overwritten. If it is corrupt, it is set aside as `stats.json.bak`.
+- `--screenshot` uses sample data, never yours.

@@ -18,7 +18,7 @@ fn repos_id() -> ui.Id { ui.Id.root().child("root").child("trees").child("repos"
 priv fn tab_button(mut v: ui.View<Msg>, s: Session, key: str, to: Tab) {
     let p = s.palette
     let (digit, label, glyph) = match to {
-        .Voice => ("1", "Voz & Threads", noctalia_ui.ICON_MIC)
+        .Voice => ("1", "Voice & Threads", noctalia_ui.ICON_MIC)
         .Trees => ("2", "Worktrees & Diffs", noctalia_ui.ICON_WORKTREE)
     }
     let on = s.tab == to
@@ -29,7 +29,7 @@ priv fn tab_button(mut v: ui.View<Msg>, s: Session, key: str, to: Tab) {
     })
     v.col(key, ui.Box { w: .Hug, style: hit }) { mut v =>
         v.on_click(.ShowTab(to))
-        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Pestaña")
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Tab")
         v.describe_label(label)
         v.row("label", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             write(mut v, "digit", digit, 11.5, noctalia_ui.FACE_DIGITS, p.on_surface_variant)
@@ -50,9 +50,9 @@ priv fn trees_status(s: Session) -> (str, u32) {
     let errors = s.trees.errors()
     let changed = s.trees.active() - errors
     let parts: Vec<str> = []
-    if changed > 0 { parts.push("$changed con cambios") }
-    if errors > 0 { parts.push("$errors con error") }
-    if parts.is_empty() && s.trees.loaded { parts.push("Todo al día") }
+    if changed > 0 { parts.push("$changed with changes") }
+    if errors > 0 { parts.push("$errors unreadable") }
+    if parts.is_empty() && s.trees.loaded { parts.push("All up to date") }
     (std.text.join(parts, " · "), p.on_surface_variant)
 }
 

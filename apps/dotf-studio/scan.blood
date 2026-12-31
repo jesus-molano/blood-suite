@@ -71,14 +71,14 @@ pub fn read_repo(root: str) -> Repo needs { std.sys.Fs, std.sys.Process } {
     let out = Repo { root: root.clone() }
     let opened: Option<git.Repo> = try git.open(root)
     let .Some(repo) = opened else {
-        out.error = "No se pudo abrir ~/.dotfiles como repositorio Git"
+        out.error = "Could not open ~/.dotfiles as a Git repository"
         return out
     }
     let branch: Option<Option<str>> = try git.refs.head_branch(repo)
     if branch is .Some(.Some(name)) { out.branch = name.clone() }
     let entries: Option<Vec<git.status.Entry>> = try git.status.status(repo, git.status.Options.default())
     let .Some(changed) = entries else {
-        out.error = "No se pudo leer el estado de Git"
+        out.error = "Could not read the Git status"
         return out
     }
     let fresh: Vec<str> = []
@@ -86,7 +86,7 @@ pub fn read_repo(root: str) -> Repo needs { std.sys.Fs, std.sys.Process } {
         if e.worktree is .Untracked { fresh.push(e.path.clone()) }
     }
     let .Some(skip) = ignored(root, fresh) else {
-        out.error = "Git no pudo comprobar los archivos ignorados"
+        out.error = "Git could not check for ignored files"
         return out
     }
     for e in changed {
@@ -129,9 +129,9 @@ pub fn read_repo(root: str) -> Repo needs { std.sys.Fs, std.sys.Process } {
                 if new is .Some(bytes) {
                     // Git's own binary test decides whether a text diff makes sense.
                     let blob = git.diff.diff_blobs(old, bytes, 3)
-                    out.diffs.push(if blob.is_binary { FileDiff.note("Archivo binario: sin vista previa.") } else { build_diff(old, bytes) })
+                    out.diffs.push(if blob.is_binary { FileDiff.note("Binary file: no preview.") } else { build_diff(old, bytes) })
                 } else {
-                    out.diffs.push(FileDiff.note("Archivo demasiado grande o ilegible."))
+                    out.diffs.push(FileDiff.note("File too large or unreadable."))
                 }
             }
         }
@@ -191,7 +191,7 @@ pub fn read_snapshot(at: Places) -> Snapshot needs { std.sys.Fs, std.sys.Process
     let root = at.root.clone()
     let s = Snapshot { repo: read_repo(root) }
     if !s.repo.error.is_empty() {
-        s.chezmoi_error = "Sin repositorio con el que comparar"
+        s.chezmoi_error = "No repository to compare against"
         return s
     }
     s.repo.remote = public_url((probe("git", ["-C", root.clone(), "remote", "get-url", "origin"]) ?? "").trim())
@@ -208,7 +208,7 @@ pub fn read_snapshot(at: Places) -> Snapshot needs { std.sys.Fs, std.sys.Process
             }
         }
     } else {
-        s.chezmoi_error = "chezmoi status no respondió"
+        s.chezmoi_error = "chezmoi status did not respond"
     }
     s.changes = next
     let repo_toml = read_or_empty(std.path.join(root, "dotfiles.toml"))
@@ -217,7 +217,7 @@ pub fn read_snapshot(at: Places) -> Snapshot needs { std.sys.Fs, std.sys.Process
         s.bundles = parse_bundles(repo_toml, host_toml)?
         s.plugins = parse_plugins(repo_toml)?
     } catch {
-        toml.Error { line, msg, .. } => s.config_error = "TOML ilegible (línea $line): $msg"
+        toml.Error { line, msg, .. } => s.config_error = "Invalid TOML (line $line): $msg"
     }
     s
 }

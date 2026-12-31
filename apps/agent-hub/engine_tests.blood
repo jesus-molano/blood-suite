@@ -14,7 +14,7 @@ priv fn stand_ins(dir: str, claude: str) -> Tools needs { std.sys.Fs } fails { s
     std.sys.Fs.write("$dir/voice-sample.wav", sample)?
     script("$dir/record", "for last; do :; done\ntrap 'cp \"$dir/voice-sample.wav\" \"$$last\"; exit 1' INT\ntouch ready\nwhile :; do sleep 0.02; done")?
     script("$dir/play", "echo \"$$1\" >> '$dir/played'")?
-    script("$dir/whisper", "echo ' ¿Cómo van los threads?'")?
+    script("$dir/whisper", "echo ' How are the threads going?'")?
     script("$dir/t3", "echo '{\"connect\":true,\"url\":\"https://secret.test/mcp\"}'")?
     script("$dir/claude", claude)?
     script("$dir/copy", "printf '%s:' \"$$@\" > ../copied.tmp; cat >> ../copied.tmp; mv ../copied.tmp ../copied")?
@@ -90,7 +90,7 @@ test "a spoken order reaches claude with a private config that is then deleted" 
         run_wishes(mut q, mut s)
         settle(mut q, mut s, .Listening)
         settle(mut q, mut s, .Transcribing)
-        let voice_left = present("$dir/voz.wav")
+        let voice_left = present("$dir/voice.wav")
         run_wishes(mut q, mut s)
         settle(mut q, mut s, .Thinking)
         let config_left = present("$dir/mcp.json")
@@ -98,7 +98,7 @@ test "a spoken order reaches claude with a private config that is then deleted" 
         assert recording
         assert s.error == ""
         assert s.phase == .Answered
-        assert s.history[0].answer == "600 1 ¿Cómo van los threads?"
+        assert s.history[0].answer == "600 1 How are the threads going?"
         assert !voice_left
         assert !config_left
         assert !present(dir)
@@ -112,7 +112,7 @@ test "a failing claude shows its reason without the address and leaves no config
         let base = tmp.path().clone()
         let q = Engine.open(stand_ins(base, "echo discarded; echo 'API Error: 401 OAuth token has expired (https://secret.test/mcp)' >&2; exit 3")?, base)?
         let s = Session {}
-        s.ask("Estado")
+        s.ask("Status")
         run_wishes(mut q, mut s)
         settle(mut q, mut s, .Thinking)
         let config_left = present("${q.dir}/mcp.json")
@@ -132,7 +132,7 @@ test "cancelling a question stops claude and deletes the config" {
         let base = tmp.path().clone()
         let q = Engine.open(stand_ins(base, "sleep 30")?, base)?
         let s = Session {}
-        s.ask("Estado")
+        s.ask("Status")
         run_wishes(mut q, mut s)
         let config = "${q.dir}/mcp.json"
         let made = appears(mut q, mut s, config)
@@ -153,12 +153,12 @@ test "claude failures printed on stdout are shown too" {
         let base = tmp.path().clone()
         let q = Engine.open(stand_ins(base, "echo 'There is an issue with the selected model'; exit 1")?, base)?
         let s = Session {}
-        s.ask("Estado")
+        s.ask("Status")
         run_wishes(mut q, mut s)
         settle(mut q, mut s, .Thinking)
         q.close()
         assert s.phase == .Failed
-        assert s.error == "Claude falló: There is an issue with the selected model"
+        assert s.error == "Claude failed: There is an issue with the selected model"
     }
 }
 
@@ -189,14 +189,14 @@ test "a broken recorder is told apart from silence" {
     provide { std.sys.Host } {
         let dead = record_with("echo 'error: pw_context_connect() failed: Host is down' >&2; exit 1", false)?
         assert dead.phase == .Failed
-        assert dead.error == "pw-record no pudo grabar: error: pw_context_connect() failed: Host is down"
+        assert dead.error == "pw-record could not record: error: pw_context_connect() failed: Host is down"
         let mute = record_with("exit 7", false)?
-        assert mute.error == "pw-record no pudo grabar (código 7)."
+        assert mute.error == "pw-record could not record (exit code 7)."
         let silent = record_with("trap 'exit 1' INT; touch ready; while :; do sleep 0.02; done", true)?
         assert silent.phase == .Failed
-        assert silent.error.starts_with("No te he oído")
+        assert silent.error.starts_with("I didn't hear you")
         let lost = record_with("trap 'echo no target node >&2; exit 1' INT; touch ready; while :; do sleep 0.02; done", true)?
-        assert lost.error == "pw-record no pudo grabar: no target node"
+        assert lost.error == "pw-record could not record: no target node"
     }
 }
 
@@ -207,7 +207,7 @@ test "whisper gets the chosen language" {
             defer tmp.close_quiet()
             let base = tmp.path().clone()
             let tools = stand_ins(base, "exit 0")?
-            script("$base/args", "while [ \"$$1\" != -l ]; do shift; done; echo \"idioma $$2\"")?
+            script("$base/args", "while [ \"$$1\" != -l ]; do shift; done; echo \"language $$2\"")?
             tools.whisper = "$base/args"
             let q = Engine.open(tools, base)?
             let s = Session {}
@@ -220,7 +220,7 @@ test "whisper gets the chosen language" {
             settle(mut q, mut s, .Listening)
             settle(mut q, mut s, .Transcribing)
             q.close()
-            assert s.heard == (if auto { "idioma auto" } else { "idioma es" })
+            assert s.heard == (if auto { "language auto" } else { "language es" })
         }
     }
 }
@@ -256,14 +256,14 @@ test "copying and opening a repository leave the conversation alone" {
         // The window gives the keyboard up only once there is a terminal to take it.
         assert closing
         assert !s.closing
-        assert refused == "No se pudo ejecutar project-session"
-        assert copied == "Respuesta copiada"
+        assert refused == "Could not run project-session"
+        assert copied == "Reply copied"
         assert std.sys.Fs.read_text("$base/copied")? == "--sensitive:$answer"
         assert opened
         assert std.sys.Fs.read_text("$base/opened")? == "$base nvim $base\n"
         assert s.phase == .Answered
         assert s.uncopied == .Some(answer)
-        assert s.notice == "No se encontró project-session"
+        assert s.notice == "project-session not found"
     }
 }
 
@@ -272,28 +272,28 @@ test "a repository linked in the worktrees tab reaches claude inside the prompt"
         let tmp = std.r#test.TempDir.with_prefix("hub-link")?
         defer tmp.close_quiet()
         let base = tmp.path().clone()
-        seed_repo("$base/dev/demo", "feat/enlace")?
+        seed_repo("$base/dev/demo", "feat/link")?
         let q = Engine.open(stand_ins(base, "cat")?, base)?
         let s = Session {}
         let _ = on(mut s, .ShowTab(.Trees), ui.Cmds.new<Msg>())
         run_wishes(mut q, mut s)
         let _ = on(mut s, .LinkRepo, ui.Cmds.new<Msg>())
-        s.ask("¿Qué falta aquí?")
+        s.ask("What is missing here?")
         run_wishes(mut q, mut s)
         settle(mut q, mut s, .Thinking)
         let _ = on(mut s, .Unlink, ui.Cmds.new<Msg>())
-        s.ask("¿Y ahora?")
+        s.ask("And now?")
         run_wishes(mut q, mut s)
         settle(mut q, mut s, .Thinking)
         q.close()
         assert s.error == ""
         assert s.history.len() == 2
         let prompt = s.history[0].answer
-        for piece in ["- Proyecto: demo", "- Rama: feat/enlace", "- Ruta: $base/dev/demo", "?? nuevo.txt"] { assert prompt.contains(piece) }
-        assert prompt.ends_with("¿Qué falta aquí?")
+        for piece in ["- Project: demo", "- Branch: feat/link", "- Path: $base/dev/demo", "?? new.txt"] { assert prompt.contains(piece) }
+        assert prompt.ends_with("What is missing here?")
         // The second prompt repeats the first answer, which quotes the block once.
-        assert s.history[1].answer.split("Repositorio vinculado").len() == 2
-        assert s.history[1].answer.ends_with("Mensaje actual del usuario:\n¿Y ahora?")
+        assert s.history[1].answer.split("Linked repository").len() == 2
+        assert s.history[1].answer.ends_with("Current user message:\nAnd now?")
     }
 }
 
@@ -313,7 +313,7 @@ test "a reviewed mark is saved, survives a new reading and expires with the next
         s.trees.repos[0].reviewed = false
         q.run(mut s, .Scan)
         let kept = s.trees.repos[0].reviewed
-        let written = try std.sys.write_text("$base/dev/demo/otro.txt", "más\n")
+        let written = try std.sys.write_text("$base/dev/demo/other.txt", "more\n")
         q.run(mut s, .Scan)
         let expired = !s.trees.repos[0].reviewed
         q.tools.reviewed = ""
@@ -323,7 +323,7 @@ test "a reviewed mark is saved, survives a new reading and expires with the next
         assert kept
         assert written.is_ok()
         assert expired
-        assert s.notice == "No se pudo guardar reviewed.json"
+        assert s.notice == "Could not save reviewed.json"
     }
 }
 

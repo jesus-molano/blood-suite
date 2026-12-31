@@ -1,52 +1,53 @@
 # blood-suite
 
-Workspace de Blood con los programas de escritorio para CachyOS, Hyprland y Noctalia.
+Blood workspace containing desktop programs for CachyOS, Hyprland, and Noctalia.
 
-## Mapa
+## Layout
 
-| Ruta | Contenido |
+| Path | Contents |
 |---|---|
-| `workspace.blood` | Versión del compilador (`toolchain`), miembros y, cuando hagan falta, `grants` |
-| `package.lock` | Versiones fijadas; lo escribe `blood pkg lock` y se versiona |
-| `pkg/cachy_kit` | Paleta de Noctalia, rutas XDG e instancia única. Sin `ui`: sirve también a CLI y TUI |
-| `pkg/noctalia_ui` | Fuentes, iconos, atajos y apertura de ventanas sobre `ui` |
-| `apps/*` | Un paquete por programa (Etapa 2; todavía no hay ninguno) |
+| `workspace.blood` | Compiler version (`toolchain`), workspace members, and `grants` when needed |
+| `package.lock` | Pinned versions written by `blood pkg lock` and tracked in Git |
+| `pkg/cachy_kit` | Noctalia palette, XDG paths, and single-instance locking. No `ui` dep: works for CLI and TUI too |
+| `pkg/noctalia_ui` | Fonts, icons, keybindings, and window helpers on top of `ui` |
+| `apps/*` | One package per app: `agent-hub`, `dotf-studio`, `cachy-cockpit`, `keybind-hud`, `context-deck`, `blood-type`, `clip-vault`, `desk-pad`, `hyper-wheel` |
 
-## Comandos
+## Commands
 
-Desde la raíz; cubren todos los miembros.
+Run from the workspace root; they cover every member.
 
 ```sh
-blood pkg lock     # tras tocar deps o grants
-blood check        # 0 errores
-blood test         # todos pasan
-blood lint         # 0 hallazgos, avisos incluidos
-blood build <paquete>.main -o apps/<app>/<app>
+blood pkg lock     # after editing deps or grants
+blood check        # 0 errors
+blood test         # all pass
+blood lint         # 0 findings, including warnings
+blood build <package>.main -o apps/<app>/<app>
 ```
 
-Sintaxis y biblioteca estándar: `blood guide`, `blood guide std` y `blood map --sig '<patrón>'`.
+Syntax and standard library: `blood guide`, `blood guide std`, and `blood map --sig '<pattern>'`.
 
-## Convenciones
+## Conventions
 
-- **Reutiliza antes de crear.** Una app no copia paleta, rutas, bloqueo, fuentes, iconos ni atajos:
-  los toma de `cachy_kit` y `noctalia_ui`. Lo que necesiten dos apps va a uno de esos paquetes; si
-  depende de `ui`, a `noctalia_ui`.
-- `cachy_kit` no puede depender de `ui`.
-- Los paquetes del workspace se declaran por nombre y sin `source`: `Dep { name: "cachy_kit" }`.
-- `toolchain` y `grants` solo valen en `workspace.blood`; Blood los rechaza en un miembro.
-- **Teclado:** nunca `Alt+*` ni `Ctrl+G`, que son de Hyprland y Zellij. `Ctrl` se enlaza con
-  `bind_ctrl` o `bind_ctrl_shift`, porque Linux lo entrega como `cmd`; `/`, con `bind_slash`, porque
-  en el teclado español es `Shift+7`.
-- **Fuentes:** ranuras 16 a 20, con `FACE_ICON = 20`. No definas otras con esos números.
-- **Tema:** `is_light` sale de la luminancia de `mSurface`. Noctalia escribe también los temas claros
-  bajo la clave `"dark"`.
-- **Instancia única:** `acquire(runtime_dir, "<app>", toggle)`. Nunca con una carpeta compartida como
-  `/tmp`: el archivo dice a qué proceso enviar SIGTERM.
-- Las pruebas usan `MemFs`, `Env.Test` o `TempDir`; nunca el `HOME` real, y no dejan procesos vivos.
-- Comentarios del código en inglés; textos de la interfaz en español.
+- **Reuse before creating.** Apps do not copy palette, path, lock, font, icon, or keybinding code:
+  they import `cachy_kit` and `noctalia_ui`. Code needed by two apps goes into one of those
+  packages (into `noctalia_ui` if it depends on `ui`).
+- `cachy_kit` must not depend on `ui`.
+- Workspace deps are declared by name without `source`: `Dep { name: "cachy_kit" }`.
+- `toolchain` and `grants` are only valid in `workspace.blood`; Blood rejects them in member
+  packages.
+- **Keyboard:** never bind `Alt+*` or `Ctrl+G`, which belong to Hyprland and Zellij. Bind `Ctrl`
+  via `bind_ctrl` or `bind_ctrl_shift` because Linux delivers it as `cmd`; bind `/` via `bind_slash`
+  because it is `Shift+7` on Spanish keyboards.
+- **Fonts:** slots 16 through 20, with `FACE_ICON = 20`. Do not define other faces on those slots.
+- **Theme:** `is_light` comes from `mSurface` luminance. Noctalia writes light themes under the
+  `"dark"` JSON key as well.
+- **Single instance:** `acquire(runtime_dir, "<app>", toggle)`. Never pass a shared directory such
+  as `/tmp`: the lock file identifies the process to send `SIGTERM`.
+- Tests use `MemFs`, `Env.Test`, or `TempDir`; never touch the real `HOME` or leave processes alive.
+- Code comments, UI copy, CLI output, and docs are in English.
 
 ## Git
 
-- Trabaja en una rama `feat/*` o `fix/*`, nunca directamente en `main` o `master`.
-- Conventional Commits: `tipo(ámbito): resumen`.
-- Sin `Co-authored-by` ni ninguna atribución a IA en commits, PR o comentarios.
+- Work on a `feat/*` or `fix/*` branch, never directly on `main` or `master`.
+- Conventional Commits: `type(scope): summary`.
+- No `Co-authored-by` trailers or AI attribution lines in commits, PRs, or comments.

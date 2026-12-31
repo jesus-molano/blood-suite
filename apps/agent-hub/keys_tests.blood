@@ -41,15 +41,15 @@ priv fn stroke(mut w: ui.Scene<Msg>, mut s: Session, code: i32, mods: u32 = 0) {
 fn long_talk() -> Session {
     let s = Session {}
     for i in 0..12 {
-        s.ask("orden $i")
-        s.replied("respuesta larga ".repeat(20))
+        s.ask("order $i")
+        s.replied("a very long reply ".repeat(20))
     }
     s.wishes = []
     s
 }
 
 fn with_repos() -> Session {
-    Session { tab: .Trees, trees: Trees { loaded: true, repos: [sample_repo("a", 6), sample_repo("b", 2), sample_repo("limpio", 0)] } }
+    Session { tab: .Trees, trees: Trees { loaded: true, repos: [sample_repo("a", 6), sample_repo("b", 2), sample_repo("clean", 0)] } }
 }
 
 test "letters and arrows scroll the transcript" {
@@ -220,7 +220,7 @@ test "a links the repository, and the strip's button or x drops it" {
         assert s.tab == .Voice
         assert s.linked is .Some(c) && c.project == "b"
         let strip = ui.Id.root().child("root").child("linked").child("strip")
-        assert w.a11y.speak(strip.child("title")).contains("Contexto: b (main)")
+        assert w.a11y.speak(strip.child("title")).contains("Context: b (main)")
         if by_key { letter(mut w, mut s, 'x') } else { w.input_with(mut s, .Activate { id: strip.child("unlink") }, draw, on) }
         assert s.linked.is_none()
         redraw(mut w, s)
@@ -287,12 +287,12 @@ test "Enter and Ctrl+Enter send from the field" {
         let s = Session {}
         let w = panel(s)
         letter(mut w, mut s, '/')
-        letter(mut w, mut s, 'h')
+        letter(mut w, mut s, 'n')
         letter(mut w, mut s, 'o')
-        letter(mut w, mut s, 'y')
+        letter(mut w, mut s, 'w')
         stroke(mut w, mut s, ENTER, bit)
         assert s.phase == .Thinking
-        assert s.wishes == [Wish.Ask { text: "hoy", linked: .None }]
+        assert s.wishes == [Wish.Ask { text: "now", linked: .None }]
         assert s.draft.is_empty()
     }
 }

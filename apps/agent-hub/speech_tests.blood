@@ -12,7 +12,7 @@ test "clean_transcript rejects what whisper invents from silence" {
 }
 
 test "clean_transcript keeps real orders that resemble noise" {
-    for raw in ["Gracias por ver el estado, ahora archiva el thread de Neon", "Hyprland", "Abre un thread sobre dotfiles", "Gracias por ver el video de Blood, resúmelo"] {
+    for raw in ["Gracias por ver el estado, ahora archiva el thread de Neon", "Hyprland", "Thanks, now archive the Neon thread", "Abre un thread sobre dotfiles", "Gracias por ver el video de Blood, resúmelo"] {
         assert clean_transcript(raw).is_some()
     }
 }

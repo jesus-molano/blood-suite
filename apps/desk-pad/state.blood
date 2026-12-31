@@ -56,17 +56,17 @@ pub fn line_field_id(line_id: u64) -> ui.Id {
     ui.key("desk").child("sheet").index(line_id).child("in")
 }
 
-/// Realistic 9-line Spanish demonstration sheet for `--screenshot`.
+/// Realistic 9-line demonstration sheet for `--screenshot`.
 pub fn demo_lines() -> Vec<str> {
     [
-        "# Notas de despliegue"
+        "# Deployment notes"
         "subtotal = 49.90 * 3"
         "subtotal + 21%"
         "0.1 + 0.2"
         "873 MB in GiB"
         "2h 40m + 45m"
         "0x5ed3e6"
-        "1920 px a rem"
+        "1920 px to rem"
         "ts 1735660000"
     ]
 }
@@ -259,7 +259,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.active = at
             }
             s.dirty = true
-            s.notice = "Línea restaurada"
+            s.notice = "Line restored"
             s.recompute()
             focus_active(s, mut cmds)
             cmds.after(std.time.millis(1800), .ClearNotice)
@@ -269,10 +269,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 let row = s.sheet.rows[s.active]
                 if row.kind == .Value && !row.copy_text.is_empty() {
                     s.pending_copy = .Some(row.copy_text.clone())
-                    s.notice = "Resultado copiado"
+                    s.notice = "Result copied"
                     cmds.after(std.time.millis(1800), .ClearNotice)
                 } else {
-                    s.notice = "Sin resultado"
+                    s.notice = "No result to copy"
                     cmds.after(std.time.millis(1400), .ClearNotice)
                 }
             }
@@ -281,7 +281,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             let body = s.format_sheet_copy()
             if !body.is_empty() {
                 s.pending_copy = .Some(body)
-                s.notice = "Hoja copiada"
+                s.notice = "Sheet copied"
                 cmds.after(std.time.millis(1800), .ClearNotice)
             }
         }

@@ -1,4 +1,4 @@
-/// Domain model, proportional thumbnail sizing, Spanish formatting, draft persistence and Markdown assembly.
+/// Domain model, proportional thumbnail sizing, English date formatting, draft persistence and Markdown assembly.
 namespace context_deck
 
 pub const CLIENT_IDS: [str; 4] = ["t3code", "claude", "antigravity", "codex"]
@@ -81,20 +81,20 @@ pub fn clip_text(text: str, max_bytes: u64) -> str {
     out
 }
 
-pub fn spanish_month_short(month: u8) -> Option<str> {
+pub fn month_short(month: u8) -> Option<str> {
     match month {
-        1u8 => .Some("ene")
-        2u8 => .Some("feb")
-        3u8 => .Some("mar")
-        4u8 => .Some("abr")
-        5u8 => .Some("may")
-        6u8 => .Some("jun")
-        7u8 => .Some("jul")
-        8u8 => .Some("ago")
-        9u8 => .Some("sep")
-        10u8 => .Some("oct")
-        11u8 => .Some("nov")
-        12u8 => .Some("dic")
+        1u8 => .Some("Jan")
+        2u8 => .Some("Feb")
+        3u8 => .Some("Mar")
+        4u8 => .Some("Apr")
+        5u8 => .Some("May")
+        6u8 => .Some("Jun")
+        7u8 => .Some("Jul")
+        8u8 => .Some("Aug")
+        9u8 => .Some("Sep")
+        10u8 => .Some("Oct")
+        11u8 => .Some("Nov")
+        12u8 => .Some("Dec")
         _ => .None
     }
 }
@@ -107,13 +107,13 @@ priv fn parse_two_digits(s: str) -> Option<u8> {
     .Some((a - '0') * 10u8 + (b - '0'))
 }
 
-/// Formats a Spanish date/time caption without ambiguous numeric month order (e.g. `"8 oct, 13:22"`).
-pub fn format_spanish_date_time(month: u8, day: u8, hh: str, mm: str) -> str {
-    let mon = spanish_month_short(month) ?? "?"
-    "$day $mon, $hh:$mm"
+/// Formats an unambiguous English date/time caption (e.g. `"Oct 8, 13:22"`).
+pub fn format_date_time(month: u8, day: u8, hh: str, mm: str) -> str {
+    let mon = month_short(month) ?? "?"
+    "$mon $day, $hh:$mm"
 }
 
-/// Formats screenshot filenames into unambiguous Spanish date labels (`"8 oct, 13:22"`) or clean names.
+/// Formats screenshot filenames into unambiguous English date labels (`"Oct 8, 13:22"`) or clean names.
 pub fn clean_shot_name(filename: str) -> str {
     let base = if std.text.ascii_lower_str(filename).ends_with(".png") && filename.len() > 4 {
         filename[0..filename.len() - 4].clone()
@@ -123,7 +123,7 @@ pub fn clean_shot_name(filename: str) -> str {
     if base.starts_with("context-") && base.len() > 8 {
         base = base[8..base.len()].clone()
     }
-    // Parse standard `YYYY-MM-DD_HH-MM-SS...` screenshot timestamps into Spanish `"8 oct, 13:22"`.
+    // Parse standard `YYYY-MM-DD_HH-MM-SS...` screenshot timestamps into English `"Oct 8, 13:22"`.
     if base.len() >= 16
         && base.byte(4) == '-'
         && base.byte(7) == '-'
@@ -136,7 +136,7 @@ pub fn clean_shot_name(filename: str) -> str {
                     let hh = base[11..13].clone()
                     let mm = base[14..16].clone()
                     if parse_two_digits(hh) is .Some(_) && parse_two_digits(mm) is .Some(_) {
-                        return format_spanish_date_time(month, day, hh, mm)
+                        return format_date_time(month, day, hh, mm)
                     }
                 }
             }
@@ -151,28 +151,28 @@ pub fn format_relative_age(modified_ns: i64, now_ns: i64, fallback_label: str) -
         return fallback_label.clone()
     }
     let age_sec = (now_ns - modified_ns) / SEC_NS
-    if age_sec < 60 { return "ahora" }
+    if age_sec < 60 { return "just now" }
     if age_sec < 3600 {
         let mins = age_sec / 60
-        return "hace $mins min"
+        return "$mins min ago"
     }
     if age_sec < 86400 {
         let hours = age_sec / 3600
-        return "hace $hours h"
+        return "${hours}h ago"
     }
     if age_sec < 86400 * 7 {
         let days = age_sec / 86400
-        return if days == 1 { "ayer" } else { "hace $days días" }
+        return if days == 1 { "yesterday" } else { "$days days ago" }
     }
     fallback_label.clone()
 }
 
-pub fn format_piece_count(n: u64) -> str {
-    if n == 1 { "1 pieza" } else { "$n piezas" }
+pub fn format_item_count(n: u64) -> str {
+    if n == 1 { "1 item" } else { "$n items" }
 }
 
 pub fn format_line_count(n: u64) -> str {
-    if n == 1 { "1 línea" } else { "$n líneas" }
+    if n == 1 { "1 line" } else { "$n lines" }
 }
 
 pub fn format_bytes(bytes: u64) -> str {
@@ -408,7 +408,7 @@ priv fn snippet_title_from(raw: str, id: u64) -> str {
             return clip_text(trimmed, 68)
         }
     }
-    "Recorte #$id"
+    "Snippet #$id"
 }
 
 pub fn DeckState.add_snippet(mut s: DeckState, raw: str) -> bool {
@@ -658,10 +658,10 @@ priv fn fence_for(body: str) -> str {
 pub fn build_markdown(s: DeckState) -> str {
     if s.piece_count() == 0 { return "" }
     let out = std.bytes.Bytes.new()
-    out.push_str("## Contexto\n")
+    out.push_str("## Context\n")
 
     if s.selected_shot_count() > 0 {
-        out.push_str("\n### Capturas\n")
+        out.push_str("\n### Screenshots\n")
         for i in 0..s.shots.len() {
             if !s.shots[i].selected { continue }
             out.push_str("- `")
@@ -675,7 +675,7 @@ pub fn build_markdown(s: DeckState) -> str {
     }
 
     if s.selected_snippet_count() > 0 {
-        out.push_str("\n### Fragmentos\n")
+        out.push_str("\n### Snippets\n")
         let idx: u64 = 0
         for i in 0..s.snippets.len() {
             if !s.snippets[i].selected { continue }
@@ -697,7 +697,7 @@ pub fn build_markdown(s: DeckState) -> str {
 
     let note_trimmed = s.note.trim()
     if !note_trimmed.is_empty() {
-        out.push_str("\n### Instrucción\n")
+        out.push_str("\n### Note\n")
         out.push_str(note_trimmed)
         out.push_str("\n")
     }
@@ -763,7 +763,7 @@ pub fn on(mut s: DeckState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .RemoveSnippet(id) => {
             if s.remove_snippet(id) {
                 s.clamp_nav_target()
-                s.say("Recorte quitado", false)
+                s.say("Snippet removed", false)
                 if !s.editing_note {
                     cmds.focus(nav_focus_id(s))
                 }
@@ -774,7 +774,7 @@ pub fn on(mut s: DeckState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 let id = s.snippets[ix].id
                 if s.remove_snippet(id) {
                     s.clamp_nav_target()
-                    s.say("Recorte quitado", false)
+                    s.say("Snippet removed", false)
                     cmds.focus(nav_focus_id(s))
                 }
             }
@@ -785,7 +785,7 @@ pub fn on(mut s: DeckState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 .None => .None
             }
             if s.undo_remove_snippet() {
-                s.say("Recorte restaurado", false)
+                s.say("Snippet restored", false)
                 if !s.editing_note {
                     if target_ix is .Some(ix) {
                         let clamped = if ix < s.snippets.len() { ix } else { s.snippets.len() - 1 }
@@ -805,7 +805,7 @@ pub fn on(mut s: DeckState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             s.clear_all()
             s.editing_note = true
             s.wishes.push(.ClearDraft)
-            s.say("Bandeja vaciada", false)
+            s.say("Deck cleared", false)
             cmds.focus(note_field_id())
         }
         .SendDefault => {

@@ -112,18 +112,18 @@ priv fn dec_div_bounded(a: decimal.Decimal, b: decimal.Decimal, dp: u8) -> decim
     if b.is_zero() { fail math_err("÷ 0") }
     let exact = a.div_exact(b) catch {
         std.DivByZero {} => fail math_err("÷ 0")
-        std.Overflow {} => fail math_err("desborde")
+        std.Overflow {} => fail math_err("overflow")
         decimal.Inexact {} => {
             let rounded = a.div_rounded(b, dp, .HalfAwayFromZero) catch {
                 std.DivByZero {} => fail math_err("÷ 0")
-                std.Overflow {} | decimal.InvalidScale {} => fail math_err("desborde")
+                std.Overflow {} | decimal.InvalidScale {} => fail math_err("overflow")
             }
             return rounded.normalize()
         }
     }
     if exact.scale() > dp {
         let rounded = exact.round_dp_with(dp, .HalfAwayFromZero) catch {
-            std.Overflow {} => fail math_err("desborde")
+            std.Overflow {} => fail math_err("overflow")
         }
         return rounded.normalize()
     }
@@ -131,21 +131,21 @@ priv fn dec_div_bounded(a: decimal.Decimal, b: decimal.Decimal, dp: u8) -> decim
 }
 
 priv fn dec_add(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalErr } {
-    a.checked_add(b) catch { std.Overflow {} => fail math_err("desborde") }
+    a.checked_add(b) catch { std.Overflow {} => fail math_err("overflow") }
 }
 
 priv fn dec_sub(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalErr } {
-    a.checked_sub(b) catch { std.Overflow {} => fail math_err("desborde") }
+    a.checked_sub(b) catch { std.Overflow {} => fail math_err("overflow") }
 }
 
 priv fn dec_mul(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalErr } {
-    a.checked_mul(b) catch { std.Overflow {} => fail math_err("desborde") }
+    a.checked_mul(b) catch { std.Overflow {} => fail math_err("overflow") }
 }
 
 priv fn dec_pow(base: decimal.Decimal, exp: decimal.Decimal) -> decimal.Decimal fails { EvalErr } {
-    if !exp.is_integer() { fail math_err("exponente") }
-    let n = exp.to_i64_trunc() catch { std.Overflow {} => fail math_err("exponente") }
-    if n < -32 || n > 64 { fail math_err("exponente") }
+    if !exp.is_integer() { fail math_err("invalid exponent") }
+    let n = exp.to_i64_trunc() catch { std.Overflow {} => fail math_err("invalid exponent") }
+    if n < -32 || n > 64 { fail math_err("invalid exponent") }
     if n == 0 { return dec_one() }
     let neg = n < 0
     let k: u64 = (if neg { -n } else { n }).to_u64()
@@ -183,7 +183,7 @@ priv fn parse_hex_u64(raw: str) -> (u64, u64) fails { EvalErr } {
         let b = raw.byte(i)
         if b == '_' { continue }
         let .Some(d) = hex_val(b) else { fail note_err() }
-        if digits >= 16 { fail math_err("desborde") }
+        if digits >= 16 { fail math_err("overflow") }
         val = (val << 4u64) | d
         digits += 1
     }
@@ -199,7 +199,7 @@ priv fn parse_bin_u64(raw: str) -> u64 fails { EvalErr } {
         let b = raw.byte(i)
         if b == '_' { continue }
         if b != '0' && b != '1' { fail note_err() }
-        if digits >= 64 { fail math_err("desborde") }
+        if digits >= 64 { fail math_err("overflow") }
         val = (val << 1u64) | (b - '0').to_u64()
         digits += 1
     }
@@ -430,7 +430,7 @@ priv fn parse_primary(mut p: Parser, ctx: EvalCtx) -> ExprVal fails { EvalErr } 
             p.pos += 1
             let d = decimal.Decimal.parse(txt) catch {
                 std.Malformed { .. } => fail note_err()
-                std.Overflow {} => fail math_err("desborde")
+                std.Overflow {} => fail math_err("overflow")
             }
             ExprVal { val: d }
         }
@@ -534,9 +534,9 @@ priv fn try_eval_func_base(toks: Vec<Tok>, ctx: EvalCtx) -> Option<EvalRow> fail
     let inner: Vec<Tok> = []
     for i in 2..(toks.len() - 1) { inner.push(Tok { kind: toks[i].kind, text: toks[i].text.clone() }) }
     let val = eval_scalar_toks(inner, ctx)?
-    if !val.is_integer() { fail math_err("entero requerido") }
+    if !val.is_integer() { fail math_err("integer required") }
     let neg = val.is_negative()
-    let mag = val.abs().to_u64_trunc() catch { std.Overflow {} => fail math_err("desborde") }
+    let mag = val.abs().to_u64_trunc() catch { std.Overflow {} => fail math_err("overflow") }
     let body = if fn_name == "hex" { format_hex_u64(mag) } else { format_bin_u64(mag) }
     let text = if neg && mag > 0 { "-$body" } else { body }
     .Some(EvalRow { kind: .Value, display: text.clone(), copy_text: text, numeric: .Some(val), summable: false })
@@ -549,12 +549,12 @@ priv fn try_eval_timestamp(toks: Vec<Tok>, ctx: EvalCtx) -> Option<EvalRow> fail
     let inner: Vec<Tok> = []
     for i in 1..toks.len() { inner.push(Tok { kind: toks[i].kind, text: toks[i].text.clone() }) }
     let val = eval_scalar_toks(inner, ctx)?
-    if !val.is_integer() { fail math_err("entero requerido") }
-    let secs = val.to_i64_trunc() catch { std.Overflow {} => fail math_err("fuera de rango") }
+    if !val.is_integer() { fail math_err("integer required") }
+    let secs = val.to_i64_trunc() catch { std.Overflow {} => fail math_err("out of range") }
     // Guard `secs * 1e9` before calling `std.time.seconds`, which traps on i64 overflow.
-    if secs < -9_223_372_036 || secs > 9_223_372_036 { fail math_err("fuera de rango") }
+    if secs < -9_223_372_036 || secs > 9_223_372_036 { fail math_err("out of range") }
     let ts = std.time.add(std.time.Timestamp { ns: 0 }, std.time.seconds(secs)) catch {
-        std.Overflow {} => fail math_err("fuera de rango")
+        std.Overflow {} => fail math_err("out of range")
     }
     let iso = std.time.format_rfc3339(ts)
     .Some(EvalRow { kind: .Value, display: iso.clone(), copy_text: iso, numeric: .None, summable: false })
@@ -666,7 +666,7 @@ priv fn try_eval_duration(toks: Vec<Tok>) -> Option<EvalRow> fails { EvalErr } {
             let .Some(du) = parse_dur_unit(toks[i + 1].text) else { return .None }
             let qty = decimal.Decimal.parse(toks[i].text) catch {
                 std.Malformed { .. } => return .None
-                std.Overflow {} => fail math_err("desborde")
+                std.Overflow {} => fail math_err("overflow")
             }
             let part_ms = dec_mul(qty, decimal.Decimal.from_u64(du.ms))?
             let signed = if term_sign < 0i8 { part_ms.neg() } else { part_ms }

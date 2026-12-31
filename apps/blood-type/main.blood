@@ -4,13 +4,13 @@ namespace blood_type
 const APP: str = "blood-type"
 const NODES: u64 = 1024
 const USAGE: str = """
-Uso: blood-type [--toggle] [--window]
-     blood-type --screenshot RUTA.png
+Usage: blood-type [--toggle] [--window]
+       blood-type --screenshot PATH.png
 
-  --toggle      cierra la instancia abierta; si no hay ninguna, abre una
-  --window      ventana normal; es el modo habitual y se acepta por coherencia con la suite
-  --screenshot  guarda una captura con datos de ejemplo, sin abrir ventana
-  -h, --help    muestra esta ayuda
+  --toggle      close the running instance, or open one if there is none
+  --window      open a regular window; this is the default, accepted for consistency with the suite
+  --screenshot  save a capture with sample data, without opening a window
+  -h, --help    show this help
 """
 
 @derive(Eq, Show)
@@ -62,7 +62,7 @@ priv fn load_faces(mut sh: ui.Window) -> str needs { ui.WindowHost } {
     let text = noctalia_ui.load_fonts(mut sh)
     let icons = noctalia_ui.load_icons(mut sh)
     let code = load_code_font(mut sh)
-    if !code { "la fuente monoespaciada" } else if !icons { "JetBrainsMono Nerd Font" } else if !text { "las fuentes de la interfaz" } else { "" }
+    if !code { "the monospace font" } else if !icons { "JetBrainsMono Nerd Font" } else if !text { "the interface fonts" } else { "" }
 }
 
 /// Takes the palette Noctalia last wrote; a missing or broken file keeps the current colors.
@@ -83,7 +83,7 @@ pub fn persist(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock } {
     try {
         save_stats(path, a.stats)?
         a.store_notice = ""
-    } catch { std.sys.IoError { .. } => { a.store_notice = "No se pudo guardar en $path" } }
+    } catch { std.sys.IoError { .. } => { a.store_notice = "Could not save to $path" } }
 }
 
 priv fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
@@ -95,9 +95,9 @@ priv fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std
     let readable = opened_stats.readable
     let state = App.new(move opened_stats.stats, watch.current, std.sys.Clock.now() / 1_000_000 % 1000)
     if !readable {
-        warn("no se pudo leer el historial; esta sesión no se guardará")
+        warn("could not read the history; this session will not be saved")
         state.memory_only = true
-        state.store_notice = "No se pudo leer el historial. Lo de hoy no se guardará."
+        state.store_notice = "Could not read your history. New results will not be saved."
     }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -121,7 +121,7 @@ priv fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std
         }) {
         if opened { continue }
         if !r.is_open(ui.app.MAIN) {
-            warn("no se pudo abrir la ventana (Wayland o Vulkan no disponible)")
+            warn("could not open the window (Wayland or Vulkan unavailable)")
             return 2
         }
         opened = true
@@ -139,7 +139,7 @@ priv fn run_single(toggle: bool) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sy
     let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_window() }
     let got = cachy_kit.acquire(rt_dir, APP, toggle) catch {
         std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
-            warn("no se pudo comprobar si ya está abierto")
+            warn("could not check whether it is already running")
             return 1
         }
     }
@@ -150,7 +150,7 @@ priv fn run_single(toggle: bool) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sy
         }
         .ToggledOff => 0
         .AlreadyRunning => {
-            warn("ya está abierto; usa --toggle para cerrarlo")
+            warn("already running; use --toggle to close it")
             1
         }
     }
@@ -164,11 +164,11 @@ priv fn capture(path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdi
     let sh = noctalia_ui.open_headless(WIDTH, HEIGHT, APP, state.palette)
     defer sh.close()
     if !sh.is_open() {
-        warn("no se pudo abrir la superficie GPU")
+        warn("could not open the GPU surface")
         return 2
     }
     let missing = load_faces(mut sh)
-    if !missing.is_empty() { warn("no se encontró $missing; uso la del sistema") }
+    if !missing.is_empty() { warn("could not find $missing; falling back to the system font") }
     let scene = ui.Scene.open<Msg>(NODES, WIDTH, HEIGHT)
     scene.prefer(.Instant)
     let _ = scene.step_host_with(state, mut sh, draw)
@@ -176,7 +176,7 @@ priv fn capture(path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdi
     let kind = scene.step_host_with(state, mut sh, draw)
     let _ = sh.present_offscreen(mut scene, kind, false)
     if !sh.screenshot(path) {
-        warn("no se pudo guardar $path")
+        warn("could not save $path")
         return 1
     }
     0

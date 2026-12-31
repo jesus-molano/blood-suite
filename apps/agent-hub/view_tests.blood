@@ -7,16 +7,15 @@ priv fn group(title: str) -> ui.Id { root().child("trees").child("repos").child(
 
 test "every past turn stays on screen while a confirmation is in progress" {
     let s = Session.demo()
-    s.ask("Sí")
+    s.ask("Yes")
     assert s.phase == .Thinking
     let w = panel(s)
-    // `speak` only keeps ASCII.
-    let asked: [str; 2] = ["mo van los threads que dej", "Archiva los que ya han terminado."]
+    let asked: [str; 2] = ["How are the threads I left running", "Archive the finished ones."]
     for i in 0..s.history.len() {
         assert w.a11y.speak(words(turn(i).child("user"))).contains(asked[i])
-        assert w.a11y.speak(words(turn(i).child("jarvis"))).contains("Pulir Neon")
+        assert w.a11y.speak(words(turn(i).child("jarvis"))).contains("Polish Neon")
     }
-    assert w.a11y.speak(words(talk_id().child("heard"))).starts_with("S")
+    assert w.a11y.speak(words(talk_id().child("heard"))).starts_with("Yes")
 }
 
 test "a long transcript opens at its end" {
@@ -45,7 +44,7 @@ test "sending is dimmed and has no effect while busy" {
     let send = root().child("composer").child("send")
     let quick = talk_id().child("blank").child("quick").child(QUICK_LABELS[0])
     for phase in [Phase.Listening, .Transcribing, .Thinking] {
-        let s = Session { phase, draft: "Otra" }
+        let s = Session { phase, draft: "Another" }
         let w = panel(s)
         for id in [send, quick] {
             assert w.a11y.speak(id).contains("dimmed")
@@ -54,7 +53,7 @@ test "sending is dimmed and has no effect while busy" {
             w.input_with(mut s, .Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, on)
             w.input_with(mut s, .Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, on)
         }
-        assert s.wishes.is_empty() && s.draft == "Otra" && s.phase == phase
+        assert s.wishes.is_empty() && s.draft == "Another" && s.phase == phase
     }
 }
 
@@ -75,6 +74,8 @@ test "the tabs work with the pointer and say which one is open" {
     s.trees = with_repos().trees
     let w = panel(s)
     let tabs = root().child("header").child("tabs")
+    assert w.a11y.speak(tabs.child("voice")).contains("Voice & Threads")
+    assert w.a11y.speak(tabs.child("worktrees")).contains("Worktrees & Diffs")
     assert w.a11y.speak(tabs.child("voice")).contains("selected")
     w.input_with(mut s, .Activate { id: tabs.child("worktrees") }, draw, on)
     assert s.tab == .Trees
@@ -85,20 +86,20 @@ test "the tabs work with the pointer and say which one is open" {
 test "a voice step stays in sight from the worktrees tab" {
     let s = with_repos()
     let status = root().child("header").child("tabs").child("status")
-    assert panel(s).a11y.speak(status).contains("2 con cambios")
+    assert panel(s).a11y.speak(status).contains("2 with changes")
     s.phase = .Listening
     let heard = panel(s).a11y.speak(status)
-    assert heard.contains("Grabando") && heard.contains("0:00")
+    assert heard.contains("Recording") && heard.contains("0:00")
 }
 
 test "clean repositories are folded until asked for" {
     let s = with_repos()
-    let list = group("Repositorios locales")
+    let list = group("Local repositories")
     let clean = list.child("repo").index(2)
     let w = panel(s)
     assert w.rect_of(list.child("repo").index(1)).is_some()
     assert w.rect_of(clean).is_none()
-    assert w.rect_of(group("Worktrees de T3")).is_none()
+    assert w.rect_of(group("T3 worktrees")).is_none()
     w.input_with(mut s, .Activate { id: list.child("fold") }, draw, on)
     redraw(mut w, s)
     assert w.rect_of(clean).is_some()
@@ -112,10 +113,10 @@ test "a cut diff and a broken repository say so" {
     assert panel(s).rect_of(detail.child("cut")).is_none()
     s.trees.repos[0].diff_files_truncated = true
     s.trees.repos[0].diff_files_total = 92
-    assert panel(s).a11y.speak(detail.child("cut").child("text")).contains("Diff parcial: 6 de 92 archivos")
-    s.trees.repos[0].open_error = "falta HEAD"
+    assert panel(s).a11y.speak(detail.child("cut").child("text")).contains("Partial diff: 6 of 92 files")
+    s.trees.repos[0].open_error = "missing HEAD"
     let w = panel(s)
-    assert w.a11y.speak(detail.child("why")).contains("falta HEAD")
+    assert w.a11y.speak(detail.child("why")).contains("missing HEAD")
     assert w.rect_of(diff_id()).is_none()
     assert w.a11y.speak(root().child("footer").child("link")).contains("dimmed")
 }
@@ -136,7 +137,7 @@ test "without the icon font every button falls back to its words" {
         let s = Session.demo()
         s.icons = icons
         let w = panel(s)
-        assert w.a11y.speak(send).contains("Enviar")
+        assert w.a11y.speak(send).contains("Send")
         assert w.rect_of(send.child("icon")).is_some() == icons
     }
 }

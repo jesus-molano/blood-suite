@@ -104,8 +104,8 @@ test "parse_kanata reads the tap and the hold of caps lock" {
 """)
     assert e.len() == 2
     assert e[0].chips == ["Caps Lock"]
-    assert e[0].description == "Pulsar: envía Esc"
-    assert e[1].description == "Mantener 200 ms: Hyper (Ctrl + Alt + Super + Shift)"
+    assert e[0].description == "Tap: sends Esc"
+    assert e[1].description == "Hold 200 ms: Hyper (Ctrl + Alt + Super + Shift)"
     assert parse_kanata("(defalias cap").is_empty()
 }
 
@@ -126,7 +126,7 @@ keybinds clear-defaults=true {
 """)
     assert e.len() == 3
     assert e[2].chips == ["Ctrl", "G", THEN.clone(), "P", THEN.clone(), "H"]
-    assert e[2].description == "Zellij: foco al panel izquierdo"
+    assert e[2].description == "Zellij: focus left pane"
 }
 
 priv fn state() -> State { State.new(from_lua(sample()), .Files, cachy_kit.Palette {}) }
@@ -156,7 +156,7 @@ test "Run only chooses entries that have an action" {
     let quiet = on(mut s, .Run, ui.Cmds.new<Msg>())
     assert quiet.is_empty()
     assert s.chosen.is_empty()
-    assert !s.notice.is_empty()
+    assert s.notice == "Reference only: this keybind cannot be run from here"
     s.selected = 0
     let quits = on(mut s, .Run, ui.Cmds.new<Msg>())
     assert quits.len() == 1
@@ -275,11 +275,11 @@ themes {
 }
 """)
     assert e.len() == 5
-    assert e[0].description == "Zellij: abrir el hub de comandos"
+    assert e[0].description == "Zellij: open command hub"
     assert e[3].chips == ["Ctrl", "G", THEN.clone(), "O", THEN.clone(), "D"]
-    assert e[3].description == "Zellij: desacoplar la sesión"
+    assert e[3].description == "Zellij: detach session"
     assert e[4].chips == ["Ctrl", "G", THEN.clone(), "P", THEN.clone(), "H"]
-    assert e[4].description == "Zellij: foco al panel izquierdo"
+    assert e[4].description == "Zellij: focus left pane"
 }
 
 test "parse_kanata traverses all deflayer and defalias sections" {
@@ -309,20 +309,20 @@ test "parse_kanata traverses all deflayer and defalias sections" {
     assert e.len() == 8
     assert e[0].chips == ["Caps Lock"]
     assert e[2].chips == ["A"]
-    assert e[3].description == "Mantener 180 ms: capa nav"
+    assert e[3].description == "Hold 180 ms: layer nav"
     assert e[4].chips == ["A"]
-    assert e[4].description == "Capa nav · Envía Ctrl + X"
+    assert e[4].description == "Layer nav · Sends Ctrl + X"
     assert e[5].chips == ["S"]
-    assert e[5].description == "Capa nav · Pulsar: envía S"
-    assert e[6].description == "Capa nav · Mantener 190 ms: Ctrl"
+    assert e[5].description == "Layer nav · Tap: sends S"
+    assert e[6].description == "Layer nav · Hold 190 ms: Ctrl"
     assert e[7].chips == ["D"]
-    assert e[7].description == "Capa sym · Envía Ctrl + C"
+    assert e[7].description == "Layer sym · Sends Ctrl + C"
 }
 
 test "truncate_text and fit_chips add ellipsis without overflowing" {
     assert truncate_text("Open Ghostty", 20) == "Open Ghostty"
     assert truncate_text("Open Ghostty window now", 13) == "Open Ghostty…"
-    assert truncate_text("Atajos rápidos de teclado", 10) == "Atajos rá…"
+    assert truncate_text("Quick résumé keybinds", 10) == "Quick rés…"
     assert truncate_text("abc", 1) == "…"
     let normal = fit_chips(["Ctrl", "G", THEN.clone(), "P", THEN.clone(), "F"], 192.0)
     assert normal == ["Ctrl", "G", THEN.clone(), "P", THEN.clone(), "F"]
@@ -559,7 +559,27 @@ test "parse_cli handles toggle, window, list, screenshot, help and invalid flags
     assert parse_cli(["--toggle", "--list"]).is_err()
     assert parse_cli(["--screenshot"]).is_err()
     assert parse_cli(["--screenshot", "a.png", "q", "extra"]).is_err()
-    assert parse_cli(["--nope"]).is_err()
+    assert parse_cli(["--nope"]) == .Err("Usage: keybind-hud [--window] [--toggle] | --list | --screenshot PATH.png [FILTER] | --help")
+}
+
+test "english key labels, categories and tabs" {
+    assert TABS == ["All", "Windows", "Workspaces", "Apps & AI", "Desktop & Audio", "Kanata & Zellij"]
+    assert Category.Windows.label() == "Windows"
+    assert Category.Workspaces.label() == "Workspaces"
+    assert Category.Apps.label() == "Apps & AI"
+    assert Category.Desktop.label() == "Desktop & Audio"
+    assert Category.Keyboard.label() == "Kanata & Zellij"
+    assert parse_combo("Print").chips() == ["PrtSc"]
+    assert parse_combo("ALT + mouse:272").chips() == ["Alt", "Left Click"]
+    assert parse_combo("ALT + mouse:273").chips() == ["Alt", "Right Click"]
+    assert parse_combo("XF86Calculator").chips() == ["Calculator"]
+    assert parse_combo("XF86AudioRaiseVolume").chips() == ["Volume +"]
+    assert parse_combo("XF86AudioLowerVolume").chips() == ["Volume −"]
+    assert parse_combo("XF86AudioMute").chips() == ["Mute"]
+    assert parse_combo("XF86AudioMicMute").chips() == ["Mic Mute"]
+    assert parse_combo("XF86AudioPause").chips() == ["Pause"]
+    assert parse_combo("XF86AudioNext").chips() == ["Next"]
+    assert parse_combo("XF86AudioPrev").chips() == ["Previous"]
 }
 
 priv layer FailingHyprctl: std.sys.Process {
@@ -573,6 +593,8 @@ priv layer FailingHyprctl: std.sys.Process {
         }
         assert cmd.program == "notify-send"
         assert cmd.args.contains("critical")
+        assert cmd.args.contains("Keybinds")
+        assert cmd.args.contains("Failed to run keybind")
         std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
     }
     fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
@@ -591,7 +613,7 @@ test "dispatch_action reports and notifies when hyprctl fails" {
         let r = dispatch_action("hl.dsp.bad()")
         assert r.is_err()
         let msg = r.err() ?? ""
-        assert msg.contains("hl.dsp.bad()")
+        assert msg.contains("Hyprland rejected hl.dsp.bad()")
         assert msg.contains("dispatcher failed")
     }
 }

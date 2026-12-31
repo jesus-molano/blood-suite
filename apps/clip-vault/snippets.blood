@@ -28,102 +28,102 @@ pub struct SnippetError {
 pub fn default_snippets() -> Vec<Snippet> {
     [
         Snippet {
-            title: "Git estado compacto y rama"
+            title: "Git compact status"
             group: "Git"
-            tags: ["git", "status", "rama"]
+            tags: ["git", "status", "branch"]
             body: "git status --short --branch"
-            note: "Resumen breve del árbol de trabajo y seguimiento remoto."
+            note: "Brief summary of the working tree and upstream tracking."
         }
         Snippet {
-            title: "Git grafo reciente"
+            title: "Git recent graph"
             group: "Git"
-            tags: ["git", "log", "grafo"]
+            tags: ["git", "log", "graph"]
             body: "git log --oneline --decorate --graph -n 20"
-            note: "Últimos 20 commits con ramas y etiquetas."
+            note: "Last 20 commits with branches and tags."
         }
         Snippet {
-            title: "Git enmendar último commit"
+            title: "Git amend last commit"
             group: "Git"
             tags: ["git", "amend", "commit"]
             body: "git commit --amend --no-edit"
-            note: "Añade lo preparado al último commit local."
+            note: "Adds staged changes to the last local commit."
         }
         Snippet {
-            title: "Git diff frente a la base"
+            title: "Git diff against base"
             group: "Git"
-            tags: ["git", "diff", "archivos"]
+            tags: ["git", "diff", "files"]
             body: "git diff --name-status origin/HEAD...HEAD"
-            note: "Lista archivos añadidos, modificados o borrados frente a la base."
+            note: "Lists files added, modified, or deleted since the base."
         }
         Snippet {
-            title: "Hyprland ventana activa"
+            title: "Hyprland active window"
             group: "Hyprland"
-            tags: ["hyprctl", "ventana", "clase"]
+            tags: ["hyprctl", "window", "class"]
             body: "hyprctl activewindow -j | jq '{class, initialClass, title, workspace: .workspace.name, floating}'"
-            note: "Inspecciona clase y reglas de la ventana enfocada."
+            note: "Inspects the focused window's class, title, and workspace."
         }
         Snippet {
-            title: "Hyprland recargar monitores"
+            title: "Hyprland reload monitors"
             group: "Hyprland"
-            tags: ["hyprctl", "reload", "monitores"]
+            tags: ["hyprctl", "reload", "monitors"]
             body: "hyprctl reload && hyprctl monitors -j | jq -r '.[] | \"\\(.name): \\(.width)x\\(.height)@\\(.refreshRate) scale=\\(.scale)\"'"
-            note: "Recarga Hyprland y resume resolución y escala de monitores."
+            note: "Reloads Hyprland and lists monitor resolution and scale."
         }
         Snippet {
-            title: "jq esquema del nivel raíz"
+            title: "jq top-level schema"
             group: "jq"
-            tags: ["jq", "json", "esquema"]
+            tags: ["jq", "json", "schema"]
             body: "jq 'to_entries | map({key, type: (.value | type)})'"
-            note: "Inspección rápida de la forma de un objeto JSON."
+            note: "Quick look at the shape of a JSON object."
         }
         Snippet {
-            title: "jq filtrar array por campo"
+            title: "jq filter array by field"
             group: "jq"
-            tags: ["jq", "json", "filtro"]
+            tags: ["jq", "json", "filter"]
             body: "jq -r '.[] | select(.status == \"error\") | \"\\(.time)\\t\\(.message)\"'"
-            note: "Extrae registros con error en formato tabular."
+            note: "Extracts error records as tab-separated rows."
         }
         Snippet {
-            title: "chezmoi diferencias"
+            title: "chezmoi pending changes"
             group: "chezmoi"
             tags: ["chezmoi", "dotfiles", "diff"]
             body: "chezmoi status && chezmoi diff --pager=cat"
-            note: "Comprueba cambios antes de aplicar o reañadir."
+            note: "Reviews changes before you apply or re-add them."
         }
         Snippet {
-            title: "chezmoi aplicar en seco"
+            title: "chezmoi dry-run apply"
             group: "chezmoi"
             tags: ["chezmoi", "apply", "dry-run"]
             body: "chezmoi apply --dry-run --verbose"
-            note: "Previsualiza cambios de dotfiles sin escribir en disco."
+            note: "Previews dotfile changes without writing to disk."
         }
         Snippet {
-            title: "systemd errores del arranque"
+            title: "systemd boot errors"
             group: "systemd"
-            tags: ["journalctl", "logs", "errores"]
+            tags: ["journalctl", "logs", "errors"]
             body: "journalctl -b -p err..alert --no-pager -n 40"
-            note: "Últimos 40 mensajes de error en la sesión actual."
+            note: "Last 40 error messages from the current boot."
         }
         Snippet {
-            title: "systemd servicios fallidos"
+            title: "systemd failed services"
             group: "systemd"
-            tags: ["systemctl", "user", "fallos"]
+            tags: ["systemctl", "user", "failures"]
             body: "systemctl --user --failed --no-pager"
-            note: "Lista servicios de usuario en estado fallido."
+            note: "Lists user units in a failed state."
         }
         Snippet {
-            title: "Nota breve de incidencia"
-            group: "Plantillas"
-            tags: ["plantilla", "bug", "incidencia"]
-            body: "Contexto:\n- Qué ocurre:\n- Cómo reproducir:\n- Resultado esperado:\n- Verificación:"
-            note: "Estructura breve en español para reportar fallos o tareas."
+            title: "Short issue report"
+            group: "Templates"
+            tags: ["template", "bug", "issue"]
+            body: "Context:\n- What happens:\n- Steps to reproduce:\n- Expected result:\n- Verification:"
+            note: "Brief outline for reporting bugs or tasks."
         }
         Snippet {
-            title: "Resumen de verificación PR"
-            group: "Plantillas"
-            tags: ["plantilla", "pr", "revisión"]
-            body: "Cambio:\n- \n\nPruebas ejecutadas:\n- \n\nRiesgos o notas:\n- Sin cambios de esquema."
-            note: "Plantilla concisa para descripciones de pull request."
+            title: "PR verification summary"
+            group: "Templates"
+            tags: ["template", "pr", "review"]
+            body: "Change:\n- \n\nTests run:\n- \n\nRisks or notes:\n- No schema changes."
+            note: "Concise template for pull request descriptions."
         }
     ]
 }
@@ -162,22 +162,23 @@ priv fn parse_tags(table: toml.Value) -> Vec<str> {
 /// Parses `snippets.toml` containing `[[snippet]]` (or `[[snippets]]`) entries.
 pub fn parse_snippets_toml(raw: str) -> Vec<Snippet> fails { SnippetError } {
     let doc = toml.parse(raw) catch {
-        toml.Error { .. } => fail SnippetError { message: "TOML inválido en snippets.toml" }
+        toml.Error { .. } => fail SnippetError { message: "invalid TOML" }
     }
     let list_opt: Option<Vec<toml.Value>> = match doc.get_array("snippet") {
         .Some(xs) => .Some(xs)
         .None => doc.get_array("snippets")
     }
     let .Some(entries) = list_opt else {
-        fail SnippetError { message: "Falta la tabla [[snippet]] en snippets.toml" }
+        fail SnippetError { message: "missing [[snippet]] table" }
     }
     let out: Vec<Snippet> = []
+    // Spanish keys stay accepted so existing user files keep loading.
     for entry in entries {
         let .Some(title) = first_nonempty_str(entry, ["title", "name", "titulo"]) else {
-            fail SnippetError { message: "Un snippet no tiene título" }
+            fail SnippetError { message: "a snippet has no title" }
         }
         let .Some(body) = first_raw_str(entry, ["body", "content", "text", "contenido"]) else {
-            fail SnippetError { message: "El snippet \"$title\" no tiene contenido" }
+            fail SnippetError { message: "snippet \"$title\" has no body" }
         }
         let group = first_nonempty_str(entry, ["group", "category", "grupo"]) ?? "General"
         let note = first_nonempty_str(entry, ["note", "description", "nota"]) ?? ""
@@ -185,7 +186,7 @@ pub fn parse_snippets_toml(raw: str) -> Vec<Snippet> fails { SnippetError } {
         out.push(Snippet { title, group, tags, body, note })
     }
     if out.is_empty() {
-        fail SnippetError { message: "snippets.toml no define ningún snippet" }
+        fail SnippetError { message: "no snippets defined" }
     }
     out
 }
@@ -209,11 +210,11 @@ pub fn load_snippets(config_base: Option<str>) -> SnippetLoad needs { std.sys.Fs
     let raw = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return SnippetLoad {
             items: default_snippets()
-            source: .FallbackBroken { path, reason: "No se pudo leer el archivo" }
+            source: .FallbackBroken { path, reason: "could not read the file" }
         }
         std.Malformed { .. } => return SnippetLoad {
             items: default_snippets()
-            source: .FallbackBroken { path, reason: "Codificación UTF-8 inválida" }
+            source: .FallbackBroken { path, reason: "invalid UTF-8 encoding" }
         }
     }
     let items = parse_snippets_toml(raw) catch {

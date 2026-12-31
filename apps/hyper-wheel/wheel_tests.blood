@@ -2,23 +2,23 @@ namespace hyper_wheel
 
 const SAMPLE: str = """
 [[action]]
-label = "Jarvis Voz"
-description = "Hablar con T3 Code"
+label = "Jarvis Voice"
+description = "Talk to T3 Code"
 command = ["/opt/agent-hub"]
 
 [[action]]
-label = "Centro Mando"
-description = "IA, modo foco, audio y puertos"
+label = "Command Center"
+description = "AI, focus mode, audio & ports"
 command = ["cockpit"]
 
 [[action]]
-label = "Modo Foco"
-description = "Alternar focus mode"
+label = "Focus Mode"
+description = "Silence notifications"
 command = ["desktop-focus-mode", "toggle"]
 
 [[action]]
-label = "Temas"
-description = "Noctalia Studio (paletas)"
+label = "Themes"
+description = "Noctalia Studio (palettes)"
 command = ["studio"]
 """
 
@@ -44,21 +44,21 @@ priv fn reason_of(text: str) -> str {
 test "wheel.toml keeps order, text and arguments" {
     let actions = parse_actions(SAMPLE)?
     assert actions.len() == 4
-    assert actions[0].label == "Jarvis Voz"
-    assert actions[1].description == "IA, modo foco, audio y puertos"
+    assert actions[0].label == "Jarvis Voice"
+    assert actions[1].description == "AI, focus mode, audio & ports"
     assert actions[2].command == ["desktop-focus-mode", "toggle"]
 }
 
 /// The wheel in clockwise order: label, program, icon and description.
 const WHEEL: [(str, str, str, str); 8] = [
-    ("Agentes & Voz", "agent-hub", noctalia_ui.ICON_MIC, "Voz GPU, threads T3 y worktrees")
-    ("Centro Mando", "cachy-cockpit", noctalia_ui.ICON_DASHBOARD, "IA, cuotas, foco, scanout, audio y puertos")
-    ("Atajos", "keybind-hud", noctalia_ui.ICON_RECORD_KEYS, "HUD buscable y ejecutable de atajos")
-    ("Contexto IA", "context-deck", noctalia_ui.ICON_LAYERS, "Capturas y recortes para tu IA")
-    ("Dotfiles & Temas", "dotf-studio", noctalia_ui.ICON_SYNC, "Paletas, contraste y dotfiles")
-    ("Mecanografía", "blood-type", noctalia_ui.ICON_KEYBOARD, "Práctica ANSI US, código y Vim")
-    ("Clip Vault", "clip-vault", noctalia_ui.ICON_CLIPPY, "Snippets y transformador de portapapeles")
-    ("Desk Pad", "desk-pad", noctalia_ui.ICON_EDIT, "Bloc flotante y calculadora exacta")
+    ("Agent Hub", "agent-hub", noctalia_ui.ICON_MIC, "Voice, T3 threads & worktrees")
+    ("Cockpit", "cachy-cockpit", noctalia_ui.ICON_DASHBOARD, "AI, quotas, focus, scanout, audio & ports")
+    ("Keybinds", "keybind-hud", noctalia_ui.ICON_SEARCH, "Searchable & runnable keybind HUD")
+    ("Context Deck", "context-deck", noctalia_ui.ICON_LAYERS, "Screenshots & snippets for AI")
+    ("Dotf Studio", "dotf-studio", noctalia_ui.ICON_SYNC, "Palettes, contrast & dotfiles")
+    ("Blood Type", "blood-type", noctalia_ui.ICON_KEYBOARD, "ANSI US, code & Vim typing")
+    ("Clip Vault", "clip-vault", noctalia_ui.ICON_CLIPPY, "Snippets & live clipboard transforms")
+    ("Desk Pad", "desk-pad", noctalia_ui.ICON_EDIT, "Floating scratchpad & exact calc")
 ]
 
 /// The file of the repository, from the workspace root or from the package.
@@ -161,23 +161,23 @@ test "the command line takes --toggle and --window in any order" {
 
 test "the command line takes a screenshot path and filter, and nothing unknown" {
     assert parse_args(["--screenshot", "a.png"]) == .Some(.Screenshot { path: "a.png", query: "" })
-    assert parse_args(["--screenshot", "a.png", "voz"]) == .Some(.Screenshot { path: "a.png", query: "voz" })
+    assert parse_args(["--screenshot", "a.png", "voice"]) == .Some(.Screenshot { path: "a.png", query: "voice" })
     assert parse_args(["--screenshot"]).is_none()
     assert parse_args(["--screenshot", "--toggle"]).is_none()
-    assert parse_args(["--screenshot", "a.png", "voz", "x"]).is_none()
+    assert parse_args(["--screenshot", "a.png", "voice", "x"]).is_none()
     assert parse_args(["--toggle", "--screenshot", "a.png"]).is_none()
     assert parse_args(["toggle"]).is_none()
 }
 
 test "an invalid wheel.toml says what is wrong" {
-    assert reason_of("").contains("ninguna")
-    assert reason_of("[[action]]\nlabel = ").contains("línea 2")
-    assert reason_of("[[action]]\ncommand = [\"x\"]").contains("label")
-    assert reason_of("[[action]]\nlabel = \"x\"").contains("command")
-    assert reason_of("[[action]]\nlabel = \"x\"\ncommand = [1]").contains("no son texto")
+    assert reason_of("") == "no [[action]] defined"
+    assert reason_of("[[action]]\nlabel = ").starts_with("line 2: ")
+    assert reason_of("[[action]]\ncommand = [\"x\"]") == "action 1 has no \"label\""
+    assert reason_of("[[action]]\nlabel = \"x\"") == "action 1 has no \"command\""
+    assert reason_of("[[action]]\nlabel = \"x\"\ncommand = [1]") == "action 1 has a \"command\" with non-text values"
     let nine = ""
     for _ in 0..9 { nine.push("[[action]]\nlabel = \"x\"\ncommand = [\"x\"]\n") }
-    assert reason_of(nine).contains("más de 8")
+    assert reason_of(nine) == "more than 8 actions defined"
 }
 
 test "every slice center maps back to its slice" {
@@ -229,8 +229,8 @@ test "typing on the wheel filters, and Escape clears before closing" {
     let s = sample()?
     let w = scene(mut s)
     w.input_with(mut s, .Commit { text: "fo" }, draw, on)
-    w.input_with(mut s, .Commit { text: "có" }, draw, on)
-    assert s.query == "focó"
+    w.input_with(mut s, .Commit { text: "cú" }, draw, on)
+    assert s.query == "focú"
     w.input_with(mut s, .Key { key: .Backspace }, draw, on)
     assert s.query == "foc"
     assert s.selected == 2
@@ -243,9 +243,10 @@ test "typing on the wheel filters, and Escape clears before closing" {
 }
 
 test "every letter filters from the first one" {
-    let words: [(str, str); 12] = [
-        ("hud", "Atajos"), ("ia", "Contexto IA"), ("threads", "Agentes & Voz"), ("voz", "Agentes & Voz")
-        ("mecanografia", "Mecanografía"), ("temas", "Dotfiles & Temas"), ("clip", "Clip Vault"), ("calculadora", "Desk Pad")
+    let words: [(str, str); 14] = [
+        ("hud", "Keybinds"), ("ai", "Cockpit"), ("threads", "Agent Hub"), ("voice", "Agent Hub")
+        ("vim", "Blood Type"), ("palettes", "Dotf Studio"), ("clip", "Clip Vault"), ("calc", "Desk Pad")
+        ("cachy", "Cockpit"), ("desk-pad", "Desk Pad")
         ("h", ""), ("j", ""), ("k", ""), ("l", "")
     ]
     for (word, label) in words {
@@ -263,13 +264,75 @@ test "every letter filters from the first one" {
 
 test "the filter puts words before fragments and labels before descriptions" {
     let actions = parse_actions(DEFAULT_CONFIG)?
-    let ia = find_actions(actions, "IA")
-    assert ia.matches == [false, true, false, true, false, true, false, false]
-    assert ia.best == .Some(3)
+    // "ANSI" starts with it; "scanout" and "transforms" only contain it.
+    let an = find_actions(actions, "AN")
+    assert an.matches == [false, true, false, false, false, true, true, false]
+    assert an.best == .Some(5)
     let loose = find_actions(actions, "dtfls")
     assert loose.best == .Some(4)
     assert loose.matches[4]
     assert find_actions(actions, "zzzz").best.is_none()
+}
+
+test "the filter finds program names, below labels and descriptions" {
+    let actions = parse_actions(DEFAULT_CONFIG)?
+    let programs: [(str, u64); 4] = [("cockpit", 1), ("cachy-cockpit", 1), ("keybind-hud", 2), ("desk-pad", 7)]
+    for (query, slice) in programs {
+        let found = find_actions(actions, query)
+        assert found.best == .Some(slice)
+        for i in 0..actions.len() { assert found.matches[i] == (i == slice) }
+    }
+    // Folders and arguments are not program names.
+    let terminal = parse_actions("[[action]]\nlabel = \"x\"\ncommand = [\"/opt/bin/ghostty\", \"-e\", \"btop\", \"--toggle\"]")?
+    assert find_actions(terminal, "ghostty").best == .Some(0)
+    assert find_actions(terminal, "btop").best == .Some(0)
+    assert find_actions(terminal, "opt").best.is_none()
+    assert find_actions(terminal, "toggle").best.is_none()
+    // The weaker field comes first and starts a word, so only the weights can put it last.
+    let ranked = parse_actions("""
+[[action]]
+label = "One"
+command = ["note"]
+
+[[action]]
+label = "Two"
+description = "Keynotes"
+command = ["note"]
+
+[[action]]
+label = "Three"
+description = "Note"
+command = ["note"]
+
+[[action]]
+label = "Footnotes"
+command = ["x"]
+""")?
+    let note = find_actions(ranked, "note")
+    assert note.matches == [true, true, true, true]
+    assert note.best == .Some(3)
+    let _ = ranked.pop()?
+    assert find_actions(ranked, "note").best == .Some(2)
+    let _ = ranked.pop()?
+    assert find_actions(ranked, "note").best == .Some(1)
+}
+
+test "the filter ignores accents in custom labels" {
+    let actions = parse_actions("[[action]]\nlabel = \"Café\"\ncommand = [\"x\"]")?
+    assert find_actions(actions, "cafe").best == .Some(0)
+    assert find_actions(actions, "CAFÉ").best == .Some(0)
+}
+
+test "the core counts matches in plain English" {
+    assert match_text(0) == "No matches"
+    assert match_text(1) == "1 match"
+    assert match_text(3) == "3 matches"
+}
+
+test "the eight suite icons are distinct" {
+    for i in 0..SUITE_ICONS.len() {
+        for k in 0..i { assert SUITE_ICONS[i] != SUITE_ICONS[k] }
+    }
 }
 
 test "arrows and Tab move" {
@@ -305,7 +368,7 @@ test "Ctrl+hjkl and Ctrl+np move, as Linux and as macOS report Ctrl" {
 test "with a filter, Ctrl+n only visits matches" {
     let s = sample()?
     let w = scene(mut s)
-    s.query = "foco"
+    s.query = "focus"
     s.refilter()
     assert s.matches == [false, true, true, false]
     let first = s.selected
@@ -314,7 +377,7 @@ test "with a filter, Ctrl+n only visits matches" {
     assert s.selected == 3 - first
     w.input_with(mut s, .Key { key: .Char { ch: 'n' }, mods: ctrl }, draw, on)
     assert s.selected == first
-    assert s.query == "foco"
+    assert s.query == "focus"
 }
 
 test "Space launches the selection, with or without a filter" {
@@ -324,9 +387,9 @@ test "Space launches the selection, with or without a filter" {
     w.input_with(mut s, .Key { key: .Space }, draw, on)
     assert s.launch == .Some(1)
     s.launch = .None
-    w.input_with(mut s, .Commit { text: "temas" }, draw, on)
+    w.input_with(mut s, .Commit { text: "themes" }, draw, on)
     w.input_with(mut s, .Commit { text: " " }, draw, on)
-    assert s.query == "temas"
+    assert s.query == "themes"
     assert s.launch == .Some(3)
     s.launch = .None
     w.input_with(mut s, .Commit { text: "zzzz" }, draw, on)
@@ -359,7 +422,7 @@ test "the mouse wheel and the trackpad turn the selection" {
 test "a click outside the ring acts as Escape" {
     let s = sample()?
     let w = scene(mut s)
-    w.input_with(mut s, .Commit { text: "foco" }, draw, on)
+    w.input_with(mut s, .Commit { text: "focus" }, draw, on)
     w.input_with(mut s, .Down { x: 6.0, y: 6.0 }, draw, on)
     w.input_with(mut s, .Up { x: 6.0, y: 6.0 }, draw, on)
     assert s.query.is_empty()

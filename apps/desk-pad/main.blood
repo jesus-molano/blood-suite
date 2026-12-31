@@ -2,16 +2,16 @@
 namespace desk_pad
 
 const HELP_TEXT: str = """
-    desk-pad — bloc flotante persistente y calculadora viva exacta
+    desk-pad — persistent floating notepad and exact live calculator
 
-    Uso:
-      desk-pad [OPCIONES]
+    Usage:
+      desk-pad [OPTIONS]
 
-    Opciones:
-      --window             Abrir como ventana estándar en lugar de layer-shell
-      --toggle             Cerrar la instancia en ejecución si ya hay una abierta
-      --screenshot RUTA    Renderizar la hoja de demostración en PNG (Retina 2x) y salir
-      -h, --help           Mostrar esta ayuda y salir
+    Options:
+      --window             Open as a standard window instead of a layer-shell overlay
+      --toggle             Close the running instance if one is already open
+      --screenshot PATH    Render the demo sheet to a PNG (Retina 2x) and exit
+      -h, --help           Show this help and exit
     """
 
 @derive(Eq, Show)
@@ -35,12 +35,12 @@ pub fn parse_cli(args: [str]) -> CliArgs fails { BadCliArg } {
             "--toggle" => { out.toggle = true; i += 1 }
             "--screenshot" => {
                 if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    fail BadCliArg { msg: "Falta la ruta PNG tras --screenshot" }
+                    fail BadCliArg { msg: "Missing PNG path after --screenshot" }
                 }
                 out.screenshot_path = .Some(args[i + 1].clone())
                 i += 2
             }
-            _ => fail BadCliArg { msg: "Opción desconocida: $a" }
+            _ => fail BadCliArg { msg: "Unknown option: $a" }
         }
     }
     out
@@ -99,7 +99,7 @@ priv fn persist_state(mut state: State, persist_path: Option<str>) needs { std.s
         let raw = state.raw_lines()
         let saved = try save_pad(path, raw.view_of())
         if saved.is_err() {
-            state.notice = "No se pudo guardar"
+            state.notice = "Couldn't save"
         }
     }
     state.dirty = false

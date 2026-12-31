@@ -45,7 +45,7 @@ test "an empty dev-ports list falls through to the sockets" {
 test "bad hub output is reported and keeps the last quotas" {
     let s = Snapshot { quotas: [Quota { id: "codex", label: "Codex", enabled: true, windows: [], error: "" }] }
     let _ = s.accept(.Quotas, "Traceback")
-    assert s.quotas_load is .Failed(_)
+    assert s.quotas_load is .Failed(why) && why == "ai-hub-status returned invalid data"
     assert s.quotas.len() == 1
 }
 
@@ -188,12 +188,26 @@ test "scanout distinguishes pending, ready and failed states" {
 
     let _ = s.accept(.Scanout, "unknown")
     assert s.scanout == Option<ScanoutMode>.Some(.On)
-    assert s.scanout_load is .Failed(_)
+    assert s.scanout_load is .Failed(why) && why == "direct-scanout-toggle returned an unknown status"
 
     let fresh = Snapshot {}
-    fresh.miss(.Scanout, "hyprctl no está disponible")
+    fresh.miss(.Scanout, "hyprctl is unavailable")
     assert fresh.scanout.is_none()
     assert fresh.scanout_load is .Failed(_)
+}
+
+test "English labels, usage text and probe error messages are used" {
+    assert USAGE == "Usage: cachy-cockpit [--window] [--toggle] | --screenshot PATH.png | --help"
+    assert FOCUS_LABELS == ["Focus", "Demo", "Normal"]
+    assert scanout_value(.Auto) == "Auto"
+    assert scanout_value(.On) == "On"
+    assert scanout_value(.Off) == "Off"
+
+    let s = Snapshot {}
+    let _ = s.accept(.Focus, "unknown")
+    assert s.focus_load is .Failed(why) && why == "desktop-focus-mode returned an unknown status"
+    let _ = s.accept(.Audio, "Object not found")
+    assert s.audio_load is .Failed(why) && why == "No default audio output"
 }
 
 test "resolve_command uses cachy_kit.resolve_helper and falls back for audio cycle" {
@@ -226,7 +240,7 @@ test "resolve_command uses cachy_kit.resolve_helper and falls back for audio cyc
 }
 
 test "job_timed_out handles Act limit and clock moving backwards safely" {
-    let act = Task.Act { label: "Modo Demo", then: .Some(.Focus) }
+    let act = Task.Act { label: "Demo mode", then: .Some(.Focus) }
     assert !job_timed_out(act, 1_000_000, 500_000)
     assert !job_timed_out(act, 1_000, 1_000 + ACT_LIMIT_NS)
     assert job_timed_out(act, 1_000, 1_000 + ACT_LIMIT_NS + 1)
@@ -242,7 +256,7 @@ test "Act jobs time out and handle backwards clocks without locking the panel" {
         std.sys.Clock.Test.advance(std.time.millis(10_000))
         let s = Snapshot {}
         let q = Jobs.new()
-        q.act(mut s, ["sleep", "60"], "Acción lenta", .None)
+        q.act(mut s, ["sleep", "60"], "Slow action", .None)
         assert q.acting()
         assert !q.is_idle()
 
@@ -257,7 +271,7 @@ test "Act jobs time out and handle backwards clocks without locking the panel" {
         assert q.is_idle()
         assert !q.acting()
         assert s.notice_bad
-        assert s.notice == "Acción lenta: tardó demasiado"
+        assert s.notice == "Slow action: timed out"
         q.close()
     }
 }
@@ -276,11 +290,11 @@ test "OpenPort detaches immediately and never stays in Jobs.list" {
     provide { std.sys.SystemProcess, std.sys.Env.Test, std.sys.Fs.Empty } {
         let s = Snapshot {}
         let q = Jobs.new()
-        q.launch_detached(mut s, ["true"], "Abrir puerto 5173")
+        q.launch_detached(mut s, ["true"], "Open port 5173")
         assert q.is_idle()
         assert q.list.len() == 0
         assert !s.notice_bad
-        assert s.notice == "Abrir puerto 5173: abierto"
+        assert s.notice == "Open port 5173: opened"
         q.close()
     }
 }

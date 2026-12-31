@@ -75,7 +75,7 @@ priv fn draw_header(s: State, mut v: ui.View<Msg>) {
             .with_color(rgb(p.on_surface))
             .with_font(ui.Font.sized(13.0, noctalia_ui.FACE_TITLE))
     )
-    let mode_label = if s.editing || s.screenshot_mode { "Edición" } else { "Navegación" }
+    let mode_label = if s.editing || s.screenshot_mode { "Edit" } else { "Navigate" }
     let mode_fg = if s.editing || s.screenshot_mode { p.primary } else { p.secondary }
     let mode_bg = cachy_kit.blend_rgb(p.surface, mode_fg, 0.14)
     let st_mode = v.style(
@@ -93,7 +93,7 @@ priv fn draw_header(s: State, mut v: ui.View<Msg>) {
     )
 
     let count = s.lines.len()
-    let count_text = if count == 1 { "1 línea" } else { "$count líneas" }
+    let count_text = if count == 1 { "1 line" } else { "$count lines" }
 
     v.row(
         "hdr",
@@ -146,9 +146,9 @@ priv fn draw_footer(s: State, mut v: ui.View<Msg>) {
     )
 
     let hints = if s.editing || s.screenshot_mode {
-        "Enter nueva  ·  Ctrl+Enter copiar  ·  Ctrl+Shift+C hoja  ·  Esc navegar"
+        "Enter new line  ·  Ctrl+Enter copy  ·  Ctrl+Shift+C copy sheet  ·  Esc navigate"
     } else {
-        "j/k mover  ·  i editar  ·  o nueva  ·  d borrar  ·  u deshacer  ·  y copiar  ·  q salir"
+        "j/k move  ·  i edit  ·  o new line  ·  d delete  ·  u undo  ·  y copy  ·  q quit"
     }
 
     v.row(
@@ -300,7 +300,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                             font: .Some(if is_comment { note_font } else { expr_font })
                             style: f_style
                         }
-                        v.field("in", "Línea ${i + 1}", line.text, spec) { move next =>
+                        v.field("in", "Line ${i + 1}", line.text, spec) { move next =>
                             .EditLine { id: line_id, text: move next }
                         }
                         v.on_key(.Enter, ui.Mods {}, .InsertLineBelow)
@@ -316,7 +316,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         bind_field_ctrl_shift(mut v, 'c', .CopySheet)
                     } else {
                         let disp_txt = if line.text.is_empty() && s.lines.len() == 1 {
-                            "Escribe una expresión o nota..."
+                            "Type an expression or note..."
                         } else {
                             line.text
                         }

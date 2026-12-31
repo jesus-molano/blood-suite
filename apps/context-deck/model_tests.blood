@@ -1,4 +1,4 @@
-/// Unit tests for palette luminance, CLI flags, recent-shot gating, Spanish dates/grammar,
+/// Unit tests for palette luminance, CLI flags, recent-shot gating, English dates/grammar,
 /// draft 0600, screenshot error reporting, clipboard classification and keyboard scene routing.
 namespace context_deck
 
@@ -33,14 +33,23 @@ test "cli parser handles --window, --toggle, --screenshot, --screenshot-empty, -
 
     let rejected_missing_shot = try parse_cli(["--screenshot"])
     assert rejected_missing_shot.is_err()
+    if rejected_missing_shot is .Err(BadCliArg { msg }) {
+        assert msg.contains("Missing PNG path")
+    }
     let rejected_empty_shot = try parse_cli(["--screenshot", ""])
     assert rejected_empty_shot.is_err()
     let rejected_missing_empty = try parse_cli(["--screenshot-empty"])
     assert rejected_missing_empty.is_err()
     let rejected_conflict = try parse_cli(["--screenshot", "/tmp/a.png", "--screenshot-empty", "/tmp/b.png"])
     assert rejected_conflict.is_err()
+    if rejected_conflict is .Err(BadCliArg { msg }) {
+        assert msg.contains("Only one screenshot option")
+    }
     let rejected_unknown = try parse_cli(["--bogus"])
     assert rejected_unknown.is_err()
+    if rejected_unknown is .Err(BadCliArg { msg }) {
+        assert msg == "Unknown option: --bogus"
+    }
 }
 
 test "palette derives is_light from mSurface luminance even under dark JSON key" {
@@ -115,26 +124,42 @@ test "recent screenshot preselection rejects old shots and accepts shots under 2
     assert !is_recent_shot(now + 10 * sec, now)
 }
 
-test "spanish dates, relative ages and singular/plural grammar" {
-    assert clean_shot_name("2026-10-08_13-22-43-region.png") == "8 oct, 13:22"
-    assert clean_shot_name("context-2026-09-09_19-56-10-3061289.png") == "9 sep, 19:56"
-    assert clean_shot_name("2026-08-24_17-28-08-region.png") == "24 ago, 17:28"
-    assert clean_shot_name("2026-01-05_09-04-00.png") == "5 ene, 09:04"
+test "english dates, relative ages and singular/plural grammar" {
+    assert month_short(1u8) == .Some("Jan")
+    assert month_short(2u8) == .Some("Feb")
+    assert month_short(3u8) == .Some("Mar")
+    assert month_short(4u8) == .Some("Apr")
+    assert month_short(5u8) == .Some("May")
+    assert month_short(6u8) == .Some("Jun")
+    assert month_short(7u8) == .Some("Jul")
+    assert month_short(8u8) == .Some("Aug")
+    assert month_short(9u8) == .Some("Sep")
+    assert month_short(10u8) == .Some("Oct")
+    assert month_short(11u8) == .Some("Nov")
+    assert month_short(12u8) == .Some("Dec")
+    assert month_short(0u8) == .None
+    assert month_short(13u8) == .None
+
+    assert clean_shot_name("2026-10-08_13-22-43-region.png") == "Oct 8, 13:22"
+    assert clean_shot_name("context-2026-09-09_19-56-10-3061289.png") == "Sep 9, 19:56"
+    assert clean_shot_name("2026-08-24_17-28-08-region.png") == "Aug 24, 17:28"
+    assert clean_shot_name("2026-01-05_09-04-00.png") == "Jan 5, 09:04"
+    assert clean_shot_name("2026-12-31_23-59-00.png") == "Dec 31, 23:59"
 
     let now: i64 = 1_760_000_000_000_000_000
     let sec: i64 = 1_000_000_000
-    assert format_relative_age(now - 20 * sec, now, "8 oct, 13:22") == "ahora"
-    assert format_relative_age(now - 180 * sec, now, "8 oct, 13:22") == "hace 3 min"
-    assert format_relative_age(now - 7200 * sec, now, "8 oct, 13:22") == "hace 2 h"
-    assert format_relative_age(now - 86400 * sec, now, "8 oct, 13:22") == "ayer"
-    assert format_relative_age(now - 3 * 86400 * sec, now, "8 oct, 13:22") == "hace 3 días"
-    assert format_relative_age(now - 14 * 86400 * sec, now, "8 oct, 13:22") == "8 oct, 13:22"
+    assert format_relative_age(now - 20 * sec, now, "Oct 8, 13:22") == "just now"
+    assert format_relative_age(now - 180 * sec, now, "Oct 8, 13:22") == "3 min ago"
+    assert format_relative_age(now - 7200 * sec, now, "Oct 8, 13:22") == "2h ago"
+    assert format_relative_age(now - 86400 * sec, now, "Oct 8, 13:22") == "yesterday"
+    assert format_relative_age(now - 3 * 86400 * sec, now, "Oct 8, 13:22") == "3 days ago"
+    assert format_relative_age(now - 14 * 86400 * sec, now, "Oct 8, 13:22") == "Oct 8, 13:22"
 
-    assert format_piece_count(0) == "0 piezas"
-    assert format_piece_count(1) == "1 pieza"
-    assert format_piece_count(2) == "2 piezas"
-    assert format_line_count(1) == "1 línea"
-    assert format_line_count(3) == "3 líneas"
+    assert format_item_count(0) == "0 items"
+    assert format_item_count(1) == "1 item"
+    assert format_item_count(2) == "2 items"
+    assert format_line_count(1) == "1 line"
+    assert format_line_count(3) == "3 lines"
 }
 
 test "markdown bundle assembles selected screenshots, snippets and note" {
@@ -143,22 +168,22 @@ test "markdown bundle assembles selected screenshots, snippets and note" {
             sample_shot("2026-10-08_13-22-43-region.png", 1879, 763, 2_791_278, true)
             sample_shot("2026-08-24_17-28-08-region.png", 449, 289, 56_670, false)
         ]
-        note: "  Alinea las capturas y revisa el contraste.  "
+        note: "  Align the screenshots and check contrast.  "
     }
     assert s.add_snippet("line one\n```blood\nlet x = 1\n```")
-    assert s.add_snippet("recorte excluido")
+    assert s.add_snippet("excluded snippet")
     assert s.toggle_snippet(2)
 
     assert s.piece_count() == 3
     let md = build_markdown(s)
-    assert md.starts_with("## Contexto\n")
-    assert md.contains("### Capturas\n")
+    assert md.starts_with("## Context\n")
+    assert md.contains("### Screenshots\n")
     assert md.contains("`/home/user/Pictures/Screenshots/2026-10-08_13-22-43-region.png` (1879×763, 2.7 MB)")
     assert !md.contains("2026-08-24_17-28-08-region.png")
-    assert md.contains("### Fragmentos\n")
+    assert md.contains("### Snippets\n")
     assert md.contains("````text\n")
-    assert !md.contains("recorte excluido")
-    assert md.contains("### Instrucción\nAlinea las capturas y revisa el contraste.\n")
+    assert !md.contains("excluded snippet")
+    assert md.contains("### Note\nAlign the screenshots and check contrast.\n")
 }
 
 test "fit_thumb preserves aspect ratio without upscaling" {
@@ -192,10 +217,10 @@ test "draft saves with 0600 permissions, restores, clears and undoes snippet rem
                 sample_shot("a.png", 800, 600, 2048, true)
                 sample_shot("b.png", 800, 600, 2048, false)
             ]
-            note: "Borrador privado"
+            note: "Private draft"
         }
-        assert s.add_snippet("primer recorte")
-        assert s.add_snippet("segundo recorte")
+        assert s.add_snippet("first snippet")
+        assert s.add_snippet("second snippet")
 
         // Remove and undo must restore snippet at its exact original index.
         assert s.remove_snippet(1)
@@ -234,12 +259,12 @@ test "draft saves with 0600 permissions, restores, clears and undoes snippet rem
             ]
         }
         assert restored.apply_draft(draft)
-        assert restored.note == "Borrador privado"
+        assert restored.note == "Private draft"
         assert restored.snippets.len() == 2
         assert restored.shots[0].selected
         assert !restored.shots[1].selected
 
-        // Vaciar clears in-memory state and deletes the persisted draft file.
+        // Clear empties in-memory state and deletes the persisted draft file.
         restored.clear_all()
         assert !restored.has_content()
         let del_ok = try {
@@ -274,7 +299,7 @@ test "load_recent_shots distinguishes missing dir, empty dir and corrupt PNG dec
         let missing = std.path.join(dir.path(), "does-not-exist")
         let r_missing = load_recent_shots(missing, 6, 464, 244)
         assert r_missing.status == ShotDirStatus.NotFound
-        assert format_shot_report_warning(r_missing.status, r_missing.total_pngs, r_missing.shots.len(), r_missing.failed_read, r_missing.failed_decode).contains("no existe")
+        assert format_shot_report_warning(r_missing.status, r_missing.total_pngs, r_missing.shots.len(), r_missing.failed_read, r_missing.failed_decode).contains("does not exist")
 
         // Existing empty directory reports Ok with 0 PNGs and no warning.
         let r_empty = load_recent_shots(dir.path(), 6, 464, 244)
@@ -298,7 +323,7 @@ test "load_recent_shots distinguishes missing dir, empty dir and corrupt PNG dec
         assert r_bad.failed_decode == 1
         assert r_bad.shots.is_empty()
         let warn = format_shot_report_warning(r_bad.status, r_bad.total_pngs, r_bad.shots.len(), r_bad.failed_read, r_bad.failed_decode)
-        assert warn.contains("decodificar")
+        assert warn.contains("decode")
     }
 }
 
@@ -322,7 +347,7 @@ test "scene routes initial focus, Ctrl+Enter, Ctrl+Shift+V, Ctrl+R, ClearAll and
             sample_shot("2026-08-24_17-28-08-region.png", 449, 289, 56_670, false)
         ]
         default_client: 1
-        note: "Revisa el layout"
+        note: "Check the layout"
     }
     let w = ui.Scene.open<Msg>(256, PANEL_W, PANEL_H)
     let sh = ui.FakeShell {}
@@ -366,6 +391,7 @@ test "scene routes initial focus, Ctrl+Enter, Ctrl+Shift+V, Ctrl+R, ClearAll and
     let clear_btn = ui.key("root").child("header").child("clear")
     w.input_with(mut s, .Activate { id: clear_btn }, draw, on)
     assert !s.has_content()
+    assert s.notice == "Deck cleared"
     assert s.editing_note
     assert w.focused() == note_field_id()
     assert s.wishes == [Wish.ClearDraft]
@@ -381,7 +407,7 @@ test "scene routes initial focus, Ctrl+Enter, Ctrl+Shift+V, Ctrl+R, ClearAll and
     assert s.wishes == [Wish.Quit]
 }
 
-test "typing normal text in Nota never triggers navigation shortcuts" {
+test "typing normal text in Note never triggers navigation shortcuts" {
     let s = DeckState {
         shots: [
             sample_shot("2026-10-08_13-22-43-region.png", 1879, 763, 2_791_278, true)
@@ -390,7 +416,7 @@ test "typing normal text in Nota never triggers navigation shortcuts" {
         default_client: 0
         capture_context_bin: .Some("/usr/local/bin/capture-context")
     }
-    assert s.add_snippet("log crítico de ejemplo")
+    assert s.add_snippet("example critical log")
     let w = ui.Scene.open<Msg>(256, PANEL_W, PANEL_H)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -427,8 +453,8 @@ test "navigation mode routes hjkl, arrows, Space, Enter, x, u, c, p, m, 1-4, r, 
         ]
         capture_context_bin: .Some("/usr/local/bin/capture-context")
     }
-    assert s.add_snippet("primer recorte")
-    assert s.add_snippet("segundo recorte")
+    assert s.add_snippet("first snippet")
+    assert s.add_snippet("second snippet")
 
     let w = ui.Scene.open<Msg>(256, PANEL_W, PANEL_H)
     let sh = ui.FakeShell {}
@@ -473,12 +499,14 @@ test "navigation mode routes hjkl, arrows, Space, Enter, x, u, c, p, m, 1-4, r, 
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert s.snippets.len() == 1
     assert s.snippets[0].id == 2
+    assert s.notice == "Snippet removed"
     assert w.focused() == snippet_pick_id(2)
 
     w.input_with(mut s, .Key { key: .Char { ch: 'u' } }, draw, on)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert s.snippets.len() == 2
     assert s.snippets[0].id == 1
+    assert s.notice == "Snippet restored"
     assert w.focused() == snippet_pick_id(1)
 
     // Climb back up to Shot(2) -> Shot(0), toggle Shot(0) with Space and Enter.
@@ -516,7 +544,7 @@ test "navigation mode routes hjkl, arrows, Space, Enter, x, u, c, p, m, 1-4, r, 
         s.wishes.clear()
     }
 
-    // `/` (unshifted and shifted for ES keyboards) and `i` refocus Nota.
+    // `/` (unshifted and shifted for ES keyboards) and `i` refocus Note.
     w.input_with(mut s, .Key { key: .Char { ch: '/' } }, draw, on)
     assert s.editing_note
     assert w.focused() == note_field_id()

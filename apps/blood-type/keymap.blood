@@ -59,7 +59,7 @@ pub fn fold(ch: u32) -> u32 {
 /// The character that a text asks the user to produce under this rule.
 pub fn Accents.expected(a: Accents, ch: u32) -> u32 { if a is .Base { fold(ch) } else { ch } }
 
-pub fn Accents.label(a: Accents) -> str { if a is .Base { "base" } else { "estrictas" } }
+pub fn Accents.label(a: Accents) -> str { if a is .Base { "Base" } else { "Strict" } }
 
 /// The key that carries an accented character on its AltGr layer in the `us(altgr-intl)` layout.
 priv fn altgr_base(ch: u32) -> Option<u32> {
@@ -144,18 +144,19 @@ pub fn hand_of(key: u64) -> Hand { if finger_slot(key) < 4 { .Left } else { .Rig
 
 pub fn Finger.label(f: Finger) -> str {
     match f {
-        .Pinky => "Meñique"
-        .Ring => "Anular"
-        .Middle => "Medio"
-        .Index => "Índice"
-        .Thumb => "Pulgar"
+        .Pinky => "pinky"
+        .Ring => "ring finger"
+        .Middle => "middle finger"
+        .Index => "index finger"
+        .Thumb => "thumb"
     }
 }
 
 pub fn finger_name(key: u64) -> str {
     let f = finger_of(key)
-    if f is .Thumb { return "Pulgar" }
-    "${f.label()} ${if hand_of(key) is .Left { "izquierdo" } else { "derecho" }}"
+    // Either thumb may press the space bar, so no side is named.
+    if f is .Thumb { return "Thumb" }
+    "${if hand_of(key) is .Left { "Left" } else { "Right" }} ${f.label()}"
 }
 
 /// Shift goes to the pinky of the hand that does not press the key.
@@ -171,7 +172,7 @@ pub fn is_letter(key: u64) -> bool {
 }
 
 pub fn key_label(key: u64) -> str {
-    if key == ESC_KEY { "Esc" } else if key == SPACE_KEY { "Espacio" } else if is_letter(key) { shift_char(key) } else { base_char(key) }
+    if key == ESC_KEY { "Esc" } else if key == SPACE_KEY { "Space" } else if is_letter(key) { shift_char(key) } else { base_char(key) }
 }
 
 /// The slot of a single character, as stored in the stats file.
@@ -190,15 +191,15 @@ priv fn row_of(key: u64) -> u64 {
 
 /// Explains the reach from the finger's home key.
 pub fn reach_text(key: u64) -> str {
-    if key == SPACE_KEY { return "Sin mover los demás dedos de la fila base." }
-    if key == ESC_KEY { return "Estira a la izquierda desde A hasta Bloq Mayús." }
+    if key == SPACE_KEY { return "Keep your other fingers on the home row." }
+    if key == ESC_KEY { return "Reach left from A to Caps Lock." }
     let slot = finger_slot(key)
     let home = "ASDFJKL;"[slot..slot + 1]
-    if key_label(key) == home { return "Ya descansa en su tecla base." }
+    if key_label(key) == home { return "Already resting on its home key." }
     match row_of(key) {
-        0 => "Sube dos filas desde $home y vuelve."
-        1 => "Sube una fila desde $home y vuelve."
-        2 => "Estira hacia un lado desde $home."
-        _ => "Baja una fila desde $home y vuelve."
+        0 => "Reach up two rows from $home, then return."
+        1 => "Reach up one row from $home, then return."
+        2 => "Reach sideways from $home, then return."
+        _ => "Reach down one row from $home, then return."
     }
 }

@@ -157,12 +157,12 @@ pub fn Look.begin_apply(mut s: Look) {
 pub fn Look.finish_apply(mut s: Look, error: str) {
     let label = std.mem.replace(mut s.applying, "")
     s.busy = false
-    if error.is_empty() { s.say("$label aplicada.", false) } else { s.say("No se aplicó $label: $error", true) }
+    if error.is_empty() { s.say("$label applied.", false) } else { s.say("Could not apply $label: $error", true) }
 }
 
 /// Reports whether the accent reached the clipboard.
 pub fn Look.finish_copy(mut s: Look, copied: bool) {
-    if copied { s.say("Copiado ${hex(s.accent)}.", false) } else { s.say("No se pudo copiar ${hex(s.accent)}.", true) }
+    if copied { s.say("Copied ${hex(s.accent)}.", false) } else { s.say("Could not copy ${hex(s.accent)}.", true) }
 }
 
 pub fn Look.reduce(mut s: Look, msg: LookMsg) {
@@ -208,9 +208,9 @@ pub fn update_look(mut s: Look, msg: LookMsg, mut cmds: ui.Cmds<Msg>) {
 
 /// Edits that would otherwise be easy to forget once another appearance is on screen.
 pub fn edit_state(item: Item) -> str {
-    if item.draft.is_some() { return "retocada" }
-    if item.adopted.is_some() { return "en dotfiles" }
-    if item.pending.is_some() { "pendiente" } else { "" }
+    if item.draft.is_some() { return "edited" }
+    if item.adopted.is_some() { return "in dotfiles" }
+    if item.pending.is_some() { "pending" } else { "" }
 }
 
 /// What the buttons will do right now, so an accent edit is never mistaken for an applied one.
@@ -218,9 +218,9 @@ pub fn look_hint(s: Look) -> str {
     if !s.note.is_empty() { return s.note.clone() }
     if s.selected >= s.items.len() { return "" }
     let item = s.items[s.selected]
-    if item.draft.is_some() { return "Adoptar guarda ${hex(s.accent)} en ~/.dotfiles. Aplicar usa la paleta ya desplegada." }
-    if item.adopted is .Some(c) { return "${hex(c)} está en ~/.dotfiles, sin desplegar: súbelo o aplícalo desde Centro." }
-    if item.pending is .Some(c) { return "Hay una paleta pendiente con ${hex(c)}: revísala en Centro." }
-    if s.is_selected_active() { return "Es la apariencia actual del escritorio." }
-    "El escritorio no cambia hasta aplicar."
+    if item.draft.is_some() { return "Adopt saves ${hex(s.accent)} to ~/.dotfiles. Apply uses the palette already deployed." }
+    if item.adopted is .Some(c) { return "${hex(c)} is in ~/.dotfiles but not deployed: push or apply it from Home." }
+    if item.pending is .Some(c) { return "A pending palette uses ${hex(c)}: review it in Home." }
+    if s.is_selected_active() { return "This is the current desktop appearance." }
+    "The desktop does not change until you apply."
 }

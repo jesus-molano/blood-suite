@@ -57,12 +57,12 @@ priv fn band(mut v: ui.View<Msg>, s: Session) {
     } else if s.is_blank() {
         ""
     } else {
-        "Espacio para dictar"
+        "Press Space to dictate"
     }
     let right = match s.phase {
         .Listening => "${counter(elapsed)} / ${counter(TAPE_NS)}"
         .Transcribing | .Thinking => counter(elapsed)
-        _ => "Máx. ${counter(TAPE_NS)}"
+        _ => "Max ${counter(TAPE_NS)}"
     }
     let failed = s.phase == .Failed && s.notice.is_empty()
     let loud = if failed { p.error } else if busy { p.on_surface } else { p.on_surface_variant }
@@ -100,7 +100,7 @@ priv fn said(mut v: ui.View<Msg>, key: str, who: str, tint: u32, text: str, size
 }
 
 priv fn asked(mut v: ui.View<Msg>, key: str, text: str, p: cachy_kit.Palette) {
-    said(mut v, key, "Tú", p.secondary, text, 13.0, 19.0, p.on_surface_variant)
+    said(mut v, key, "You", p.secondary, text, 13.0, 19.0, p.on_surface_variant)
 }
 
 /// The column under the speakers' names stays empty beside anything that nobody said.
@@ -110,9 +110,9 @@ priv fn suggestions(mut v: ui.View<Msg>, s: Session) {
     let p = s.palette
     v.col("blank", ui.Box { gap: 12.0, pad: indent(WHO_W), max_w: WHO_W + PROSE_W }) { mut v =>
         write(mut v, "hint", if s.phase == .Listening {
-            "Habla y pulsa Espacio para terminar."
+            "Speak, then press Space to finish."
         } else {
-            "Pulsa Espacio para dictar o escribe una consulta sobre tus threads."
+            "Press Space to dictate, or type a question about your threads."
         }, 14.0, noctalia_ui.FACE_BODY, p.on_surface)
         v.col("quick", ui.Box {}) { mut v =>
             for i in 0..QUICK_LABELS.len() {
@@ -138,7 +138,7 @@ priv fn transcript(mut v: ui.View<Msg>, s: Session) {
                 if i + 1 == s.history.len() {
                     // The label's own padding would push it off the text's left edge.
                     v.row("tools", ui.Box { pad: indent(WHO_W - 8.0) }) { mut v =>
-                        button(mut v, "copy", "Copiar respuesta", Look { h: 24.0, pad_x: 8.0, fg: p.on_surface_variant, under: p.surface, icon: s.glyph(noctalia_ui.ICON_COPY) }, .CopyAnswer)
+                        button(mut v, "copy", "Copy reply", Look { h: 24.0, pad_x: 8.0, fg: p.on_surface_variant, under: p.surface, icon: s.glyph(noctalia_ui.ICON_COPY) }, .CopyAnswer)
                     }
                 }
             }
@@ -158,7 +158,7 @@ priv fn linked_strip(mut v: ui.View<Msg>, s: Session, c: Context) {
             write(mut v, "title", ui.tokens.fit(one_line(c.title()), 84, .Right), 12.5, noctalia_ui.FACE_STRONG, p.on_surface)
             write(mut v, "summary", ui.tokens.fit(one_line(c.summary), 40, .Right), 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
             v.space()
-            button(mut v, "unlink", if s.icons { "Quitar contexto" } else { "×" }, Look {
+            button(mut v, "unlink", if s.icons { "Remove context" } else { "×" }, Look {
                 w: .Fixed(24.0), h: 24.0, pad_x: 0.0, radius: 6.0, fg: p.on_surface_variant, under: p.surface
                 icon: s.glyph(noctalia_ui.ICON_CLOSE), bare: true
             }, .Unlink)
@@ -174,9 +174,9 @@ priv fn composer(mut v: ui.View<Msg>, s: Session) {
     })
     v.row("composer", ui.Box { h: .Fixed(46.0), gap: 4.0, align: .Center, style: bar }) { mut v =>
         let label = match s.phase {
-            .Listening => "Detener"
-            .Transcribing | .Thinking => "Cancelar"
-            _ => "Hablar"
+            .Listening => "Stop"
+            .Transcribing | .Thinking => "Cancel"
+            _ => "Talk"
         }
         let sign = s.glyph(if s.phase.is_busy() { noctalia_ui.ICON_DEBUG_STOP } else { noctalia_ui.ICON_MIC })
         button(mut v, "talk_button", label, Look { w: .Fixed(96.0), h: 36.0, size: 13.0, fg: p.on_primary, bg: .Some(p.primary), under: p.surface_variant, icon: sign }, .Talk)
@@ -185,7 +185,7 @@ priv fn composer(mut v: ui.View<Msg>, s: Session) {
             radius: 7.0, pad: ui.Insets.xy(8.0, 8.0), focus_for: v.scope_id()
         })
         let spec = ui.FieldSpec { h: .Fixed(36.0), font: .Some(ui.Font.sized(13.0, noctalia_ui.FACE_BODY)), style: st, follow_caret: true }
-        v.field("draft", "Escribe una consulta…", s.draft, spec) { move text => Msg.Draft(text) }
+        v.field("draft", "Type a question…", s.draft, spec) { move text => Msg.Draft(text) }
         v.on_key(.Enter, ui.Mods {}, .Submit)
         // Linux reports the physical Ctrl as `cmd`; other hosts report it as `ctrl`.
         v.on_key(.Enter, ui.Mods { cmd: true }, .Submit)
@@ -193,7 +193,7 @@ priv fn composer(mut v: ui.View<Msg>, s: Session) {
         v.on_key(.Escape, ui.Mods {}, .Write(false))
         // Otherwise the window's Tab would change tabs in the middle of a sentence.
         v.on_key(.Tab, ui.Mods {}, .Write(false))
-        button(mut v, "send", "Enviar", Look {
+        button(mut v, "send", "Send", Look {
             w: .Fixed(if s.icons { 36.0 } else { 66.0 }), h: 36.0, size: 13.0, fg: p.on_surface, under: p.surface_variant
             enabled: !s.phase.is_busy(), icon: s.glyph(noctalia_ui.ICON_SEND), bare: true
         }, .Submit)
@@ -213,7 +213,7 @@ priv fn settings(mut v: ui.View<Msg>, s: Session) {
     let group = v.style(ui.Style { bg: .Some(ink(p.surface_variant)), radius: 8.0, pad: ui.Insets.all(2.0) })
     v.row("footer", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
         v.row("models", ui.Box { w: .Hug, style: group }) { mut v =>
-            for i in 0..MODEL_LABELS.len() { segment(mut v, p, MODEL_LABELS[i], 58.0, i == s.model, "Modelo", .PickModel(i)) }
+            for i in 0..MODEL_LABELS.len() { segment(mut v, p, MODEL_LABELS[i], 58.0, i == s.model, "Model", .PickModel(i)) }
         }
         v.row("language", ui.Box { w: .Hug, align: .Center, style: group }) { mut v =>
             if s.glyph(noctalia_ui.ICON_GLOBE) is .Some(glyph) {
@@ -221,11 +221,11 @@ priv fn settings(mut v: ui.View<Msg>, s: Session) {
                     icon(mut v, glyph, 13.0, p.on_surface_variant)
                 }
             }
-            segment(mut v, p, "ES", 40.0, !s.auto_language, "Idioma del dictado", .AutoLanguage(false))
-            segment(mut v, p, "Auto", 44.0, s.auto_language, "Idioma del dictado", .AutoLanguage(true))
+            segment(mut v, p, "ES", 40.0, !s.auto_language, "Dictation language", .AutoLanguage(false))
+            segment(mut v, p, "Auto", 44.0, s.auto_language, "Dictation language", .AutoLanguage(true))
         }
         v.space()
-        hints(mut v, [Hint { chord: "/", does: "escribir" }, Hint { chord: "Ctrl+1 2 3", does: "modelo" }, Hint { chord: "l", does: "idioma" }, Hint { chord: "Esc", does: "cierra" }], p)
+        hints(mut v, [Hint { chord: "/", does: "type" }, Hint { chord: "Ctrl+1 2 3", does: "model" }, Hint { chord: "l", does: "language" }, Hint { chord: "Esc", does: "close" }], p)
     }
 }
 

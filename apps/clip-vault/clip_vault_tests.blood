@@ -36,7 +36,7 @@ test "json pretty formats with 2 spaces and minify compacts without breaking str
 }
 
 test "base64 encode and decode handle UTF-8, standard, and URL-safe inputs" {
-    let original = "Hola CachyOS: ñandú y café"
+    let original = "Hello CachyOS: naïve café"
     let encoded = base64_encode(original)
     let decoded = base64_decode(encoded) catch { TransformError { .. } => { assert false; "" } }
     assert decoded == original
@@ -51,11 +51,11 @@ test "base64 encode and decode handle UTF-8, standard, and URL-safe inputs" {
 }
 
 test "url encode and decode handle %XX, + spaces, and encoded %2B" {
-    let encoded = url_encode("hola mundo + café?")
-    assert encoded == "hola%20mundo%20%2B%20caf%C3%A9%3F"
+    let encoded = url_encode("hello world + café?")
+    assert encoded == "hello%20world%20%2B%20caf%C3%A9%3F"
 
-    let decoded = url_decode("hola+mundo+%2B+caf%C3%A9%3F") catch { TransformError { .. } => { assert false; "" } }
-    assert decoded == "hola mundo + café?"
+    let decoded = url_decode("hello+world+%2B+caf%C3%A9%3F") catch { TransformError { .. } => { assert false; "" } }
+    assert decoded == "hello world + café?"
 
     let bad = try url_decode("bad%ZZescape")
     assert bad.is_err()
@@ -67,9 +67,11 @@ test "jwt decode formats header and payload read-only with unverified signature 
     let jwt = jwt_decode(token) catch { TransformError { .. } => { assert false; JwtDecoded { header: "", payload: "", combined: "", notice: "" } } }
     assert jwt.header.contains("\"alg\": \"HS256\"")
     assert jwt.payload.contains("\"role\": \"dev\"")
-    assert jwt.notice.contains("sin verificación criptográfica")
+    assert jwt.notice == "Read-only: signature not verified (10 chars)"
+    assert jwt.combined.starts_with("// Header\n")
+    assert jwt.combined.contains("\n\n// Payload\n")
 
-    assert (try jwt_decode("solo.dos")).is_err()
+    assert (try jwt_decode("only.two")).is_err()
     assert (try jwt_decode("not-json.not-json.sig")).is_err()
 }
 
@@ -93,21 +95,22 @@ test "color parses #hex and rgb(), converts both ways, and computes WCAG contras
     assert c_alpha.hex == "#5ed3e680"
     assert c_alpha.rgb_css.starts_with("rgba(94, 211, 230, ")
 
-    assert parse_color_info("no-es-color").is_none()
+    assert parse_color_info("not-a-color").is_none()
 }
 
 test "text transforms strip ANSI, trim lines, collapse spaces, and convert cases" {
-    let ansi = "\u{1b}[31mERROR\u{1b}[0m: \u{1b}]0;title\u{07}fallo en \u{1b}[1;36mwaybar\u{1b}[0m"
-    assert strip_ansi(ansi) == "ERROR: fallo en waybar"
+    let ansi = "\u{1b}[31mERROR\u{1b}[0m: \u{1b}]0;title\u{07}failure in \u{1b}[1;36mwaybar\u{1b}[0m"
+    assert strip_ansi(ansi) == "ERROR: failure in waybar"
 
-    let messy = "  primera línea  \n\n   \n\tsegunda línea\r\n  "
-    assert trim_clean(messy) == "primera línea\nsegunda línea"
-    assert to_single_line(messy) == "primera línea segunda línea"
+    let messy = "  first line  \n\n   \n\tsecond line\r\n  "
+    assert trim_clean(messy) == "first line\nsecond line"
+    assert to_single_line(messy) == "first line second line"
 
     assert to_snake_case("HTTPServerName") == "http_server_name"
     assert to_snake_case("clip-vault app") == "clip_vault_app"
     assert to_camel_case("clip_vault-app name") == "clipVaultAppName"
     assert to_kebab_case("ClipVaultApp") == "clip-vault-app"
+    // Accented samples exercise the Latin-1 case mapping.
     assert to_upper("cañón ágil") == "CAÑÓN ÁGIL"
     assert to_lower("CAÑÓN ÁGIL") == "cañón ágil"
 }
@@ -127,23 +130,60 @@ test "analyze_clipboard auto-detects JSON, JWT, Color, URL, Base64, Empty, and T
     assert a_json.items[0].id == "json-pretty"
     assert a_json.items[0].output.contains("\n  \"a\": 1,")
 
-    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSJ9.firma"
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSJ9.signature"
     let a_jwt = analyze_clipboard(jwt)
     assert a_jwt.kind == .Jwt
     assert !a_jwt.items[0].warning.is_empty()
 
-    let a_url = analyze_clipboard("https://example.com/busqueda?q=hola+mundo%202026")
+    let a_url = analyze_clipboard("https://example.com/search?q=hello+world%202026")
     assert a_url.kind == .Url
     assert a_url.items[0].id == "url-decode"
-    assert a_url.items[0].output == "https://example.com/busqueda?q=hola mundo 2026"
+    assert a_url.items[0].output == "https://example.com/search?q=hello world 2026"
 
-    let a_b64 = analyze_clipboard("SG9sYSBkZXNkZSBDYWNoeU9T")
+    let a_b64 = analyze_clipboard("SGVsbG8gZnJvbSBDYWNoeU9T")
     assert a_b64.kind == .Base64
-    assert a_b64.items[0].output == "Hola desde CachyOS"
+    assert a_b64.items[0].output == "Hello from CachyOS"
 
     // Plain short word must not be misclassified as Base64.
-    let a_txt = analyze_clipboard("hola")
+    let a_txt = analyze_clipboard("hello")
     assert a_txt.kind == .Text
+}
+
+priv fn transform_label(a: TransformAnalysis, id: str) -> str {
+    for item in a.items {
+        if item.id == id { return item.label.clone() }
+    }
+    ""
+}
+
+test "detected kinds, summaries, and transform labels use the English copy" {
+    let empty = analyze_clipboard("")
+    assert empty.kind_label == "Empty"
+    assert empty.summary == "Clipboard is empty"
+
+    let text = analyze_clipboard("hello")
+    assert text.kind_label == "Text"
+    assert text.summary == "5 B · 1 line"
+    assert transform_label(text, "strip-ansi") == "Strip ANSI"
+    assert transform_label(text, "trim-clean") == "Trim"
+    assert transform_label(text, "single-line") == "Single line"
+    assert transform_label(text, "upper") == "UPPER"
+    assert transform_label(text, "lower") == "lower"
+    assert transform_label(text, "b64-encode") == "Base64 Encode"
+    assert transform_label(text, "url-encode") == "URL Encode"
+    assert analyze_clipboard("a\nb").summary == "3 B · 2 lines"
+
+    let json = analyze_clipboard("{\"a\":1}")
+    assert json.summary == "Valid JSON · 7 B → 3 lines"
+    assert transform_label(json, "json-pretty") == "Pretty JSON"
+    assert transform_label(json, "json-minify") == "Minify JSON"
+
+    let hex = analyze_clipboard("#5ed3e6")
+    assert transform_label(hex, "color-rgb") == "Hex → RGB"
+    assert transform_label(analyze_clipboard("rgb(94, 211, 230)"), "color-hex") == "RGB → Hex"
+    assert transform_label(analyze_clipboard("a%20b"), "url-decode") == "URL Decode"
+    assert transform_label(analyze_clipboard("SGVsbG8gZnJvbSBDYWNoeU9T"), "b64-decode") == "Base64 Decode"
+    assert transform_label(analyze_clipboard("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig"), "jwt-full") == "Decode JWT"
 }
 
 // --- Snippets TOML and fuzzy search ---
@@ -158,36 +198,47 @@ test "load_snippets reads valid snippets.toml, falls back when missing, and repo
         // Valid snippets.toml
         let path = snippets_path("/cfg")
         std.sys.Fs.make_dir_all("/cfg/clip-vault") catch { std.sys.IoError { .. } => assert false }
-        let valid_toml = "[[snippet]]\ntitle = \"Reiniciar Noctalia\"\ngroup = \"Noctalia\"\ntags = [\"shell\", \"reload\"]\nbody = \"systemctl --user restart noctalia\"\nnote = \"Reinicia el shell gráfico.\"\n"
+        let valid_toml = "[[snippet]]\ntitle = \"Restart Noctalia\"\ngroup = \"Noctalia\"\ntags = [\"shell\", \"reload\"]\nbody = \"systemctl --user restart noctalia\"\nnote = \"Restarts the desktop shell.\"\n"
         std.sys.write_text(path, valid_toml) catch { std.sys.IoError { .. } => assert false }
         let ok = load_snippets(.Some("/cfg"))
         assert ok.source is .File { .. }
         assert ok.items.len() == 1
-        assert ok.items[0].title == "Reiniciar Noctalia"
+        assert ok.items[0].title == "Restart Noctalia"
         assert ok.items[0].group == "Noctalia"
         assert ok.items[0].tags == ["shell", "reload"]
 
         // Broken TOML -> honest FallbackBroken + embedded defaults still usable
         std.sys.write_text(path, "[[snippet\nbroken = [") catch { std.sys.IoError { .. } => assert false }
         let broken = load_snippets(.Some("/cfg"))
-        assert broken.source is .FallbackBroken { .. }
+        let .FallbackBroken { reason, .. } = broken.source else { assert false; return }
+        assert reason == "invalid TOML"
         assert broken.items.len() >= 10
     }
+}
+
+test "parse_snippets_toml still accepts Spanish keys from existing user files" {
+    let raw = "[[snippet]]\ntitulo = \"Disk usage\"\ngrupo = \"System\"\ncontenido = \"df -h\"\nnota = \"Free space.\"\n"
+    let items: Vec<Snippet> = parse_snippets_toml(raw) catch { SnippetError { .. } => { assert false; return } }
+    assert items.len() == 1
+    assert items[0].title == "Disk usage"
+    assert items[0].group == "System"
+    assert items[0].body == "df -h"
+    assert items[0].note == "Free space."
 }
 
 test "fuzzy filter matches multi-token queries across title, group, tags, and body" {
     let items = default_snippets()
     assert filter_snippets(items.view_of(), "").len() == items.len()
 
-    let git_hits = filter_snippets(items.view_of(), "git grafo")
+    let git_hits = filter_snippets(items.view_of(), "git graph")
     assert !git_hits.is_empty()
-    assert items[git_hits[0]].title.contains("grafo")
+    assert items[git_hits[0]].title.contains("graph")
 
     let hypr_hits = filter_snippets(items.view_of(), "hyprctl activewindow")
     assert hypr_hits.len() == 1
     assert items[hypr_hits[0]].group == "Hyprland"
 
-    let none_hits = filter_snippets(items.view_of(), "zzzz-inexistente")
+    let none_hits = filter_snippets(items.view_of(), "zzzz-missing")
     assert none_hits.is_empty()
 }
 
@@ -201,9 +252,21 @@ test "parse_cli handles run flags, screenshot tabs, help, and rejects bad args" 
         == .Screenshot { path: "/tmp/a.png", tab: .Transform }
     assert (parse_cli(["--screenshot", "/tmp/b.png", "snippets"]) catch { CliError { .. } => .Help })
         == .Screenshot { path: "/tmp/b.png", tab: .Snippets }
-    assert (try parse_cli(["--screenshot"])).is_err()
-    assert (try parse_cli(["--screenshot", "/tmp/c.png", "otra"])).is_err()
-    assert (try parse_cli(["--unknown"])).is_err()
+    assert (parse_cli(["--screenshot", "/tmp/c.png", "transform"]) catch { CliError { .. } => .Help })
+        == .Screenshot { path: "/tmp/c.png", tab: .Transform }
+    assert (parse_cli(["--screenshot", "/tmp/c.png", "transformar"]) catch { CliError { .. } => .Help })
+        == .Screenshot { path: "/tmp/c.png", tab: .Transform }
+    assert cli_error(["--screenshot"]) == "Missing PNG path after --screenshot"
+    assert cli_error(["--screenshot", "--window"]) == "Invalid PNG path after --screenshot"
+    assert cli_error(["--screenshot", "/tmp/c.png", "other"])
+        == "Unknown tab for --screenshot: other (use snippets or transform)"
+    assert cli_error(["--screenshot", "/tmp/c.png", "snippets", "extra"]) == "Unexpected argument: extra"
+    assert cli_error(["--unknown"]) == "Unknown option: --unknown"
+}
+
+priv fn cli_error(args: [str]) -> str {
+    let _ = parse_cli(args) catch { CliError { message } => return message }
+    ""
 }
 
 // --- Keyboard-first UI Scene flows ---
@@ -287,7 +350,7 @@ test "actions flow: y copies without closing, x shares, r reloads on Transform, 
     assert !s.wants_quit
     assert s.pending.len() == 1
     assert s.pending[0] is .CopyStay { .. }
-    assert !s.toast.is_empty()
+    assert s.toast == "Copied: Minify JSON"
 
     // `x` queues detached local-share action; `r` queues clipboard reload.
     send_char(mut w, mut s, 'x')

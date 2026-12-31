@@ -52,8 +52,8 @@ pub struct AppState {
     pub clipboard_err: str = ""
     pub analysis: TransformAnalysis = TransformAnalysis {
         kind: .Empty
-        kind_label: "Vacío"
-        summary: "Portapapeles vacío"
+        kind_label: "Empty"
+        summary: "Clipboard is empty"
     }
     pub transform_sel: u64 = 0
     pub toast: str = ""
@@ -68,7 +68,7 @@ pub fn search_field_id() -> ui.Id {
     ui.key("root").child("body").child("search_bar").child("search")
 }
 
-/// Realistic minified JSON sample used for `--screenshot ... transformar` (never calls `wl-paste`).
+/// Realistic minified JSON sample used for `--screenshot ... transform` (never calls `wl-paste`).
 pub fn sample_transform_clipboard() -> str {
     "{\"app\":\"clip-vault\",\"compositor\":\"Hyprland\",\"mode\":\"layer-shell\",\"sensitive_copy\":true,\"shortcuts\":[\"Enter\",\"y\",\"x\",\"r\"]}"
 }
@@ -220,34 +220,34 @@ pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
                 s.wants_quit = true
                 cmds.quit()
             } else {
-                let gen = s.show_toast("Nada seleccionado para copiar", true)
+                let gen = s.show_toast("Nothing selected to copy", true)
                 cmds.after(std.time.millis(2200), .ClearToast { gen })
             }
         }
         .CopyKeepOpen => {
             if s.active_payload() is .Some((text, label)) {
                 s.pending.push(.CopyStay { text, label: label.clone() })
-                let gen = s.show_toast("Copiado: ${truncate_chars(label, 28)}", false)
+                let gen = s.show_toast("Copied: ${truncate_chars(label, 28)}", false)
                 cmds.after(std.time.millis(2200), .ClearToast { gen })
             } else {
-                let gen = s.show_toast("Nada seleccionado para copiar", true)
+                let gen = s.show_toast("Nothing selected to copy", true)
                 cmds.after(std.time.millis(2200), .ClearToast { gen })
             }
         }
         .ShareSelected => {
             if s.active_payload() is .Some((text, _)) {
                 s.pending.push(.ShareClipboard { text })
-                let gen = s.show_toast("Enviando vía local-share…", false)
+                let gen = s.show_toast("Sending to local-share…", false)
                 cmds.after(std.time.millis(2400), .ClearToast { gen })
             } else {
-                let gen = s.show_toast("Nada seleccionado para compartir", true)
+                let gen = s.show_toast("Nothing selected to share", true)
                 cmds.after(std.time.millis(2200), .ClearToast { gen })
             }
         }
         .ReloadClipboard => {
             if s.tab is .Transform {
                 s.pending.push(.ReloadClipboard)
-                let gen = s.show_toast("Portapapeles releído", false)
+                let gen = s.show_toast("Clipboard reloaded", false)
                 cmds.after(std.time.millis(1800), .ClearToast { gen })
             }
         }

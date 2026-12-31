@@ -10,7 +10,7 @@ test "chezmoi status separates local edits, templates, scripts and incoming file
     let locked = classify(rows[2], "/r/home/dot_config/fish/config.fish.tmpl")
     assert locked == .Template
     assert !locked.can_adopt()
-    assert locked.label() == "Plantilla, solo lectura"
+    assert locked.label() == "Template, read-only"
     assert classify(rows[3], "/r/home/dot_config/starship.toml") == .Incoming
     assert classify(rows[4], "/r/home/dot_bashrc") == .Removed
     assert classify(rows[1], "/r/home/dot_config/modify_mimeapps.list") == .Special
@@ -35,10 +35,11 @@ test "commit suggestions are valid Conventional Commits" {
     assert commit_problem(suggest_commit([palette.clone(), mime.clone()])) == ""
     assert commit_problem(suggest_commit([readme.clone()])) == ""
     assert commit_problem("feat(ui)!: drop the old bar") == ""
-    assert commit_problem("cambios varios") != ""
-    assert commit_problem("wip: algo") != ""
-    assert commit_problem("feat(): algo") != ""
-    assert commit_problem("feat: ") != ""
+    assert commit_problem("") == "Enter a commit message."
+    assert commit_problem("assorted changes") == "Use the format “type(scope): summary”."
+    assert commit_problem("wip: tidy") == "“wip” is not a valid type."
+    assert commit_problem("feat(): tidy") == "The scope is empty."
+    assert commit_problem("feat: ") == "Add a summary after the colon."
 }
 
 test "plain_name undoes chezmoi attributes" {
@@ -64,7 +65,7 @@ test "bundles and plugins are read from dotfiles.toml and host.toml" {
     assert plugins.len() == 3
     assert plugins[0].label == "Noctalia Notes"
     assert plugins[0].version == "≥ 1.0.3"
-    assert plugins[1].version == "≥ 1.4.0, revisada 1.7.0"
+    assert plugins[1].version == "≥ 1.4.0, reviewed 1.7.0"
     assert plugins[2].policy == "local"
     assert plugins[2].version == "1.2.1"
     assert (try parse_bundles("[broken", "")).is_err()
@@ -176,10 +177,10 @@ test "credentials never reach the remote label" {
 test "backups keep the path below the repository" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/r/home")?
-        std.sys.write_text("/r/home/a", "viejo")?
+        std.sys.write_text("/r/home/a", "old")?
         backup(["/r/home/a"], "/r", "/b")?
-        assert std.sys.Fs.read_text("/b/home/a")? == "viejo"
-        let seen: Vec<Reviewed> = [Reviewed { path: "/r/home/a", bytes: std.bytes.of_str("viejo") }]
+        assert std.sys.Fs.read_text("/b/home/a")? == "old"
+        let seen: Vec<Reviewed> = [Reviewed { path: "/r/home/a", bytes: std.bytes.of_str("old") }]
         assert unchanged(seen)
         std.sys.write_text("/r/home/a", "otro")?
         assert !unchanged(seen)
@@ -234,7 +235,7 @@ test "the runner publishes a reviewed change to a new branch and refuses a stale
         let q = Runner.new()
         defer q.close()
 
-        std.sys.write_text(std.path.join(root, "a.txt"), "tres, sin revisar\n")?
+        std.sys.write_text(std.path.join(root, "a.txt"), "three, not reviewed\n")?
         let _ = on(mut s, .ConfirmShip { push: true }, ui.Cmds.new<Msg>())
         finish(mut s, mut q)
         assert s.run.steps[0].state == .Error
@@ -260,7 +261,7 @@ test "a commit only holds files that are really in the repository" {
     let adopting: Vec<Change> = [Change { origin: .Local, title: "m", from: "/h/m", to: "/r/home/m", picked: true }]
     let s = State { repo: Repo { root: "/r", branch: "main" }, changes: adopting, message: .Some("chore(m): typed early"), loaded: true }
     assert s.commit_files().is_empty()
-    assert s.ship_problem() == "Nada que subir todavía"
+    assert s.ship_problem() == "Nothing to push yet"
 
     let a = RepoFile { path: "home/dot_config/a/x", mtime_ns: 1 }
     s.apply(Snapshot { repo: Repo { root: "/r", branch: "main", files: [a.clone()] } })
@@ -308,9 +309,9 @@ test "the recommended step follows the flow" {
 }
 
 test "commits made on main are announced as staying there" {
-    let s = State { repo: Repo { branch: "main", summary: "fix: algo", ahead: 2, tracked: true }, loaded: true }
-    assert s.ship_branch() == "fix/algo"
-    assert s.ahead_notice().contains("Tu main local seguirá 2 commits por delante de origin/main")
+    let s = State { repo: Repo { branch: "main", summary: "fix: tidy", ahead: 2, tracked: true }, loaded: true }
+    assert s.ship_branch() == "fix/tidy"
+    assert s.ahead_notice().contains("Your local main will stay 2 commits ahead of origin/main")
     s.repo.branch = "feat/x"
     assert s.ahead_notice() == ""
     s.repo.branch = "main"
@@ -342,7 +343,7 @@ test "long lines wrap without losing a character, and long texts page" {
 }
 
 test "a diff longer than one page is kept whole" {
-    let d = build_diff([], std.bytes.of_str(std.text.join(Vec.filled(1500, "linea"), "\n")))
+    let d = build_diff([], std.bytes.of_str(std.text.join(Vec.filled(1500, "line"), "\n")))
     assert d.added == 1500
     assert d.lines.filter { l => l.kind == .Add }.len() == 1500
 }
@@ -360,23 +361,23 @@ test "a finished step keeps its whole output, and a huge log keeps its end" {
         defer tmp.close_quiet()
         let home = tmp.path().clone()
         let s = State { places: Places.under(home), repo: Repo { root: home.clone() } }
-        s.run = Run { title: "t", active: true, steps: [Step { label: "imprime", soft: true, task: .Exec { argv: ["sh", "-c", "seq -f 'linea %g' 1 200; echo fallo >&2; exit 3"] } }] }
+        s.run = Run { title: "t", active: true, steps: [Step { label: "print", soft: true, task: .Exec { argv: ["sh", "-c", "seq -f 'line %g' 1 200; echo failure >&2; exit 3"] } }] }
         let q = Runner.new()
         defer q.close()
         finish(mut s, mut q)
         let step = s.run.steps[0].clone()
         assert step.state == .Warn
-        assert step.note == "fallo"
+        assert step.note == "failure"
         assert step.log.len() == 201
-        assert step.log[0] == "linea 1"
-        assert step.log[199] == "linea 200"
+        assert step.log[0] == "line 1"
+        assert step.log[199] == "line 200"
         assert std.text.join(step.log, "\n").len() > 1500
         assert step.log_path.starts_with(std.path.join(home, "state/dotf-studio/logs"))
         assert std.sys.Fs.exists(step.log_path)?
 
         let tail = read_log(step.log_path, 40)
-        assert tail[0].starts_with("[Faltan")
-        assert tail[tail.len() - 1] == "fallo"
+        assert tail[0].starts_with("[First")
+        assert tail[tail.len() - 1] == "failure"
 
         let _ = on(mut s, .ShowLog(0), ui.Cmds.new<Msg>())
         assert s.log_step == .Some(0)
@@ -478,6 +479,7 @@ test "every screen keeps its controls, and only one action is filled" {
     let w = ui.Scene.open<Msg>(2048, WIDTH, HEIGHT)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert TABS == ["Home", "Diff", "Appearance", "Bundles"]
     let page = ui.key("window").child("page")
     w.input_with(mut s, .Activate { id: page.child("actions").child("adopt") }, draw, on)
     assert s.modal == .Adopt
@@ -519,7 +521,7 @@ fn Desk.press(mut d: Desk, key: ui.KeyIn, mods: ui.Mods) {
 fn Desk.hit(mut d: Desk, ch: u32) { d.press(.Char { ch }, ui.Mods { shift: ch == 'G' }) }
 
 priv fn sample_change(n: u64) -> Change {
-    let after = std.text.join(Vec.filled(1500, "linea"), "\n")
+    let after = std.text.join(Vec.filled(1500, "line"), "\n")
     Change { origin: .Local, title: "f$n", from: "/h/f$n", to: "/r/f$n", picked: false, diff: build_diff([], std.bytes.of_str(after)) }
 }
 
@@ -633,7 +635,7 @@ test "d, u, g and G travel a whole diff across its pages" {
 
 test "Escape closes the log and never the window, and q does" {
     let s = sample_state(1, 0)
-    s.run = Run { title: "t", steps: [Step { label: "x", task: .Exec { argv: [] }, state: .Ok, log: Vec.filled(900, "linea"), log_path: "/x.log" }] }
+    s.run = Run { title: "t", steps: [Step { label: "x", task: .Exec { argv: [] }, state: .Ok, log: Vec.filled(900, "line"), log_path: "/x.log" }] }
     s.log_step = .Some(0)
     let d = Desk.open(s)
     let lines = page_id().child("log").child("lines0")
@@ -671,15 +673,15 @@ test "a, t, s, r, h and c start their flows, only when the buttons would" {
     d.hit('r')
     assert d.s.wants_refresh
     d.hit('h')
-    assert d.s.run.active && d.s.run.title == "Salud"
+    assert d.s.run.active && d.s.run.title == "Health check"
     d.hit('c')
     d.hit('a')
-    assert d.s.run.title == "Salud" && d.s.modal == .None
+    assert d.s.run.title == "Health check" && d.s.modal == .None
     d.s.run.active = false
     d.w.invalidate()
     d.frame()
     d.hit('c')
-    assert d.s.run.title == "Comprobación"
+    assert d.s.run.title == "Simulation"
 }
 
 test "a dialog takes Enter and Ctrl+Enter, and hides the page's keys" {
@@ -693,7 +695,7 @@ test "a dialog takes Enter and Ctrl+Enter, and hides the page's keys" {
         assert !d.s.run.active && d.s.picked() == 0 && !d.w.quit
         d.press(.Enter, mods)
         assert d.s.modal == .None
-        assert d.s.run.active && d.s.run.title == "Actualizar y aplicar"
+        assert d.s.run.active && d.s.run.title == "Update"
     }
 }
 
@@ -738,12 +740,12 @@ test "the commit field takes every letter, and only Ctrl+Enter confirms from it"
     d.w.input_with(mut d.s, .Focus { id: field }, draw, on)
     d.press(.Enter, ui.Mods { cmd: true })
     assert d.s.modal == .None
-    assert d.s.run.active && d.s.run.title == "Revisar y subir"
+    assert d.s.run.active && d.s.run.title == "Push"
 }
 
 test "Ctrl+Enter does nothing with an invalid subject or without origin" {
     let s = sample_state(0, 1)
-    s.message = .Some("sin formato")
+    s.message = .Some("no format")
     let d = Desk.open(s)
     d.hit('s')
     d.press(.Enter, ui.Mods { cmd: true })

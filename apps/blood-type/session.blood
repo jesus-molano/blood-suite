@@ -79,10 +79,10 @@ pub struct App {
 
 pub fn Mode.label(m: Mode) -> str {
     match m {
-        .Spanish => "Español"
-        .Code => "Código"
+        .Spanish => "Spanish"
+        .Code => "Code"
         .Shell => "Vim & Shell"
-        .Weak => "Teclas débiles"
+        .Weak => "Weak keys"
     }
 }
 
@@ -90,7 +90,7 @@ pub fn Goal.label(g: Goal) -> str {
     match g {
         .Seconds15 => "15s"
         .Seconds30 => "30s"
-        .Phrase => "Frase"
+        .Phrase => "Phrase"
     }
 }
 
@@ -272,7 +272,7 @@ pub fn App.note(a: App) -> str {
 fn App.finish(mut a: App) {
     a.done = true
     if a.typed.len() < MIN_TYPED {
-        a.notice = "Sesión demasiado corta: no se guarda."
+        a.notice = "Session too short to save."
         return
     }
     let result = Outcome {
@@ -380,7 +380,7 @@ pub fn sample(palette: cachy_kit.Palette) -> App {
     }
     let speeds: [u64; 8] = [49, 53, 51, 58, 56, 61, 64, 66]
     for i in 0..speeds.len() {
-        stats.history.push(Outcome { mode: "Código", goal: "Frase", wpm: speeds[i], accuracy: 90 + i % 5, at: 0 })
+        stats.history.push(Outcome { mode: Mode.Code.label(), goal: Goal.Phrase.label(), wpm: speeds[i], accuracy: 90 + i % 5, at: 0 })
     }
     let a = App.new(move stats, palette, 0)
     a.mode = .Code

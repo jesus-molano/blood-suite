@@ -9,7 +9,7 @@ const ACCENTS: [(str, str); 14] = [
     ("Á", "a"), ("É", "e"), ("Í", "i"), ("Ó", "o"), ("Ú", "u"), ("Ü", "u"), ("Ñ", "n")
 ]
 
-/// Lowercase and without Spanish marks, so `mecanografia` finds «Mecanografía».
+/// Lowercase and without Spanish marks, so `cafe` finds a slice the user named "Café".
 priv fn fold(text: str) -> str {
     let out = text.clone()
     for (from, to) in ACCENTS { out = out.replace(from, to) }
@@ -55,16 +55,23 @@ pub struct Found {
     pub best: Option<u64> = .None
 }
 
-/// Finds the actions that contain `query`, which must not be empty, or, when none does, those that
-/// hold its letters in order. The two kinds are not mixed: most short queries appear in some
-/// description as scattered letters. The user reads labels on the wheel, so a label hit outranks
-/// one in a description.
+/// Weighs where `needle` appears literally. Each field outweighs all those below it together: the
+/// user reads labels on the wheel and descriptions in the core, but never sees program names.
+priv fn field_score(needle: str, a: Action) -> u64 {
+    let program: u64 = 0
+    for name in program_names(a.command) { program = std.num.max(program, literal_score(needle, fold(name))) }
+    literal_score(needle, fold(a.label)) * 9 + literal_score(needle, fold(a.description)) * 3 + program
+}
+
+/// Finds the actions that contain `query`, which must not be empty, or, when none does, those whose
+/// label and description hold its letters in order. The two kinds are not mixed: most short queries
+/// appear in some description as scattered letters.
 pub fn find_actions(actions: Vec<Action>, query: str) -> Found {
     let needle = fold(query)
     let out = Found { matches: Vec.filled(actions.len(), false) }
     let top: u64 = 0
     for i in 0..actions.len() {
-        let score = literal_score(needle, fold(actions[i].label)) * 3 + literal_score(needle, fold(actions[i].description))
+        let score = field_score(needle, actions[i])
         out.matches[i] = score > 0
         if score > top {
             top = score

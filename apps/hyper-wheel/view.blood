@@ -105,7 +105,7 @@ priv fn centered(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, 
 }
 
 priv fn match_text(found: u64) -> str {
-    match found { 0 => "Sin coincidencias", 1 => "1 coincidencia", _ => "$found coincidencias" }
+    match found { 0 => "No matches", 1 => "1 match", _ => "$found matches" }
 }
 
 /// What the slice does not say: the active action's description, the filter, or a problem.
@@ -133,7 +133,7 @@ priv fn core(mut v: ui.View<Msg>, s: State) {
             if s.icons { centered(mut v, "warning", noctalia_ui.ICON_WARNING, 20.0, noctalia_ui.FACE_ICON, p.error) }
             centered(mut v, "notice", s.notice, 12.0, noctalia_ui.FACE_BODY, p.error)
         } else if s.query.is_empty() {
-            centered(mut v, "hint", "Escribe para filtrar", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
+            centered(mut v, "hint", "Type to filter", 12.0, noctalia_ui.FACE_BODY, p.on_surface_variant)
         }
     }
 }

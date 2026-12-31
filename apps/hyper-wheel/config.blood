@@ -14,7 +14,7 @@ pub struct BadConfig { pub reason: str }
 
 priv fn required(table: toml.Value, key: str, n: u64) -> str fails { BadConfig } {
     let text = table.get_str(key) ?? ""
-    if text.trim().is_empty() { fail BadConfig { reason: "la acción $n no tiene «$key»" } }
+    if text.trim().is_empty() { fail BadConfig { reason: "action $n has no \"$key\"" } }
     text
 }
 
@@ -22,18 +22,18 @@ priv fn parse_command(table: toml.Value, n: u64) -> Vec<str> fails { BadConfig }
     let command: Vec<str> = []
     for part in table.get_array("command") ?? [] {
         let toml.Value.Str { v } = part else {
-            fail BadConfig { reason: "la acción $n tiene un «command» con valores que no son texto" }
+            fail BadConfig { reason: "action $n has a \"command\" with non-text values" }
         }
         command.push(v.clone())
     }
-    if command.is_empty() || command[0].is_empty() { fail BadConfig { reason: "la acción $n no tiene «command»" } }
+    if command.is_empty() || command[0].is_empty() { fail BadConfig { reason: "action $n has no \"command\"" } }
     command
 }
 
 /// Reads the `[[action]]` tables in file order, which is also their order on the wheel.
 pub fn parse_actions(text: str) -> Vec<Action> fails { BadConfig } {
     let root = toml.parse(text) catch {
-        toml.Error { line, msg, .. } => fail BadConfig { reason: "línea $line: $msg" }
+        toml.Error { line, msg, .. } => fail BadConfig { reason: "line $line: $msg" }
     }
     let actions: Vec<Action> = []
     for table in root.get_array("action") ?? [] {
@@ -44,7 +44,7 @@ pub fn parse_actions(text: str) -> Vec<Action> fails { BadConfig } {
             command: parse_command(table, n)?
         })
     }
-    if actions.is_empty() { fail BadConfig { reason: "no define ninguna [[action]]" } }
-    if actions.len() > MAX_ACTIONS { fail BadConfig { reason: "define más de $MAX_ACTIONS acciones" } }
+    if actions.is_empty() { fail BadConfig { reason: "no [[action]] defined" } }
+    if actions.len() > MAX_ACTIONS { fail BadConfig { reason: "more than $MAX_ACTIONS actions defined" } }
     actions
 }

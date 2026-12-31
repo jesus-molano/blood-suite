@@ -10,13 +10,13 @@ const WATCH_NS: u64 = 1_500_000_000
 /// Slot for the kanji workspace labels of the `hairline` bar; `noctalia_ui` owns 16 to 20.
 const FACE_KANJI: u8 = 21
 const USAGE: str = """
-Uso: dotf-studio [--window | --toggle]
-     dotf-studio --screenshot RUTA.png [centro|diff|apariencia|bundles]
+Usage: dotf-studio [--window | --toggle]
+       dotf-studio --screenshot PATH.png [home|diff|appearance|bundles]
 
-  --window      Abre la ventana (es lo que hace sin opciones)
-  --toggle      Cierra la ventana si ya está abierta; si no, la abre
-  --screenshot  Guarda una captura sin abrir ninguna ventana
-  --help        Muestra esta ayuda
+  --window      Open the window (default)
+  --toggle      Close the window if it is already open; otherwise open it
+  --screenshot  Save a screenshot without opening a window
+  --help        Show this help
 """
 
 priv fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$TITLE: $text") }
@@ -27,9 +27,9 @@ priv fn fail_with(text: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn load_faces(mut sh: ui.Window) needs { ui.WindowHost, std.sys.Stdio } {
-    if !noctalia_ui.load_fonts(mut sh) { warn("falta alguna fuente; uso la del sistema") }
-    if !noctalia_ui.load_icons(mut sh) { warn("falta JetBrainsMono Nerd Font: no se verán los iconos") }
-    if !sh.font(FACE_KANJI, "Noto Sans CJK JP", ui.FACE_REGULAR) { warn("falta Noto Sans CJK JP para la barra hairline") }
+    if !noctalia_ui.load_fonts(mut sh) { warn("some fonts are missing; using the system font") }
+    if !noctalia_ui.load_icons(mut sh) { warn("JetBrainsMono Nerd Font is missing: icons will not be shown") }
+    if !sh.font(FACE_KANJI, "Noto Sans CJK JP", ui.FACE_REGULAR) { warn("Noto Sans CJK JP is missing; the hairline bar needs it") }
 }
 
 /// Everything read before the first frame; Git and chezmoi come later.
@@ -75,7 +75,7 @@ priv fn run_window(at: Places) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys
     let job: Option<std.sys.IoChild> = .None
     defer finish_job(move job)
     let sh = ui.Window.open(WIDTH, HEIGHT, TITLE, noctalia_ui.window_theme(s.palette), .Standard { min_w_pt: WIDTH, min_h_pt: HEIGHT })
-    if !sh.is_open() { return fail_with("no se pudo abrir la ventana (Wayland o Vulkan no disponible)") }
+    if !sh.is_open() { return fail_with("could not open the window (Wayland or Vulkan unavailable)") }
     defer sh.close()
     load_faces(mut sh)
     let q = Runner.new()
@@ -140,13 +140,13 @@ priv fn launch(at: Places, toggle: bool) -> u8 needs { ui.WindowHost, std.sys.En
     // Without a private runtime folder there is no safe place for the lock.
     let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_window(at) }
     let got = cachy_kit.acquire(rt_dir, TITLE, toggle) catch {
-        std.sys.IoError { path, .. } => return fail_with("no se pudo crear el bloqueo de instancia: $path")
-        cachy_kit.BadAppName { .. } => return fail_with("nombre de instancia no válido")
+        std.sys.IoError { path, .. } => return fail_with("could not create the instance lock: $path")
+        cachy_kit.BadAppName { .. } => return fail_with("invalid instance name")
     }
     match got {
         .ToggledOff => 0
         .AlreadyRunning => {
-            warn("ya está abierto")
+            warn("already open")
             0
         }
         .Owned(lock) => {
@@ -163,9 +163,9 @@ struct Shot { path: str, view: str }
 /// need the frame loop of `run_window`.
 priv fn run_screenshot(at: Places, shot: Shot) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let tab: u64 = match shot.view {
-        "centro" => TAB_CENTER
+        "home" => TAB_CENTER
         "diff" => TAB_DIFF
-        "apariencia" => TAB_LOOK
+        "appearance" => TAB_LOOK
         "bundles" => TAB_BUNDLES
         _ => {
             std.sys.Stdio.eprintln(USAGE)
@@ -177,7 +177,7 @@ priv fn run_screenshot(at: Places, shot: Shot) -> u8 needs { ui.WindowHost, std.
     s.tab = tab
     if tab != TAB_LOOK { s.apply(read_snapshot(at)) }
     let sh = noctalia_ui.open_headless(WIDTH, HEIGHT, TITLE, s.palette)
-    if !sh.is_open() { return fail_with("no se pudo abrir la superficie GPU sin ventana") }
+    if !sh.is_open() { return fail_with("could not open the offscreen GPU surface") }
     defer sh.close()
     load_faces(mut sh)
     let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
@@ -185,7 +185,7 @@ priv fn run_screenshot(at: Places, shot: Shot) -> u8 needs { ui.WindowHost, std.
     w.input_with(mut s, ui.Input.Move { x: -1.0, y: -1.0 }, draw, on)
     let kind = w.step_host_with(s, mut sh, draw)
     let _ = sh.present_offscreen(mut w, kind, false)
-    if !sh.screenshot(shot.path) { return fail_with("no se pudo guardar ${shot.path}") }
+    if !sh.screenshot(shot.path) { return fail_with("could not save ${shot.path}") }
     0
 }
 
@@ -197,10 +197,10 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(std.bytes.of_str(USAGE)) catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
-        let .Some(at) = user_places() else { return fail_with("falta la variable HOME") }
+        let .Some(at) = user_places() else { return fail_with("HOME is not set to an absolute path") }
         if args.len() < 2 && (first == "--window" || first == "--toggle") { return launch(at, first == "--toggle") }
         if first == "--screenshot" && (args.len() == 2 || args.len() == 3) {
-            return run_screenshot(at, Shot { path: args[1].clone(), view: args.get_cloned(2) ?? "centro" })
+            return run_screenshot(at, Shot { path: args[1].clone(), view: args.get_cloned(2) ?? "home" })
         }
         std.sys.Stdio.eprintln(USAGE)
         2

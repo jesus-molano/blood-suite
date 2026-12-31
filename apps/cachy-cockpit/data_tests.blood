@@ -16,8 +16,9 @@ test "parse_hub keeps quotas, windows and provider errors" {
     let claude = hub.providers[1].windows.clone()
     assert claude.len() == 2
     assert claude[0].remaining == Option<u64>.Some(99)
-    assert claude[0].reset == "en 3h 9m"
+    assert claude[0].reset == "in 3h 9m"
     assert claude[1].name == "7d"
+    assert claude[1].reset == "in 6d"
 }
 
 test "parse_hub falls back to the primary window when windows is absent" {
@@ -64,12 +65,12 @@ test "parse_audio falls back to the description and rejects noise" {
 }
 
 test "parse_dev_ports reads the listing and merges address families" {
-    let text = "port_5173_pid_9_addr_127.0.0.1\tPort 5173 (127.0.0.1) - node - tienda\nport_3000_pid_8_addr_::\tPort 3000 (::) - bun\nport_5173_pid_9_addr_::1\tPort 5173 (::1) - node - tienda\nruido\n"
+    let text = "port_5173_pid_9_addr_127.0.0.1\tPort 5173 (127.0.0.1) - node - store\nport_3000_pid_8_addr_::\tPort 3000 (::) - bun\nport_5173_pid_9_addr_::1\tPort 5173 (::1) - node - store\nnoise\n"
     let ports = parse_dev_ports(text)
     assert ports.len() == 2
     assert ports[0].number == 3000
     assert ports[0].process == "bun"
-    assert ports[1].process == "node · tienda"
+    assert ports[1].process == "node · store"
     assert parse_dev_ports("").is_empty()
 }
 
@@ -83,9 +84,9 @@ test "parse_sockets keeps only reachable development ports" {
 }
 
 test "clip shortens on character boundaries" {
-    assert clip("corto", 10) == "corto"
-    assert clip("ñandúes", 7) == "ñandúes"
-    assert clip("ñandúes", 4) == "ñan…"
+    assert clip("short", 10) == "short"
+    assert clip("résumés", 7) == "résumés"
+    assert clip("résumés", 4) == "rés…"
 }
 
 priv const MERIDIAN_DARK_PALETTE: str = """
@@ -148,7 +149,7 @@ test "cachy_kit.parse_active_palette derives is_light from mSurface luminance ev
     assert fallback.primary == 0x5ed3e6
     assert fallback.ok == 0x6ac49e
     assert cachy_kit.parse_active_palette("") == fallback
-    assert cachy_kit.parse_active_palette("no es json") == fallback
+    assert cachy_kit.parse_active_palette("not json") == fallback
     assert cachy_kit.parse_active_palette("{\"other\": {}}") == fallback
-    assert cachy_kit.parse_active_palette(MERIDIAN_DARK_PALETTE.replace("#5ed3e6", "mal")) == fallback
+    assert cachy_kit.parse_active_palette(MERIDIAN_DARK_PALETTE.replace("#5ed3e6", "bad")) == fallback
 }

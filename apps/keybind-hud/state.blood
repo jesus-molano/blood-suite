@@ -48,7 +48,7 @@ pub struct State {
     pub chosen: str = ""
 }
 
-pub const TABS: [str; 6] = ["Todos", "Ventanas", "Workspaces", "Apps & IA", "Escritorio & Audio", "Kanata & Zellij"]
+pub const TABS: [str; 6] = ["All", "Windows", "Workspaces", "Apps & AI", "Desktop & Audio", "Kanata & Zellij"]
 const HALF_PAGE: u64 = 5
 const PAGE: u64 = 10
 const NEG_INF: i64 = -1_000_000_000
@@ -225,7 +225,7 @@ pub fn State.current(s: State) -> Option<u64> { s.shown.get_cloned(s.selected) }
 priv fn State.choose(mut s: State) -> bool {
     let .Some(i) = s.current() else { return false }
     if s.entries[i].action.is_empty() {
-        s.notice = "Solo referencia: este atajo no se puede lanzar desde aquí"
+        s.notice = "Reference only: this keybind cannot be run from here"
         return false
     }
     s.chosen = s.entries[i].action.clone()

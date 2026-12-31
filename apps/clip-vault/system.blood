@@ -13,7 +13,7 @@ pub fn read_clipboard_live(sh: ui.Window) -> str needs { std.sys.Process, ui.Win
     let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     if ran is .Some(out) { return out.stdout }
     if sh.clipboard_read() is .Some(fallback) { return fallback }
-    fail SysError { message: "No se pudo leer el portapapeles (wl-paste)" }
+    fail SysError { message: "Clipboard read failed (wl-paste)" }
 }
 
 /// Writes `text` via `wl-copy` (optionally `--sensitive`), falling back to `sh.clipboard_write`.
@@ -60,11 +60,11 @@ pub fn copy_clipboard_live(text: str, sensitive: bool, sh: ui.Window) -> bool
 pub fn share_clipboard_live(text: str, sh: ui.Window) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } fails { SysError } {
     let home = std.sys.Env.var("HOME") ?? ""
     let .Some(helper) = cachy_kit.resolve_helper("local-share", home) else {
-        fail SysError { message: "No se encontró local-share en ~/.local/bin ni PATH" }
+        fail SysError { message: "local-share not found" }
     }
     // `local-share clipboard` reads Wayland clipboard via `wl-paste` and rejects `x-kde-passwordManagerHint`.
     if !copy_clipboard_live(text, false, sh) {
-        fail SysError { message: "No se pudo copiar antes de compartir" }
+        fail SysError { message: "Could not copy before sharing" }
     }
     let cmd = std.sys.command(helper)
     cmd.args.push("clipboard")
@@ -77,13 +77,13 @@ pub fn share_clipboard_live(text: str, sh: ui.Window) needs { std.sys.Env, std.s
         detached: true
     }
     let child = std.sys.spawn_io(cmd, opts) catch {
-        std.sys.IoError { .. } => fail SysError { message: "Error al iniciar local-share" }
+        std.sys.IoError { .. } => fail SysError { message: "Could not start local-share" }
     }
     match move child.detach() {
         .Ok(_) => ()
         .Err(std.sys.IoDetachError { child: rem, .. }) => {
             rem.abort()
-            fail SysError { message: "No se pudo desacoplar local-share" }
+            fail SysError { message: "Could not detach local-share" }
         }
     }
 }

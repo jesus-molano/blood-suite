@@ -52,35 +52,35 @@ priv fn is_png_name(name: str) -> bool {
 /// Returns `""` when the directory loaded cleanly without skipped PNGs.
 pub fn format_shot_report_warning(status: ShotDirStatus, total_pngs: u64, loaded: u64, failed_read: u64, failed_decode: u64) -> str {
     match status {
-        .NotFound => return "La carpeta ~/Pictures/Screenshots no existe."
-        .PermissionDenied => return "Sin permisos para leer ~/Pictures/Screenshots."
-        .ReadError => return "Error al leer ~/Pictures/Screenshots."
+        .NotFound => return "Folder ~/Pictures/Screenshots does not exist."
+        .PermissionDenied => return "Permission denied reading ~/Pictures/Screenshots."
+        .ReadError => return "Failed to read ~/Pictures/Screenshots."
         .Ok => ()
     }
     if failed_read == 0 && failed_decode == 0 { return "" }
     if loaded == 0 && total_pngs > 0 {
         if failed_decode > 0 && failed_read == 0 {
             return if failed_decode == 1 {
-                "No se pudo decodificar la captura PNG."
+                "Could not decode the PNG screenshot."
             } else {
-                "No se pudo decodificar ninguna de las $failed_decode capturas PNG."
+                "Could not decode any of the $failed_decode PNG screenshots."
             }
         }
-        return "No se pudo leer ninguna captura PNG."
+        return "Could not read any PNG screenshots."
     }
     let parts: Vec<str> = []
     if failed_decode > 0 {
         parts.push(if failed_decode == 1 {
-            "1 PNG no se pudo decodificar"
+            "1 PNG could not be decoded"
         } else {
-            "$failed_decode PNGs no se pudieron decodificar"
+            "$failed_decode PNGs could not be decoded"
         })
     }
     if failed_read > 0 {
         parts.push(if failed_read == 1 {
-            "1 captura no se pudo leer"
+            "1 screenshot could not be read"
         } else {
-            "$failed_read capturas no se pudieron leer"
+            "$failed_read screenshots could not be read"
         })
     }
     std.text.join(parts, "; ")
