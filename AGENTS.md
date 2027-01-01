@@ -43,6 +43,8 @@ Syntax and standard library: `blood guide`, `blood guide std`, and `blood map --
   `"dark"` JSON key as well.
 - **Single instance:** `acquire(runtime_dir, "<app>", toggle)`. Never pass a shared directory such
   as `/tmp`: the lock file identifies the process to send `SIGTERM`.
+  Open a `StopWatch` before the window and leave the main loop on `requested()`, so that `--toggle`
+  saves and cleans up like any other close.
 - **Native GPU headers (`wgpu-native`):** Blood's C-header sandbox for external packages (`ui`)
   only permits headers inside the package root or system include paths (`/usr/include`,
   `/usr/local/include`), even with `-isystem`. Never provision `wgpu-native` under `$HOME` via a

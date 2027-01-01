@@ -275,6 +275,32 @@ test "acquire refuses names that would leave its folder" {
     }
 }
 
+test "StopWatch reports each request to end once and lets go of the signals" {
+    provide { std.sys.Stdio.Null, std.sys.Signals.Test } {
+        let stop = StopWatch.open()
+        let watched = std.sys.Signals.Test.is_watching(.Term) && std.sys.Signals.Test.is_watching(.Int) && std.sys.Signals.Test.is_watching(.Hup)
+        let quiet = !stop.requested()
+        std.sys.Signals.Test.inject(.Term)
+        let told = stop.requested()
+        let again = stop.requested()
+        // A second `--toggle` during the cleanup is taken like the first, not left to kill.
+        std.sys.Signals.Test.inject(.Term)
+        let retold = stop.requested()
+        stop.close()
+        assert watched && quiet && told && !again && retold
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "StopWatch gives a descriptor to wait on" {
+    provide { std.sys.Host } {
+        let stop = StopWatch.open()
+        let fd = stop.fd()
+        stop.close()
+        assert fd.is_some()
+    }
+}
+
 test "process_start_time returns start ticks for self and None for absent pid" {
     provide { std.sys.Host } {
         assert process_start_time(std.sys.Process.pid().to_u64()).is_some()

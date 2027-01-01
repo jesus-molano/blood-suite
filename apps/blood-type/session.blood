@@ -34,6 +34,9 @@ pub enum Msg {
     Tick
     /// Asks the host to look at the palette file and live Hyprland layout.
     PollPalette
+    /// Asks the host whether the process was told to end. The runner also sends it unprompted when
+    /// it cannot watch the descriptor, so it is not a request to quit.
+    CheckStop
 }
 
 @derive(Copy, Eq, Show)
@@ -373,7 +376,7 @@ pub fn App.reduce(mut a: App, msg: Msg, now: u64) {
     let limit = a.goal.limit_ns()
     if a.is_running() && limit > 0 && since(now, a.started) >= limit { a.finish() }
     let confirmed = a.confirming_wipe
-    if !(msg is .Tick || msg is .PollPalette) { a.confirming_wipe = false }
+    if !(msg is .Tick || msg is .PollPalette || msg is .CheckStop) { a.confirming_wipe = false }
     match msg {
         .Type(ch) => a.press(ch, now)
         .Erase => {
@@ -434,7 +437,7 @@ pub fn App.reduce(mut a: App, msg: Msg, now: u64) {
             a.deal()
         }
         .Quit => { a.quitting = true }
-        .CancelWipe | .Tick | .PollPalette => {}
+        .CancelWipe | .Tick | .PollPalette | .CheckStop => {}
     }
 }
 

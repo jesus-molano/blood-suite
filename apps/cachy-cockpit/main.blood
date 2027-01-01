@@ -69,7 +69,7 @@ priv fn start_theme_watch() -> cachy_kit.ThemeWatch needs { std.sys.Env, std.sys
     watch
 }
 
-priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals } {
     let lock: Option<cachy_kit.InstanceLock> = if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let acquired = cachy_kit.acquire(rt_dir, APP_NAME, toggle) catch {
             std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {
@@ -87,6 +87,8 @@ priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.W
         if lock is .Some(l) { l.release() }
     }
 
+    let stop = cachy_kit.StopWatch.open()
+    defer stop.close()
     let watch = start_theme_watch()
     let initial_palette = watch.current
     // Without anchors, the overlay centers on screen; default is a resizable floating window.
@@ -127,7 +129,7 @@ priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.W
             let _ = q.poll(mut s)
             if q.take_changed() { w.invalidate() }
         }
-        if s.leave { break }
+        if s.leave || stop.requested() { break }
         let kind = w.step_host_with(s, mut sh, draw)
         if reveal_selected(mut w, mut s) {
             kind = w.step_host_with(s, mut sh, draw)

@@ -901,7 +901,9 @@ test "Escape cancels wipe, scores Vim Escape, resets while typing and quits when
     // Confirming wipe cancels confirmation without quitting.
     let wipe = App.new(Stats.new(), cachy_kit.Palette {}, 0)
     wipe.reduce(.AskWipe, 0)
-    assert wipe.confirming_wipe
+    // The runner may send it with no signal behind it.
+    wipe.reduce(.CheckStop, 0)
+    assert wipe.confirming_wipe && !wipe.quitting
     assert !press_key_quit(mut wipe, .Escape, ui.Mods {}, SECOND) && !wipe.confirming_wipe && !wipe.quitting
 
     // Typing resets the exercise first; a second Escape while idle quits.

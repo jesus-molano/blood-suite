@@ -122,7 +122,10 @@ pub fn persist(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock } {
     } catch { std.sys.IoError { .. } => { a.store_notice = "Could not save to $path" } }
 }
 
-priv fn run_window(cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn run_window(cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Signals } {
+    let stop = cachy_kit.StopWatch.open()
+    defer stop.close()
+    let stop_fd = stop.fd()
     let watch = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
     let _ = watch.poll()
     let found = stats_path()
@@ -149,6 +152,7 @@ priv fn run_window(cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> 
                 capacity: SCENE_NODES
             })
             sh.every("palette", std.time.millis(1500), Msg.PollPalette)
+            if stop_fd is .Some(fd) { sh.fd(fd, Msg.CheckStop) }
             if a.is_running() { sh.every("clock", std.time.millis(100), Msg.Tick) }
         },
         { _id, a, mut v => draw(a, mut v) },
@@ -161,6 +165,8 @@ priv fn run_window(cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> 
             a.reduce(msg, std.sys.Clock.now())
             if was_cycle && a.stats.layout_pref is .Auto { follow_layout(mut a) }
             persist(mut a, store)
+            // On every message, so the palette timer covers a descriptor that cannot be watched.
+            if stop.requested() { a.quitting = true }
             if a.quitting { cmds.quit() }
         }) {
         if opened { continue }
@@ -177,9 +183,8 @@ priv fn run_window(cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> 
 }
 
 /// Opens the window unless there is one already. Without a private runtime folder there is nowhere
-/// safe to keep the lock, so every launch opens its own. `--toggle` may end this process with
-/// SIGTERM: results reach the disk as soon as a session finishes, so nothing is left to save.
-priv fn run_single(cli: Cli) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+/// safe to keep the lock, so every launch opens its own.
+priv fn run_single(cli: Cli) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Signals } {
     let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_window(cli.layout, cli.shape) }
     let got = cachy_kit.acquire(rt_dir, APP, cli.toggle) catch {
         std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => {

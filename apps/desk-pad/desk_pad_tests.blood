@@ -189,8 +189,77 @@ test "save_pad writes atomically with 0600 permissions and lossless round-trip" 
         let st = std.sys.Fs.lstat(path)?
         assert (st.mode & 0o777u16) == 0o600u16
 
-        let loaded = load_pad(path)
-        assert loaded == lines
+        assert open_pad(path) == OpenedPad { lines }
+    }
+}
+
+test "a missing pad opens empty and can be saved" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desk-pad-new-")?
+        defer dir.close_quiet()
+        assert open_pad(dir.join("desk-pad/pad.txt")?) == OpenedPad { lines: [""] }
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "an unreadable pad is set aside and earlier copies stay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desk-pad-bad-")?
+        defer dir.close_quiet()
+        let path = dir.join("pad.txt")?
+        // Not valid UTF-8, as after a partial write or another program's encoding.
+        let first: Vec<u8> = ['a', 0xff, '1']
+        let second: Vec<u8> = ['b', 0xff, '2']
+        for bytes in [first.clone(), second.clone()] {
+            std.sys.Fs.write(path, bytes)?
+            let pad = open_pad(path)
+            assert pad.lines == [""] && pad.writable
+            assert pad.notice.starts_with("Couldn't read pad.txt; kept as pad.txt.bak")
+            let s = State.from_lines(["new note"], cachy_kit.Palette {}, false)
+            persist_state(mut s, .Some(path.clone()))
+            assert s.notice.is_empty()
+            assert std.sys.Fs.read_text(path)? == "new note\n"
+        }
+        assert std.sys.Fs.read("$path.bak")? == first
+        assert std.sys.Fs.read("$path.bak.1")? == second
+    }
+}
+
+test "a pad that fails to read or is a broken link is kept too" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desk-pad-denied-")?
+        defer dir.close_quiet()
+        let path = dir.join("pad.txt")?
+        // A folder fails to read for every user, root included.
+        std.sys.Fs.make_dir_all("$path/inside")?
+        assert open_pad(path).notice == "Couldn't read pad.txt; kept as pad.txt.bak"
+        assert std.sys.Fs.exists("$path.bak/inside")?
+        let link = std.sys.command("ln")
+        link.args = ["-s", dir.join("unmounted")?, path.clone()]
+        assert std.sys.Process.run_status(link)?.status is .Code(0)
+        assert open_pad(path).notice == "Couldn't read pad.txt; kept as pad.txt.bak.1"
+        let _ = std.sys.Fs.lstat("$path.bak.1")?
+        assert is_free(path)
+    }
+}
+
+test "a pad that can be neither read nor moved is never written" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desk-pad-stuck-")?
+        defer dir.close_quiet()
+        let path = dir.join("pad.txt")?
+        let bytes: Vec<u8> = ['a', 0xff]
+        std.sys.Fs.write(path, bytes)?
+        std.sys.write_text("$path.bak", "")?
+        for n in 1..MAX_BACKUPS { std.sys.write_text("$path.bak.$n", "")? }
+        let pad = open_pad(path)
+        assert !pad.writable && pad.notice == "Couldn't read pad.txt; nothing will be saved"
+        assert std.sys.Fs.read(path)? == bytes
+        let s = State.from_lines(["new note"], cachy_kit.Palette {}, false)
+        s.dirty = true
+        persist_state(mut s, .None)
+        assert s.notice == "Couldn't save" && !s.dirty
+        assert std.sys.Fs.read(path)? == bytes
     }
 }
 

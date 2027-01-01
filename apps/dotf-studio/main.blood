@@ -64,7 +64,9 @@ priv fn run_errand(mut s: State, mut job: Option<std.sys.IoChild>, mut sh: ui.Wi
     true
 }
 
-priv fn run_window(at: Places) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+priv fn run_window(at: Places) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Signals } {
+    let stop = cachy_kit.StopWatch.open()
+    defer stop.close()
     let watch = theme_watch()
     let s = first_state(at, watch.current)
     s.wants_refresh = true
@@ -84,6 +86,8 @@ priv fn run_window(at: Places) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys
     let looks = look_stamp(at)
     let watched = std.sys.Clock.now()
     loop {
+        // Before `drive`, so that no other step of a plan starts; `q.close` lets the current one finish.
+        if stop.requested() { break }
         let now = std.sys.Clock.now()
         if now.saturating_sub(watched) >= WATCH_NS {
             watched = now
@@ -135,7 +139,7 @@ priv fn run_window(at: Places) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys
 }
 
 /// Runs the window as the only one, or closes the one that is open when `toggle` asks for it.
-priv fn launch(at: Places, toggle: bool) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+priv fn launch(at: Places, toggle: bool) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Signals } {
     // Without a private runtime folder there is no safe place for the lock.
     let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_window(at) }
     let got = cachy_kit.acquire(rt_dir, TITLE, toggle) catch {

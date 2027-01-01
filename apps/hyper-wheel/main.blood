@@ -104,7 +104,9 @@ priv fn launch(words: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs
     }
 }
 
-priv fn run_wheel(standard: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn run_wheel(standard: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let stop = cachy_kit.StopWatch.open()
+    defer stop.close()
     let theme = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
     let s = load(theme.poll() ?? cachy_kit.Palette {}) catch { BadConfig { reason } => return fail_with(reason) }
     let sh = noctalia_ui.open_overlay(PANEL_W, PANEL_H, TITLE, s.palette, ui.WaylandOptions {}, standard)
@@ -119,6 +121,7 @@ priv fn run_wheel(standard: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, s
     let checked = std.sys.Clock.now()
     let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
     loop {
+        if stop.requested() { break }
         if std.sys.Clock.now() - checked >= PALETTE_CHECK_NS {
             checked = std.sys.Clock.now()
             if theme.poll() is .Some(p) {
@@ -151,7 +154,7 @@ priv fn run_wheel(standard: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, s
 
 /// Opens the wheel unless there is one already. Without a private runtime folder there is nowhere
 /// safe to keep the lock, so every launch opens its own.
-priv fn run_single(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn run_single(standard: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
     let .Some(rt_dir) = cachy_kit.runtime_dir() else { return run_wheel(standard) }
     let got = cachy_kit.acquire(rt_dir, APP, toggle) catch {
         std.sys.IoError { .. } | cachy_kit.BadAppName { .. } => return fail_with("cannot check whether it is already open")

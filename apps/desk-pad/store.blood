@@ -1,6 +1,8 @@
 /// Atomic persistence for Desk Pad lines with `0600` file permissions.
 namespace desk_pad
 
+const MAX_BACKUPS: u64 = 100
+
 /// Returns `$XDG_STATE_HOME/desk-pad/pad.txt` (falling back to `~/.local/state/desk-pad/pad.txt`).
 pub fn default_pad_path() -> Option<str> needs { std.sys.Env } {
     let .Some(base) = cachy_kit.state_dir() else { return .None }
@@ -37,12 +39,49 @@ pub fn encode_pad_text(lines: [str]) -> str {
     out.to_str() ?? "\n"
 }
 
-/// Loads lines from `path`, returning `[""]` when missing or unreadable.
-pub fn load_pad(path: str) -> Vec<str> needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return [""]
+/// The pad to start with.
+@derive(Eq, Show)
+pub struct OpenedPad {
+    pub lines: Vec<str>
+    /// False when `path` still holds notes that could not be read: saving would destroy them.
+    pub writable: bool = true
+    /// What to tell the user, or "" when all went well.
+    pub notice: str = ""
+}
+
+/// Whether nothing at all is at `path`, not even a broken link. Doubt counts as something.
+priv fn is_free(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true
+        std.sys.IoError { .. } => return false
     }
-    decode_pad_text(raw)
+    false
+}
+
+/// Moves `path` to `<path>.bak`, or to `<path>.bak.N` when earlier copies exist, and returns the new
+/// path.
+priv fn set_aside(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in 0..MAX_BACKUPS {
+        let to = if n == 0 { "$path.bak" } else { "$path.bak.$n" }
+        if !is_free(to) { continue }
+        std.sys.Fs.rename(path, to)?
+        return to
+    }
+    fail std.sys.io(.Exists, path)
+}
+
+/// Loads the pad at `path`, or an empty one when there is none. A file that cannot be read is set
+/// aside, so that the next save cannot replace it.
+pub fn open_pad(path: str) -> OpenedPad needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    if read is .Some(raw) { return OpenedPad { lines: decode_pad_text(raw) } }
+    if is_free(path) { return OpenedPad { lines: [""] } }
+    let dir = std.path.parent(path) ?? ""
+    let name = std.path.relative(dir, path)
+    let kept = set_aside(path) catch {
+        std.sys.IoError { .. } => return OpenedPad { lines: [""], writable: false, notice: "Couldn't read $name; nothing will be saved" }
+    }
+    OpenedPad { lines: [""], notice: "Couldn't read $name; kept as ${std.path.relative(dir, kept)}" }
 }
 
 /// Creates missing parent directories recursively with private `0700` permissions.

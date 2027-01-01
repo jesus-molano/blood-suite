@@ -32,6 +32,7 @@ blood-suite/
 - `paths.blood`: `state_dir`, `config_dir`, `runtime_dir`, `active_palette_path`,
   `pending_palettes_dir`, `is_executable`, `find_app`, and `resolve_helper`.
 - `single.blood`: `acquire` and `InstanceLock.release`, for single-instance locking and `--toggle`.
+- `stop.blood`: `StopWatch`, which turns the `SIGTERM` of `--toggle` into a normal close.
 
 **`noctalia_ui`** (depends on `cachy_kit`, `ui`, `ui.tokens`, and `color`)
 
@@ -70,6 +71,18 @@ match cachy_kit.acquire(base, "my-app", toggle)? {
 The lock file is `blood-suite-<app>.pid`, containing the PID and its start time. When reclaiming a
 stale lock, `acquire` also creates `blood-suite-<app>.pid.guard`, an empty file left in place on
 purpose so two concurrent launches cannot delete each other's lock.
+
+`--toggle` sends `SIGTERM`, which would end the program without its cleanup. Watch it from before the
+window opens and leave the main loop when asked:
+
+```blood
+let stop = cachy_kit.StopWatch.open()
+defer stop.close()
+loop {
+    if stop.requested() { break }
+    // …
+}
+```
 
 ## Adding an app
 

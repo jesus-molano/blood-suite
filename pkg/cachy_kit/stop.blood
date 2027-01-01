@@ -1,0 +1,35 @@
+/// Turns a request to end the process, such as the SIGTERM of `--toggle`, into a question the main
+/// loop asks, so a program closes through its own cleanup and not in the middle of something.
+namespace cachy_kit
+
+/// Open it before the window: threads started earlier would still die from the signal. Close it last,
+/// because a second request during the cleanup kills the process once nothing watches.
+pub linear struct StopWatch {
+    priv watcher: Option<std.sys.SignalWatcher>
+}
+
+/// Watches SIGTERM, SIGINT and SIGHUP. If the system refuses, they end the process as usual.
+pub fn StopWatch.open() -> StopWatch needs { std.sys.Signals } {
+    StopWatch { watcher: try std.sys.Signals.open([.Term, .Int, .Hup]) }
+}
+
+/// Whether someone asked this process to end since the last call. Never blocks.
+pub fn StopWatch.requested(w: StopWatch) -> bool needs { std.sys.Signals } {
+    let .Some(watcher) = w.watcher else { return false }
+    let got = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return false }
+    got.is_some()
+}
+
+/// Descriptor that becomes readable on a request, for loops that wait on descriptors. It is only
+/// valid until `close`.
+pub fn StopWatch.fd(w: StopWatch) -> Option<i32> needs { std.sys.Signals } {
+    let .Some(watcher) = w.watcher else { return .None }
+    let .Some(fd) = std.sys.Signals.poll_fd(watcher) else { return .None }
+    .Some(fd.raw_fd())
+}
+
+pub fn StopWatch.close(move w: StopWatch) needs { std.sys.Signals, std.sys.Stdio } {
+    let StopWatch { watcher } = move w
+    let .Some(open) = move watcher else { return }
+    std.sys.SignalWatcher.close(move open) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not restore signal handling") }
+}
