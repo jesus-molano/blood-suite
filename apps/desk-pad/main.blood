@@ -92,7 +92,7 @@ priv fn persist_state(mut state: State, persist_path: Option<str>) needs { std.s
     state.dirty = false
 }
 
-priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.WaylandHost } {
+priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, ui.WindowHost, ui.WaylandHost } {
     let lock_opt: Option<cachy_kit.InstanceLock> = .None
     if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let acq = cachy_kit.acquire(rt_dir, "desk-pad", cli.toggle) catch {
@@ -107,6 +107,8 @@ priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         if lock_opt is .Some(lock) { lock.release() }
     }
 
+    let stop = cachy_kit.StopWatch.open()
+    defer stop.close()
     let (palette, watch, has_watch) = load_initial_palette()
     let persist_path = default_pad_path()
     let initial_lines: Vec<str> = if persist_path is .Some(p) { load_pad(p) } else { [""] }
@@ -160,7 +162,7 @@ priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             persist_state(mut state, persist_path)
         }
 
-        if state.quit_requested { break }
+        if state.quit_requested || stop.requested() { break }
 
         if has_watch && theme_timer.elapsed_ms() >= 500u64 {
             theme_timer = std.time.Timer.start()

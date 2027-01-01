@@ -317,7 +317,7 @@ priv fn cleanup_capture_child(move capture_child: Option<std.sys.IoChild>) needs
     }
 }
 
-priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals } {
     let lock_opt: Option<cachy_kit.InstanceLock> = .None
     if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let acq = cachy_kit.acquire(rt_dir, "context-deck", toggle) catch {
@@ -334,6 +334,8 @@ priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.W
         if lock_opt is .Some(lock) { lock.release() }
     }
 
+    let stop = cachy_kit.StopWatch.open()
+    defer stop.close()
     let home = env_or_empty("HOME")
     let rt_dir = cachy_kit.runtime_dir() ?? ""
     let draft_file = draft_path(rt_dir, home)
@@ -412,7 +414,7 @@ priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.W
         } else {
             true
         }
-        if !keep_running { break }
+        if !keep_running || stop.requested() { break }
 
         let kind = w.step_host_with(s, mut sh, draw)
         if s.reveal_target is .Some(rt) {
@@ -437,7 +439,7 @@ priv fn run_panel(overlay: bool, toggle: bool) -> u8 needs { ui.WindowHost, ui.W
         if !sh.poll_inputs_with(wait_ms, mut events, mut w, mut s, ui.OutlineText {}, draw, on) { break }
     }
 
-    // Persist non-empty draft on close (`Esc` or WM close) with `0600` permissions so work is never lost.
+    // Persist non-empty draft on close (`Esc`, WM close or `--toggle`) with `0600` permissions so work is never lost.
     save_draft_file(draft_file, s.to_draft()) catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("context-deck: could not save draft")
     }

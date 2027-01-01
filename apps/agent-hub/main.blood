@@ -67,17 +67,10 @@ pub fn Session.wants_scan(s: Session, now: u64) -> bool {
         && now.saturating_sub(s.trees.scanned_ns) >= RESCAN_NS
 }
 
-/// Whether someone asked this process to end, as `--toggle` does.
-priv fn told_to_stop(watch: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
-    let .Some(w) = watch else { return false }
-    let got = std.sys.Signals.try_recv(w) catch { std.sys.IoError { .. } => return false }
-    got.is_some()
-}
-
 priv fn run_window(opts: Launch) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals } {
     // Ending by the loop, and not by the signal, stops the recorder and deletes the MCP config.
-    let watch: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Term, .Int, .Hup])
-    defer { if move watch is .Some(w) { std.sys.SignalWatcher.close(move w) catch { std.sys.IoError { .. } => warn("could not restore signal handling") } } }
+    let stop = cachy_kit.StopWatch.open()
+    defer stop.close()
     let theme = cachy_kit.ThemeWatch.new(cachy_kit.active_palette_path() ?? "")
     let s = Session { palette: theme.poll() ?? cachy_kit.Palette {} }
     s.show_tab(opts.tab)
@@ -97,7 +90,7 @@ priv fn run_window(opts: Launch) -> u8 needs { ui.WindowHost, ui.WaylandHost, st
     let noticed = ""
     let seen = s.talk_mark()
     loop {
-        if told_to_stop(watch) { break }
+        if stop.requested() { break }
         let before = s.phase
         if s.wants_scan(std.sys.Clock.now()) { s.wishes.push(.Scan) }
         let wishes = std.mem.take(mut s.wishes)

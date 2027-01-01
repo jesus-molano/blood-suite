@@ -139,7 +139,7 @@ priv fn drain_actions(mut state: AppState, mut sh: ui.Window, mut w: ui.Scene<Ms
 }
 
 priv fn run_live(overlay: bool, toggle: bool) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, ui.WaylandHost } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, ui.WindowHost, ui.WaylandHost } {
     let lock_opt: Option<cachy_kit.InstanceLock> = .None
     if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let acq = cachy_kit.acquire(rt_dir, APP_NAME, toggle) catch {
@@ -158,6 +158,8 @@ priv fn run_live(overlay: bool, toggle: bool) -> u8
         if lock_opt is .Some(lock) { lock.release() }
     }
 
+    let stop = cachy_kit.StopWatch.open()
+    defer stop.close()
     let (palette, watcher_opt) = load_initial_palette()
     let sh = noctalia_ui.open_panel(WIN_W, WIN_H, 580.0, 420.0, APP_TITLE, palette, ui.WaylandOptions {}, overlay)
     if !sh.is_open() {
@@ -226,7 +228,7 @@ priv fn run_live(overlay: bool, toggle: bool) -> u8
         if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
             let _ = sh.present(mut w, kind, active)
         }
-        if state.wants_quit { break }
+        if state.wants_quit || stop.requested() { break }
         let wait_ms: u64 = if active { 16 } else { 100 }
         let alive = sh.poll_inputs_with(
             wait_ms,

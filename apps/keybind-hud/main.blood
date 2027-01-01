@@ -136,7 +136,7 @@ priv fn fail_with(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn run_panel(overlay: bool, toggle: bool) -> u8
-    needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
     let lock: Option<cachy_kit.InstanceLock> = .None
     if cachy_kit.runtime_dir() is .Some(rt_dir) {
         let got = cachy_kit.acquire(rt_dir, APP_NAME, toggle) catch {
@@ -150,6 +150,8 @@ priv fn run_panel(overlay: bool, toggle: bool) -> u8
     }
     defer if lock is .Some(l) { l.release() }
 
+    let stop = cachy_kit.StopWatch.open()
+    defer stop.close()
     let (s, watch) = load()
     let sh = noctalia_ui.open_panel(PANEL_W, PANEL_H, 620.0, 400.0, TITLE, s.palette, ui.WaylandOptions {}, overlay)
     if !sh.is_open() { return fail_with("failed to open window (Wayland or Vulkan unavailable)") }
@@ -161,6 +163,7 @@ priv fn run_panel(overlay: bool, toggle: bool) -> u8
     let checked = std.sys.Clock.now()
     let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
     loop {
+        if stop.requested() { break }
         if !watch.path.is_empty() && std.sys.Clock.now() - checked >= PALETTE_CHECK_NS {
             checked = std.sys.Clock.now()
             if watch.poll() is .Some(next) {
