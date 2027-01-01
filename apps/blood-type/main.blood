@@ -152,7 +152,7 @@ priv fn run_window(cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> 
                 capacity: SCENE_NODES
             })
             sh.every("palette", std.time.millis(1500), Msg.PollPalette)
-            if stop_fd is .Some(fd) { sh.fd(fd, Msg.Quit) }
+            if stop_fd is .Some(fd) { sh.fd(fd, Msg.CheckStop) }
             if a.is_running() { sh.every("clock", std.time.millis(100), Msg.Tick) }
         },
         { _id, a, mut v => draw(a, mut v) },
@@ -165,6 +165,8 @@ priv fn run_window(cli_layout: Option<LayoutPref>, cli_shape: Option<Shape>) -> 
             a.reduce(msg, std.sys.Clock.now())
             if was_cycle && a.stats.layout_pref is .Auto { follow_layout(mut a) }
             persist(mut a, store)
+            // On every message, so the palette timer covers a descriptor that cannot be watched.
+            if stop.requested() { a.quitting = true }
             if a.quitting { cmds.quit() }
         }) {
         if opened { continue }
