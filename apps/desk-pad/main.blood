@@ -81,14 +81,15 @@ priv fn run_screenshot(path: str, palette: cachy_kit.Palette) -> u8 needs { ui.W
     if sh.screenshot(path) { 0 } else { 1 }
 }
 
-priv fn persist_state(mut state: State, persist_path: Option<str>) needs { std.sys.Fs } {
+/// Saves the sheet. Without a path, because there is none or it must not be replaced, only says so.
+fn persist_state(mut state: State, persist_path: Option<str>) needs { std.sys.Fs } {
+    let saved = false
     if persist_path is .Some(path) {
         let raw = state.raw_lines()
-        let saved = try save_pad(path, raw.view_of())
-        if saved.is_err() {
-            state.notice = "Couldn't save"
-        }
+        let wrote = try save_pad(path, raw.view_of())
+        saved = wrote.is_ok()
     }
+    if !saved { state.notice = "Couldn't save" }
     state.dirty = false
 }
 
@@ -110,18 +111,22 @@ priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     let stop = cachy_kit.StopWatch.open()
     defer stop.close()
     let (palette, watch, has_watch) = load_initial_palette()
-    let persist_path = default_pad_path()
-    let initial_lines: Vec<str> = if persist_path is .Some(p) { load_pad(p) } else { [""] }
 
     let sh = noctalia_ui.open_panel(WIDTH, HEIGHT, 480.0, 360.0, "Desk Pad", palette, ui.WaylandOptions {}, cli.overlay)
     if !sh.is_open() { return 2 }
     defer sh.close()
 
+    // Opened after the window: it may move the file, and only the window can say so.
+    let pad_path = default_pad_path()
+    let pad = if pad_path is .Some(p) { open_pad(p) } else { OpenedPad { lines: [""], writable: false } }
+    let persist_path: Option<str> = if pad.writable { pad_path } else { .None }
+
     let _ = noctalia_ui.load_fonts(mut sh)
     let icons_ok = noctalia_ui.load_icons(mut sh)
 
-    let state = State.from_lines(initial_lines.view_of(), palette, false)
+    let state = State.from_lines(pad.lines.view_of(), palette, false)
     state.icons_ok = icons_ok
+    state.notice = pad.notice
 
     let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
     let first_kind = w.step_host_with(state, mut sh, draw)
@@ -160,6 +165,7 @@ priv fn run_live(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
 
         if state.dirty {
             persist_state(mut state, persist_path)
+            if !state.notice.is_empty() { w.invalidate() }
         }
 
         if state.quit_requested || stop.requested() { break }
